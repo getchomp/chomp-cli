@@ -59,16 +59,15 @@ function createTestGraph(): RepresentationGraph {
 }
 
 describe("chomp_manage_stories (manageGuidedStories)", () => {
-  it("supports upsert (auto-populating both nodeId and selector), list, validate, local merge, and delete", () => {
+  it("defaults to git-ignored .chomp/stories.json, supports opt-in repo scope, local precedence merge, validate, and delete", () => {
     const tempDir = mkdtempSync(join(tmpdir(), "chomp-stories-mcp-"));
     try {
       const graph = createTestGraph();
 
-      // 1. Upsert into committed chomp.stories.json with one nodeId step and one selector-only step
+      // 1. Default scope omits `scope` -> writes git-ignored .chomp/stories.json (auto-populating nodeId + selector)
       const upserted = manageGuidedStories({
         repoPath: tempDir,
         action: "upsert",
-        scope: "repo",
         graph,
         activeBranch: "main",
         baseUrl: "https://app.getchomp.dev/?port=5555",
@@ -99,16 +98,18 @@ describe("chomp_manage_stories (manageGuidedStories)", () => {
       });
 
       assert.equal(upserted.action, "upsert");
+      assert.equal(upserted.scope, "local");
       assert.equal(upserted.flowCount, 1);
       assert.equal(
         upserted.flowUrl,
         "https://app.getchomp.dev/?port=5555&flow=realtime-sync&focus=1",
       );
-      assert.ok(existsSync(join(tempDir, "chomp.stories.json")));
+      assert.ok(existsSync(join(tempDir, ".chomp", "stories.json")));
+      assert.equal(existsSync(join(tempDir, "chomp.stories.json")), false);
 
       // Verify both nodeId AND selector were auto-populated on disk for branch resilience
       const savedDisk = JSON.parse(
-        readFileSync(join(tempDir, "chomp.stories.json"), "utf-8"),
+        readFileSync(join(tempDir, ".chomp", "stories.json"), "utf-8"),
       );
       assert.equal(savedDisk.repositoryUrl, "https://github.com/acme/demo");
       assert.equal(savedDisk.featuredFlowId, "realtime-sync");
@@ -125,22 +126,23 @@ describe("chomp_manage_stories (manageGuidedStories)", () => {
         filePath: "packages/api/src/handler.ts",
       });
 
-      // 2. Upsert a second local-only flow into .chomp/stories.json
-      const localUpserted = manageGuidedStories({
+      // 2. Opt-in committed scope writes chomp.stories.json; local .chomp/stories.json takes precedence on ID collision
+      const repoUpserted = manageGuidedStories({
         repoPath: tempDir,
         action: "upsert",
-        scope: "local",
+        scope: "repo",
         graph,
         activeBranch: "main",
         flow: {
-          id: "local-notes",
-          title: "Local Investigation",
-          summary: "Stealth local walkthrough.",
+          id: "shared-team-tour",
+          title: "Shared Team Tour",
+          summary: "Opt-in committed team walkthrough.",
           steps: [{ nodeId: "n-sync-handler" }],
         },
       });
-      assert.equal(localUpserted.flowCount, 2);
-      assert.ok(existsSync(join(tempDir, ".chomp", "stories.json")));
+      assert.equal(repoUpserted.scope, "repo");
+      assert.equal(repoUpserted.flowCount, 2);
+      assert.ok(existsSync(join(tempDir, "chomp.stories.json")));
 
       // 3. List & validate return merged flows with READY status
       const listed = manageGuidedStories({
@@ -150,19 +152,21 @@ describe("chomp_manage_stories (manageGuidedStories)", () => {
         activeBranch: "main",
       });
       assert.equal(listed.flowCount, 2);
+      assert.equal(listed.flows[0].id, "realtime-sync");
+      assert.equal(listed.flows[1].id, "shared-team-tour");
       assert.equal(listed.validation?.[0]?.status, "READY");
       assert.equal(listed.validation?.[1]?.status, "READY");
 
-      // 4. Delete local flow leaves repo flow intact
+      // 4. Delete defaults to local scope and leaves opt-in committed repo flow intact
       const deleted = manageGuidedStories({
         repoPath: tempDir,
         action: "delete",
-        scope: "local",
-        flowId: "local-notes",
+        flowId: "realtime-sync",
       });
-      assert.equal(deleted.deletedFlowId, "local-notes");
+      assert.equal(deleted.scope, "local");
+      assert.equal(deleted.deletedFlowId, "realtime-sync");
       assert.equal(deleted.flowCount, 1);
-      assert.equal(deleted.flows[0].id, "realtime-sync");
+      assert.equal(deleted.flows[0].id, "shared-team-tour");
       assert.equal(
         buildGuidedFlowUrl("http://localhost:5555", "realtime-sync", true),
         "http://localhost:5555/?flow=realtime-sync&focus=1",

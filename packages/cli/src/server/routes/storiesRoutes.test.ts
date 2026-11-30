@@ -17,7 +17,7 @@ import {
 } from "./storiesRoutes.js";
 
 describe("Guided Flows storiesRoutes & chomp export static snapshot inclusion", () => {
-  it("merges chomp.stories.json and .chomp/stories.json with primary precedence", () => {
+  it("defaults writes to .chomp/stories.json and merges optional chomp.stories.json with local precedence", () => {
     const tempDir = mkdtempSync(join(tmpdir(), "chomp-stories-cli-"));
     try {
       saveStoriesManifestToRepo(
@@ -30,49 +30,59 @@ describe("Guided Flows storiesRoutes & chomp export static snapshot inclusion", 
             {
               id: "core-flow",
               title: "Committed Core Flow",
-              summary: "Primary committed flow.",
+              summary: "Secondary committed flow.",
               steps: [{ nodeId: "node-a" }],
+            },
+            {
+              id: "repo-only",
+              title: "Committed Team Flow",
+              summary: "Preserved alongside local flows.",
+              steps: [{ nodeId: "node-c" }],
             },
           ],
         },
         "repo",
       );
 
-      saveStoriesManifestToRepo(
-        tempDir,
-        {
-          schemaVersion: 1,
-          flows: [
-            {
-              id: "core-flow",
-              title: "Local Shadow Should Yield",
-              summary: "Duplicate ID ignored in favor of primary.",
-              steps: [{ nodeId: "node-z" }],
-            },
-            {
-              id: "local-extra",
-              title: "Local Extra Flow",
-              summary: "Merged alongside committed flows.",
-              steps: [{ nodeId: "node-b" }],
-            },
-          ],
-        },
-        "local",
+      // Omitting scope defaults to git-ignored .chomp/stories.json
+      const saved = saveStoriesManifestToRepo(tempDir, {
+        schemaVersion: 1,
+        flows: [
+          {
+            id: "core-flow",
+            title: "Local Override Core Flow",
+            summary: "Local .chomp/stories.json takes precedence on duplicate ID.",
+            steps: [{ nodeId: "node-z" }],
+          },
+          {
+            id: "local-extra",
+            title: "Local Extra Flow",
+            summary: "Stored in .chomp/stories.json by default.",
+            steps: [{ nodeId: "node-b" }],
+          },
+        ],
+      });
+      assert.equal(saved.flows.length, 2);
+      assert.ok(existsSync(join(tempDir, ".chomp", "stories.json")));
+      const localOnDisk = JSON.parse(
+        readFileSync(join(tempDir, ".chomp", "stories.json"), "utf-8"),
       );
+      assert.equal(localOnDisk.flows[0].title, "Local Override Core Flow");
 
       const merged = loadStoriesManifestFromRepo(tempDir);
       assert.ok(merged);
       assert.equal(merged.repositoryUrl, "https://github.com/acme/repo");
       assert.equal(merged.featuredFlowId, "core-flow");
-      assert.equal(merged.flows.length, 2);
-      assert.equal(merged.flows[0].title, "Committed Core Flow");
+      assert.equal(merged.flows.length, 3);
+      assert.equal(merged.flows[0].title, "Local Override Core Flow");
       assert.equal(merged.flows[1].id, "local-extra");
+      assert.equal(merged.flows[2].id, "repo-only");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
 
-  it("bundles chomp.stories.json and repositoryUrl into chomp export snapshot artifacts", async () => {
+  it("bundles .chomp/stories.json and repositoryUrl into chomp export snapshot artifacts", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "chomp-export-stories-"));
     const repoDir = join(tempDir, "sample-repo");
     const outDir = join(tempDir, "dist-export");
@@ -88,40 +98,38 @@ describe("Guided Flows storiesRoutes & chomp export static snapshot inclusion", 
         `export function startApp() { return runTask(); }\nexport function runTask() { return "ok"; }\n`,
         "utf-8",
       );
-      saveStoriesManifestToRepo(
-        repoDir,
-        {
-          schemaVersion: 1,
-          repositoryUrl: "https://github.com/acme/sample-repo",
-          featuredFlowId: "boot-sequence",
-          flows: [
-            {
-              id: "boot-sequence",
-              title: "App Boot Sequence",
-              summary: "Walks from startApp to runTask.",
-              steps: [
-                {
-                  id: "start",
-                  selector: {
-                    symbolName: "startApp",
-                    filePath: "src/index.ts",
-                  },
-                  narrative: "Application entry point.",
+      saveStoriesManifestToRepo(repoDir, {
+        schemaVersion: 1,
+        repositoryUrl: "https://github.com/acme/sample-repo",
+        featuredFlowId: "boot-sequence",
+        flows: [
+          {
+            id: "boot-sequence",
+            title: "App Boot Sequence",
+            summary: "Walks from startApp to runTask.",
+            steps: [
+              {
+                id: "start",
+                selector: {
+                  symbolName: "startApp",
+                  filePath: "src/index.ts",
                 },
-                {
-                  id: "task",
-                  selector: {
-                    symbolName: "runTask",
-                    filePath: "src/index.ts",
-                  },
-                  narrative: "Executes core task.",
+                narrative: "Application entry point.",
+              },
+              {
+                id: "task",
+                selector: {
+                  symbolName: "runTask",
+                  filePath: "src/index.ts",
                 },
-              ],
-            },
-          ],
-        },
-        "repo",
-      );
+                narrative: "Executes core task.",
+              },
+            ],
+          },
+        ],
+      });
+      assert.ok(existsSync(join(repoDir, ".chomp", "stories.json")));
+      assert.equal(existsSync(join(repoDir, "chomp.stories.json")), false);
 
       const exported = await runExport(repoDir, {
         out: outDir,

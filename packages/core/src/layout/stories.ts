@@ -2,7 +2,7 @@
  * packages/core/src/layout/stories.ts
  *
  * Pure schema types and branch-matching / manifest-merging utilities for
- * Guided Flows (Multi-Story Playlists) (`chomp.stories.json`, `.chomp/stories.json`).
+ * Guided Flows (Multi-Story Playlists) (`.chomp/stories.json` git-ignored default, optional committed `chomp.stories.json`).
  *
  * Zero DB, FS, or Express imports so it executes identically in `@getchomp/core`,
  * `@getchomp/cli`, `@getchomp/mcp`, and `@chomp/web`.
@@ -265,9 +265,9 @@ export function sanitizeGuidedFlowsManifest(
 }
 
 /**
- * Merges a committed `chomp.stories.json` manifest (primary) with an optional
- * git-ignored `.chomp/stories.json` manifest (secondary), deduplicating flows by `id`
- * so committed flows take precedence when both define the same `id`.
+ * Merges a primary manifest (`.chomp/stories.json`, git-ignored default) with an optional
+ * secondary manifest (`chomp.stories.json`, committed opt-in), deduplicating flows by `id`
+ * so the primary manifest takes precedence when both define the same `id`.
  */
 export function mergeGuidedFlowsManifests(
   primary: GuidedFlowsManifest | null | undefined,

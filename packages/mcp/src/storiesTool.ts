@@ -336,14 +336,14 @@ export function manageGuidedStories(
   input: ManageGuidedStoriesInput,
 ): ManageGuidedStoriesResult {
   const absRepo = resolve(input.repoPath);
-  const scope: StoriesScope = input.scope === "local" ? "local" : "repo";
+  const scope: StoriesScope = input.scope === "repo" ? "repo" : "local";
   const repoFile = join(absRepo, REPO_STORIES_FILE);
   const localFile = join(absRepo, LOCAL_STORIES_FILE);
   const targetFile = scope === "local" ? localFile : repoFile;
 
   const repoManifest = readStoriesFile(repoFile);
   const localManifest = readStoriesFile(localFile);
-  const merged = mergeGuidedFlowsManifests(repoManifest, localManifest) ?? {
+  const merged = mergeGuidedFlowsManifests(localManifest, repoManifest) ?? {
     schemaVersion: 1 as const,
     flows: [],
   };
@@ -416,8 +416,8 @@ export function manageGuidedStories(
     writeStoriesFile(targetFile, nextManifest);
     const updatedMerged =
       mergeGuidedFlowsManifests(
-        scope === "repo" ? nextManifest : repoManifest,
         scope === "local" ? nextManifest : localManifest,
+        scope === "repo" ? nextManifest : repoManifest,
       ) ?? nextManifest;
     return {
       action: "delete",
@@ -486,8 +486,8 @@ export function manageGuidedStories(
 
   const updatedMerged =
     mergeGuidedFlowsManifests(
-      scope === "repo" ? nextManifest : repoManifest,
       scope === "local" ? nextManifest : localManifest,
+      scope === "repo" ? nextManifest : repoManifest,
     ) ?? nextManifest;
 
   const flowUrl = buildGuidedFlowUrl(

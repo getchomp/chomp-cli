@@ -2260,7 +2260,7 @@ export async function runMcpServer(targetPath: string = process.cwd()) {
 
   server.tool(
     "chomp_manage_stories",
-    "GUIDED FLOWS AUTHORING & VALIDATION: Lists, upserts, deletes, or validates curated, branch-compatible Guided Flows playlists stored in `chomp.stories.json` (committed, `scope: 'repo'`) or `.chomp/stories.json` (local, `scope: 'local'`). Automatically validates every step against the live RepresentationGraph and populates BOTH `nodeId` AND branch-resilient `selector: { packageName, symbolName, filePath }` on upsert so flows survive future branch/commit hash shifts, returning a one-click shareable URL (`?flow=<id>&focus=1`).",
+    "GUIDED FLOWS AUTHORING & VALIDATION: Lists, upserts, deletes, or validates curated, branch-compatible Guided Flows playlists stored in `.chomp/stories.json` (git-ignored inside `.chomp/`, `scope: 'local'` default) or committed `chomp.stories.json` (`scope: 'repo'` opt-in for team-shared flows). Automatically validates every step against the live RepresentationGraph and populates BOTH `nodeId` AND branch-resilient `selector: { packageName, symbolName, filePath }` on upsert so flows survive future branch/commit hash shifts, returning a one-click shareable URL (`?flow=<id>&focus=1`).",
     {
       action: z
         .enum(["list", "upsert", "delete", "validate"])
@@ -2268,7 +2268,7 @@ export async function runMcpServer(targetPath: string = process.cwd()) {
       scope: z
         .enum(["repo", "local"])
         .optional()
-        .describe("Manifest target: 'repo' (chomp.stories.json, default) or 'local' (.chomp/stories.json)."),
+        .describe("Manifest target: 'local' (.chomp/stories.json, git-ignored default) or 'repo' (committed chomp.stories.json, opt-in)."),
       flowId: z
         .string()
         .optional()

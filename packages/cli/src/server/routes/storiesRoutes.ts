@@ -32,17 +32,18 @@ function readManifestFile(filePath: string): GuidedFlowsManifest | null {
 }
 
 /**
- * Loads and merges `chomp.stories.json` (primary, committed) and `.chomp/stories.json`
- * (secondary, git-ignored), resolving `repositoryUrl` from git origin when omitted.
+ * Loads and merges `.chomp/stories.json` (primary, git-ignored default inside `.chomp/`)
+ * and optional committed `chomp.stories.json` (secondary, team-shared opt-in),
+ * resolving `repositoryUrl` from git origin when omitted.
  */
 export function loadStoriesManifestFromRepo(
   repoPath: string,
   fallbackRemoteUrl?: string,
 ): GuidedFlowsManifest | null {
   const absRepo = resolve(repoPath);
-  const primary = readManifestFile(join(absRepo, REPO_STORIES_FILENAME));
-  const secondary = readManifestFile(join(absRepo, LOCAL_STORIES_REL_PATH));
-  const merged = mergeGuidedFlowsManifests(primary, secondary);
+  const localManifest = readManifestFile(join(absRepo, LOCAL_STORIES_REL_PATH));
+  const repoManifest = readManifestFile(join(absRepo, REPO_STORIES_FILENAME));
+  const merged = mergeGuidedFlowsManifests(localManifest, repoManifest);
 
   const normalizedRemote =
     merged?.repositoryUrl ??
@@ -60,13 +61,13 @@ export function loadStoriesManifestFromRepo(
 }
 
 /**
- * Persists a Guided Flows manifest to either `chomp.stories.json` (`scope: "repo"`)
- * or `.chomp/stories.json` (`scope: "local"`).
+ * Persists a Guided Flows manifest to either `.chomp/stories.json` (`scope: "local"`, git-ignored default)
+ * or `chomp.stories.json` (`scope: "repo"`, opt-in committed).
  */
 export function saveStoriesManifestToRepo(
   repoPath: string,
   manifestInput: unknown,
-  scope: "repo" | "local" = "repo",
+  scope: "repo" | "local" = "local",
 ): GuidedFlowsManifest {
   const sanitized = sanitizeGuidedFlowsManifest(manifestInput) ?? {
     schemaVersion: 1 as const,
@@ -127,7 +128,7 @@ export function registerStoriesRoutes(
     }
   });
 
-  // PUT /api/stories — saves chomp.stories.json (or .chomp/stories.json when scope === "local")
+  // PUT /api/stories — saves .chomp/stories.json (default, git-ignored) or chomp.stories.json when scope === "repo"
   app.put("/api/stories", async (req, res) => {
     try {
       const { target: activeTarget } = getActiveUiTarget(state);
@@ -135,7 +136,7 @@ export function registerStoriesRoutes(
       const repoPath = baseData?.repo.path || activeTarget;
       const body = (req.body ?? {}) as Record<string, unknown>;
       const scope: "repo" | "local" =
-        body.scope === "local" ? "local" : "repo";
+        body.scope === "repo" ? "repo" : "local";
       const manifestCandidate =
         body.manifest && typeof body.manifest === "object"
           ? body.manifest
