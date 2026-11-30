@@ -1,12 +1,25 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import type { RepresentationGraph } from "@chomp/core";
+import { createServer } from "node:http";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import express from "express";
+import type { RepresentationGraph } from "@getchomp/core";
+import { createSQLiteStorage } from "@getchomp/db";
 import {
   anonymizeGraphForCloudLayout,
+  computeCloudLayoutTimeoutMs,
   rehydrateCloudLayout,
   stripEvidenceSnippetsFromGraph,
 } from "./cloudLayoutClient.js";
 import { loadLocalMasterLayoutEngine } from "./localEngineBridge.js";
+import { createBuildStatusTracker } from "../server/buildStatusTracker.js";
+import { createUiServerState } from "../server/graphLayoutState.js";
+import {
+  registerLayoutRoutes,
+  runSingleFlightLayoutBuild,
+} from "../server/routes/layoutRoutes.js";
 
 const {
   executeStatelessLayout,
@@ -28,6 +41,12 @@ function buildFixtureGraph(): RepresentationGraph {
         entityType: "DEPLOYMENT_UNIT",
         patternId: "boundary.deployment-unit",
         scope: "USER",
+        metadata: {
+          analyzedFiles: [
+            "packages/secret-billing/src/services/orderCheckout.ts",
+            "packages/secret-billing/src/middleware/customerAuth.ts",
+          ],
+        },
         evidence: {
           filePath: "packages/secret-billing/package.json",
           lineNumber: 1,
@@ -153,11 +172,14 @@ function buildFixtureGraph(): RepresentationGraph {
         id: "e_route_handler",
         sourceId: "route_checkout_01",
         targetId: "fn_handle_checkout_01",
-        name: "calls",
+        name: "Call: processSecretCheckoutOrder()",
         type: "RELATIONSHIP",
         entityType: "CALL",
         patternId: "relationship.express-route-bind",
         scope: "USER",
+        metadata: {
+          viaHelper: "secretInternalBridge",
+        },
         evidence: { filePath: "packages/secret-billing/src/routes/checkoutRoutes.ts", lineNumber: 14 },
       },
       {
@@ -202,6 +224,8 @@ test("anonymizeGraphForCloudLayout scrubs all business identifiers, file paths, 
   assert.equal(serialized.includes("customerAuth.ts"), false);
   assert.equal(serialized.includes("verifyJwt"), false);
   assert.equal(serialized.includes("SecretOrderRequest"), false);
+  assert.equal(serialized.includes("secretInternalBridge"), false);
+  assert.equal(serialized.includes("analyzedFiles"), false);
   assert.equal(serialized.includes("snippet"), false);
 });
 
@@ -232,12 +256,25 @@ test("stateless skeleton round-trip produces identical coordinates and restores 
     const cloudNode = hydratedLayout.nodes[i];
     assert.equal(cloudNode.id, localNode.id);
     assert.equal(cloudNode.label, localNode.label);
+    assert.equal(cloudNode.rawLabel, localNode.rawLabel);
     assert.equal(cloudNode.role, localNode.role);
     assert.equal(cloudNode.x, localNode.x);
     assert.equal(cloudNode.y, localNode.y);
     assert.equal(cloudNode.width, localNode.width);
     assert.equal(cloudNode.height, localNode.height);
     assert.deepEqual(cloudNode.badges, localNode.badges);
+    if (localNode.foldedFunctions) {
+      assert.deepEqual(
+        cloudNode.foldedFunctions?.map((fn) => ({
+          label: fn.label,
+          rawLabel: fn.rawLabel,
+        })),
+        localNode.foldedFunctions.map((fn) => ({
+          label: fn.label,
+          rawLabel: fn.rawLabel,
+        })),
+      );
+    }
 
     // Verify evidence has filePath and lineNumber but NO snippet
     if (cloudNode.evidence && cloudNode.evidence.length > 0) {
@@ -303,4 +340,298 @@ test("Cloudflare Worker fetch handler serves stateless /health and /v1/layout wi
     "secretCardToken",
     "Local rehydration must restore portValves onto LayoutNode",
   );
+});
+
+test("propagates USER_SHIM isShimmed metadata onto shimmed station cards, connectors, and folded microdots", () => {
+  const graph = buildFixtureGraph();
+  graph.nodes.push(
+    {
+      id: "fn_shim_service_01",
+      name: "Exported Function: syncBillingLedgerService",
+      type: "CONTRACT",
+      entityType: "EXPORTED_FUNCTION",
+      patternId: "contract.exported-function",
+      parentBoundaryId: "pkg_billing_01",
+      scope: "USER",
+      evidence: [{ filePath: "packages/secret-billing/src/services/ledger.ts", lineNumber: 12 }],
+    } as any,
+    {
+      id: "fn_shim_helper_01",
+      name: "Exported Function: resolveBillingSpecContract",
+      type: "CONTRACT",
+      entityType: "EXPORTED_FUNCTION",
+      patternId: "contract.exported-function",
+      parentBoundaryId: "pkg_billing_01",
+      scope: "USER",
+      evidence: [{ filePath: "packages/secret-billing/src/services/ledger.ts", lineNumber: 25 }],
+    } as any,
+    {
+      id: "oc_shim_openapi_01",
+      name: "HTTP Call: POST https://api.stripe-demo.example/v1/invoices",
+      type: "OPEN_CONNECTOR",
+      entityType: "HTTP_FETCH",
+      patternId: "shim.open-connector",
+      parentBoundaryId: "pkg_billing_01",
+      scope: "USER",
+      metadata: {
+        source: "USER_SHIM",
+        shimId: "shim-openapi",
+        shimLabel: "Billing OpenAPI",
+      },
+      evidence: [{ filePath: "packages/secret-billing/src/services/orderCheckout.ts", lineNumber: 70 }],
+    } as any,
+  );
+  graph.edges.push(
+    {
+      id: "e_shim_service",
+      sourceId: "fn_handle_checkout_01",
+      targetId: "fn_shim_service_01",
+      name: "Call: syncBillingLedgerService()",
+      type: "RELATIONSHIP",
+      entityType: "CALL",
+      patternId: "shim.relationship",
+      status: "INFERRED",
+      scope: "USER",
+      metadata: {
+        source: "USER_SHIM",
+        shimId: "shim-svc",
+        shimLabel: "Webhook adapter",
+      },
+      evidence: { filePath: "packages/secret-billing/src/services/orderCheckout.ts", lineNumber: 69 },
+    } as any,
+    {
+      id: "e_shim_helper",
+      sourceId: "fn_handle_checkout_01",
+      targetId: "fn_shim_helper_01",
+      name: "Call: resolveBillingSpecContract()",
+      type: "RELATIONSHIP",
+      entityType: "CALL",
+      patternId: "shim.relationship",
+      status: "INFERRED",
+      scope: "USER",
+      metadata: {
+        source: "USER_SHIM",
+        shimId: "shim-hlp",
+        shimLabel: "Spec registry",
+      },
+      evidence: { filePath: "packages/secret-billing/src/services/orderCheckout.ts", lineNumber: 71 },
+    } as any,
+    {
+      id: "e_shim_openapi",
+      sourceId: "fn_handle_checkout_01",
+      targetId: "oc_shim_openapi_01",
+      name: "Call: HTTP Call: https://api.stripe-demo.example/v1/invoices",
+      type: "RELATIONSHIP",
+      entityType: "CALL",
+      patternId: "shim.relationship",
+      status: "INFERRED",
+      scope: "USER",
+      metadata: {
+        source: "USER_SHIM",
+        shimId: "shim-openapi",
+        shimLabel: "Billing OpenAPI",
+      },
+      evidence: { filePath: "packages/secret-billing/src/services/orderCheckout.ts", lineNumber: 70 },
+    } as any,
+  );
+
+  const localLayout = runGridMapper(runZipMerge(runStoryTracer(graph)));
+  const { request, hydrationMap } = anonymizeGraphForCloudLayout(graph);
+  const serializedRequest = JSON.stringify(request);
+  assert.equal(
+    serializedRequest.includes("Webhook adapter") ||
+      serializedRequest.includes("Billing OpenAPI"),
+    false,
+    "Cloud layout request must never transmit adapter labels",
+  );
+  const hydratedLayout = rehydrateCloudLayout(
+    executeStatelessLayout(request),
+    hydrationMap,
+    graph,
+    "acme-secret-monorepo",
+  );
+
+  for (const layout of [localLayout, hydratedLayout]) {
+    const callerStation = layout.nodes.find((n) =>
+      n.label.includes("processSecretCheckoutOrder"),
+    );
+    const shimmedServiceStation = layout.nodes.find((n) =>
+      n.label.includes("syncBillingLedgerService"),
+    );
+    const shimmedOpenApiConnector = layout.nodes.find((n) =>
+      n.label.includes("stripe-demo.example"),
+    );
+
+    assert.ok(callerStation);
+    assert.equal(callerStation.isShimmed, undefined, "AST caller station must not be marked shimmed");
+    assert.ok(shimmedServiceStation, "First-party Service target must unroll as a real station node");
+    assert.equal(shimmedServiceStation.isShimmed, true, "Bridged first-party station must carry isShimmed: true");
+    assert.equal(shimmedServiceStation.shimLabel, "Webhook adapter");
+    assert.ok(shimmedServiceStation.height >= 51, "Shimmed station must reserve 20px solid+diagonal header height");
+    assert.ok(shimmedOpenApiConnector, "OpenAPI targetConnector must render as an egress station");
+    assert.equal(shimmedOpenApiConnector.isShimmed, true, "OpenAPI targetConnector station must carry isShimmed: true");
+    assert.equal(shimmedOpenApiConnector.shimLabel, "Billing OpenAPI");
+    assert.ok(shimmedOpenApiConnector.height >= 51, "Shimmed OpenAPI connector station must reserve 20px header height");
+
+    const shimmedFoldedFn = callerStation.foldedFunctions?.find((fn) =>
+      (fn.rawLabel ?? fn.label).includes("resolveBillingSpecContract"),
+    );
+    assert.ok(shimmedFoldedFn, "resolveBillingSpecContract folds as micro-node onto caller station");
+    assert.equal(shimmedFoldedFn.isShimmed, true, "Folded shimmed helper must carry isShimmed: true");
+  }
+
+  const localSvc = localLayout.nodes.find((n) => n.label.includes("syncBillingLedgerService"))!;
+  const hydratedSvc = hydratedLayout.nodes.find((n) => n.label.includes("syncBillingLedgerService"))!;
+  assert.equal(hydratedSvc.x, localSvc.x);
+  assert.equal(hydratedSvc.y, localSvc.y);
+  assert.equal(hydratedSvc.height, localSvc.height);
+});
+
+test("computeCloudLayoutTimeoutMs dynamically scales timeout for 3,000-node enterprise repos and respects overrides", () => {
+  // Small graphs clamp to the 30s minimum (never the old 15s cutoff)
+  assert.equal(computeCloudLayoutTimeoutMs(0), 30_000);
+  assert.equal(computeCloudLayoutTimeoutMs(100), 30_000);
+  assert.equal(computeCloudLayoutTimeoutMs(600), 30_000);
+
+  // Mid-to-large enterprise graphs scale linearly (20_000 + nodes * 15)
+  assert.equal(computeCloudLayoutTimeoutMs(1_500), 42_500);
+  assert.equal(computeCloudLayoutTimeoutMs(3_000), 65_000);
+
+  // Massive graphs cap at 90s
+  assert.equal(computeCloudLayoutTimeoutMs(8_000), 90_000);
+
+  // Explicit options.timeoutMs is honored
+  assert.equal(computeCloudLayoutTimeoutMs(3_000, 12_500), 12_500);
+});
+
+test("runSingleFlightLayoutBuild coalesces concurrent calls by cacheKey and cleans up on both success and failure", async () => {
+  const inFlight = new Map<string, Promise<string>>();
+  let callCount = 0;
+
+  const p1 = runSingleFlightLayoutBuild(inFlight, "key-a", async () => {
+    callCount++;
+    await new Promise((r) => setTimeout(r, 40));
+    return "layout-a";
+  });
+  const p2 = runSingleFlightLayoutBuild(inFlight, "key-a", async () => {
+    callCount++;
+    return "duplicate-should-not-run";
+  });
+  const p3 = runSingleFlightLayoutBuild(inFlight, "key-b", async () => {
+    callCount++;
+    await new Promise((r) => setTimeout(r, 20));
+    return "layout-b";
+  });
+
+  assert.equal(inFlight.size, 2);
+  const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+  assert.equal(r1, "layout-a");
+  assert.equal(r2, "layout-a");
+  assert.equal(r3, "layout-b");
+  assert.equal(callCount, 2, "Expected 1 build for key-a and 1 build for key-b");
+  assert.equal(inFlight.size, 0, "Expected inFlight map to be empty after settlement");
+
+  // Verify cleanup in finally when factory rejects
+  await assert.rejects(
+    runSingleFlightLayoutBuild(inFlight, "key-err", async () => {
+      await new Promise((r) => setTimeout(r, 10));
+      throw new Error("worker boom");
+    }),
+    /worker boom/,
+  );
+  assert.equal(inFlight.size, 0, "Expected failed key-err to be deleted in finally");
+});
+
+test("GET /api/layout deduplicates concurrent cold startup requests into a single POST /v1/layout Worker call", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "chomp-layout-dedup-"));
+  const dbPath = join(tempDir, ".chomp", "graph.db");
+
+  let workerPostCount = 0;
+  const upstreamServer = createServer((req, res) => {
+    if (req.method === "POST" && req.url === "/v1/layout") {
+      workerPostCount++;
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(Buffer.from(c)));
+      req.on("end", () => {
+        setTimeout(() => {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          const responsePayload = executeStatelessLayout(parsed);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(responsePayload));
+        }, 75);
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolveListen) =>
+    upstreamServer.listen(0, "127.0.0.1", () => resolveListen()),
+  );
+  const upstreamPort = (upstreamServer.address() as { port: number }).port;
+  const upstreamUrl = `http://127.0.0.1:${upstreamPort}`;
+
+  const storage = createSQLiteStorage(dbPath);
+  const graph = buildFixtureGraph();
+  await storage.saveRepresentationGraph(
+    {
+      id: "acme_secret_monorepo",
+      name: "acme-secret-monorepo",
+      path: tempDir,
+      extractorVersion: "0.2.44",
+    },
+    graph,
+  );
+  await storage.close();
+
+  const app = express();
+  const state = createUiServerState({
+    port: 0,
+    resolvedTarget: tempDir,
+    repoName: "acme-secret-monorepo",
+    dbPath,
+    explicitDbOption: dbPath,
+    pinToResolvedTarget: true,
+    debug: false,
+    cloudUrl: upstreamUrl,
+    remote: true,
+    resolvedCloudApiUrl: upstreamUrl,
+    isMasterLocalMode: false,
+    localWebDir: null,
+    localDaemonUrl: "http://127.0.0.1:0",
+    url: "https://app.getchomp.dev",
+    statusTracker: createBuildStatusTracker(),
+  });
+  // Prevent background child-process port hydration from spawning during this route test
+  state.initialPortHydrationTriggered = true;
+  registerLayoutRoutes(app, state);
+
+  const apiServer = createServer(app);
+  await new Promise<void>((resolveListen) =>
+    apiServer.listen(0, "127.0.0.1", () => resolveListen()),
+  );
+  const apiPort = (apiServer.address() as { port: number }).port;
+
+  try {
+    const [res1, res2, res3] = await Promise.all([
+      fetch(`http://127.0.0.1:${apiPort}/api/layout`),
+      fetch(`http://127.0.0.1:${apiPort}/api/layout`),
+      fetch(`http://127.0.0.1:${apiPort}/api/layout`),
+    ]);
+
+    assert.equal(res1.status, 200);
+    assert.equal(res2.status, 200);
+    assert.equal(res3.status, 200);
+
+    const [b1, b2, b3] = await Promise.all([res1.json(), res2.json(), res3.json()]);
+    assert.equal(workerPostCount, 1, "Expected 3 concurrent /api/layout polls to share 1 Worker POST");
+    assert.equal((b1 as any).nodes.length, (b2 as any).nodes.length);
+    assert.equal((b2 as any).nodes.length, (b3 as any).nodes.length);
+    assert.equal(state.layoutInFlight.size, 0, "Expected layoutInFlight to clean up after completion");
+  } finally {
+    await new Promise<void>((r) => apiServer.close(() => r()));
+    await new Promise<void>((r) => upstreamServer.close(() => r()));
+    rmSync(tempDir, { recursive: true, force: true });
+  }
 });

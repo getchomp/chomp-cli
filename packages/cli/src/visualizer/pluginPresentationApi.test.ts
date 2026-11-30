@@ -16,7 +16,7 @@ import {
   startPluginRun,
   type PluginRunMap,
 } from "./pluginPresentationApi.js";
-import type { EntityOverlayItem } from "./types.js";
+import type { EntityOverlayItem } from "@getchomp/core";
 
 const presentation = (issueCount: number, badge = "79/100 (C)") => ({
   version: 1,
@@ -210,6 +210,31 @@ describe("Plugin presentation API model ([PAT-VIS-36])", () => {
     assert.equal(structural.length, 1);
     assert.equal(structural[0]!.entityId, "fn-button");
     assert.equal(structural[0]!.layer, "L1_SHIMS");
+
+    // L1_PORTS schema-only rows do not rotate structureFp, whereas port fault diagnostics do
+    const cleanPort = overlay({
+      entityId: "fn-button",
+      layer: "L1_PORTS",
+      source: "chomp-ports",
+      payload: { tier: "typechecked", outputType: "void" },
+    });
+    const faultPort = overlay({
+      entityId: "fn-button",
+      layer: "L1_PORTS",
+      source: "chomp-ports",
+      payload: {
+        tier: "typechecked",
+        diagnostics: [{ kind: "TS_CALL_MISMATCH", tsCode: 2345, message: "err" }],
+      },
+    });
+    assert.equal(
+      overlaysForStructureFingerprint(splitOverlays([cleanPort]), false).length,
+      0,
+    );
+    assert.equal(
+      overlaysForStructureFingerprint(splitOverlays([faultPort]), false).length,
+      1,
+    );
   });
 
   it("aggregates multi-package repoHeadline, description, items, and repoPrompt cleanly across packages", () => {
@@ -254,13 +279,13 @@ describe("Plugin presentation API model ([PAT-VIS-36])", () => {
         }),
       ],
       nodes,
-      registry: [{ name: "local-shims", displayName: "Custom links", layer: "L1_SHIMS" }],
+      registry: [{ name: "local-shims", displayName: "Custom adapters", layer: "L1_SHIMS" }],
       runs: {},
       structureFp: "sfp",
     });
 
     const p = overview.plugins[0]!;
-    assert.equal(p.displayName, "Custom links");
+    assert.equal(p.displayName, "Custom adapters");
     assert.equal(p.summary?.status, "warn");
     assert.equal(p.summary?.headline, "5 unhandled calls");
     assert.equal(p.summary?.description, "Connects dynamic calls to unlock full flows.");
@@ -297,10 +322,10 @@ describe("Plugin presentation API model ([PAT-VIS-36])", () => {
         },
         {
           name: "local-shims",
-          displayName: "Custom links",
+          displayName: "Custom adapters",
           order: 10,
           layer: "L1_SHIMS",
-          description: "Bridges runtime connections static code analysis can't prove.",
+          description: "Connects unhandled patterns and external specs to the graph.",
         },
       ],
       runs: {},
@@ -309,7 +334,7 @@ describe("Plugin presentation API model ([PAT-VIS-36])", () => {
 
     assert.deepEqual(
       overview.plugins.map((entry) => entry.displayName),
-      ["Custom links", "Enrich nodes", "Design system"],
+      ["Custom adapters", "Enrich nodes", "Design system"],
     );
     const enrichEntry = overview.plugins.find((entry) => entry.source === "enrich-nodes")!;
     assert.equal(enrichEntry.overlayCount, 0);
@@ -462,5 +487,56 @@ describe("Plugin presentation API model ([PAT-VIS-36])", () => {
     assert.equal(stagingEntity.length, 1);
     assert.equal(stagingEntity[0]!.environment, "staging");
     assert.equal(stagingEntity[0]!.presentation.summary?.badge?.text, "staging endpoint");
+  });
+
+  it("auto-hides inapplicable plugins from HUD (status 'n/a', hideInHud: true) while surfacing inapplicableReason for Settings ([PAT-VIS-36])", () => {
+    const overviewBackend = buildPluginsOverview({
+      pluginOverlays: [],
+      nodes,
+      registry: [
+        {
+          name: "design-system",
+          displayName: "Design system",
+          layer: "L1_DESIGN_SYSTEM",
+          description: "Audits design tokens and components.",
+          applicable: false,
+          inapplicableReason: "Not applicable — no frontend packages detected",
+          inapplicableHudStatus: "No frontend packages found",
+        },
+      ],
+      runs: {},
+      structureFp: "sfp",
+    });
+
+    const ds = overviewBackend.plugins[0]!;
+    assert.equal(ds.applicable, false);
+    assert.equal(
+      ds.inapplicableReason,
+      "Not applicable — no frontend packages detected",
+    );
+    assert.equal(ds.summary?.status, "n/a");
+    assert.equal(ds.summary?.headline, "No frontend packages found");
+    assert.equal(ds.summary?.hideInHud, true);
+
+    const overviewFrontend = buildPluginsOverview({
+      pluginOverlays: [],
+      nodes,
+      registry: [
+        {
+          name: "design-system",
+          displayName: "Design system",
+          layer: "L1_DESIGN_SYSTEM",
+          description: "Audits design tokens and components.",
+          applicable: true,
+        },
+      ],
+      runs: {},
+      structureFp: "sfp",
+    });
+    assert.notEqual(
+      overviewBackend.fingerprint.pluginFp,
+      overviewFrontend.fingerprint.pluginFp,
+      "Applicability flip must rotate pluginFp",
+    );
   });
 });

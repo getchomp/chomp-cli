@@ -31,6 +31,48 @@ chomp ui
 
 ---
 
+## How the Map Works
+
+Chomp extracts what static code can prove and organizes it cleanly into everyday building blocks:
+
+- **Packages & Boundaries:** Monorepo packages, classes, namespaces, and startup code blocks.
+- **Nodes:** The routes, pages, components, exported functions, public methods, CLI commands, and MCP tools inside your repo.
+- **Connections:** Verified calls, React/JSX component renders, route bindings, and inheritance links.
+- **External Calls:** Outgoing calls leaving your repo to databases, caches, queues, external HTTP APIs, and third-party npm packages.
+- **`? N unresolved` (Incomplete Truth):** Calls too dynamic or custom for static analysis to prove. Chomp marks them honestly instead of guessing—and lets you wire them cleanly via **Bridges**.
+- **Guided Flows & `Hide inactive nodes`:** Curated, branch-aware step-by-step tours (`chomp.stories.json` / `chomp_manage_stories`) with an isolated focus mode and shareable `?flow=` links for 60-second PR and system walkthroughs.
+
+---
+
+## AI Coding Agent Integration (MCP)
+
+`@getchomp/mcp` connects **Cursor**, **Claude Code**, **Kiro**, **Windsurf**, and **Antigravity** to the same local map:
+
+| MCP Tool | Purpose |
+| :--- | :--- |
+| `chomp_get_nodes` | Batch-look up exact node IDs (`search_terms`, `file_paths`, package, or type) in one call before reading files. |
+| `chomp_get_edges` | Trace verified callers, callees, and component renders from node IDs. |
+| `chomp_get_blast_radius` | Compute upstream callers, downstream side effects, affected entry points, and input/output types before editing. |
+| `chomp_get_diff` | Unified post-edit verification gate: compares pending or branch changes (`ADDED`, `MODIFIED`, `REMOVED`) and checks newly introduced boundary violations, redundant wrappers, duplicate flows, and design-system drift in one call. |
+| `chomp_create_view` | Open a focused Spotlight view in Chomp Map when answering architectural questions or walkthroughs. |
+| `chomp_manage_stories` | Author, update, or validate curated **Guided flows** (`chomp.stories.json`) with branch-resilient selectors and shareable `?flow=<id>&focus=1` links. |
+| `chomp_audit_health` | Surface `? unresolved` calls, unwired entry points, uncalled exports, and missing cross-package links. |
+| `chomp_find_redundancies` | Detect pass-through wrapper functions, duplicate call flows, and duplicated symbols. |
+| `chomp_check_boundaries` | Analyze package tiers, circular dependencies, and cross-package layer boundaries. |
+| `chomp_get_conventions` | Inspect built-in framework patterns and `chomp.config.json#conventions` rules. |
+
+---
+
+## Built-In Map Plugins
+
+| Plugin | HUD Name | MCP Tool(s) | What It Does |
+| :--- | :--- | :--- | :--- |
+| `design-system` | **Design system** | `chomp_audit_design_system`, `chomp_diff_design_system` | Audits design tokens, WCAG contrast ratios, hardcoded literals, and duplicate UI components before/after frontend edits. |
+| `local-shims` | **Bridges** | `chomp_local_shims` | Connects dynamic calls, dependency injection, event buses, and external API specs to unlock more of the map. |
+| `enrich-nodes` | **Summaries** | `chomp_enrich_nodes` | Stores plain-English names and summaries per node, automatically flagging them stale when code changes. |
+
+---
+
 ## Packages in This Open-Core Workspace
 
 | Package | Version | Role |

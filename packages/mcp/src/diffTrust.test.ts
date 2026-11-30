@@ -4,9 +4,20 @@ import { execFileSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { CORE_EXTRACTOR_VERSION, analyzeTarget } from "@chomp/core";
-import { createSQLiteStorage } from "@chomp/db";
-import { computeGraphDeltaWithShims, invalidateMcpGraphCache } from "./index.js";
+import { CORE_EXTRACTOR_VERSION, analyzeTarget } from "@getchomp/core";
+import { createSQLiteStorage } from "@getchomp/db";
+import {
+  computeArchitecturalDiffGate,
+  computeGitRefDeltaWithShims,
+  computeGraphDeltaWithShims,
+  formatCompactMcpDiff,
+  formatCompactMcpEdges,
+  formatCompactMcpNodes,
+  invalidateMcpGraphCache,
+  resolveLiveAndBaseGraphsForMcp,
+} from "./index.js";
+import { formatCompactDesignSystemAudit } from "./designSystemPlugin.js";
+import { filterNodesForMcp } from "./intelligence.js";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../../..");
 const FIXTURE_DIR = resolve(REPO_ROOT, "fixtures/test-repos/diff-export-removal");
@@ -258,5 +269,805 @@ describe("computeGraphDeltaWithShims trust & staleness ([PAT-MCP-02], [PAT-DB-03
     assert.ok(delta.stalenessReasons?.some((r) => r.code === "DIRTY_BASE_SNAPSHOT"));
     assert.deepEqual(delta.nodes, {});
     assert.deepEqual(delta.edges, {});
+  });
+
+  it("computes committed branch-to-branch deltas via computeGitRefDeltaWithShims without requiring a fresh graph.db", async () => {
+    const { repoDir, dbPath } = setupGitFixtureCopy("branch-ref-delta");
+    runGit(repoDir, ["branch", "-M", "main"]);
+    const mainSha = runGit(repoDir, ["rev-parse", "HEAD"]);
+
+    runGit(repoDir, ["checkout", "-q", "-b", "feat/mcp-branch-diff"]);
+    const registryPath = join(repoDir, "src/content/registry.ts");
+    writeFileSync(
+      registryPath,
+      `${readFileSync(registryPath, "utf8")}\nexport function mcpAddedContract(): boolean { return true; }\n`,
+      "utf8",
+    );
+    runGit(repoDir, ["add", "."]);
+    runGit(repoDir, ["commit", "-q", "-m", "add mcpAddedContract"]);
+    const featSha = runGit(repoDir, ["rev-parse", "HEAD"]);
+
+    const delta = await computeGitRefDeltaWithShims(repoDir, {
+      baseRef: "main",
+      targetRef: "feat/mcp-branch-diff",
+      dbPath,
+    });
+    assert.equal(delta.baseStatus, "FRESH");
+    assert.equal(delta.baseRef, "main");
+    assert.equal(delta.targetRef, "feat/mcp-branch-diff");
+    assert.equal(delta.baseCommitSha, mainSha);
+    assert.equal(delta.targetCommitSha, featSha);
+    assert.equal(delta.isWorkingTreeSnapshot, false);
+    const counts = summarizeStatuses(delta.nodes);
+    assert.equal(counts.ADDED, 1);
+    assert.equal(counts.REMOVED, 0);
+  });
+
+  it("formatCompactMcpDiff strips DEPLOYMENT_UNIT analyzedFiles bloat, external package import noise, and snippets while preserving contract diffs", () => {
+    const rawDelta: any = {
+      baseStatus: "FRESH",
+      baseCommitSha: "aaa111",
+      targetCommitSha: "bbb222",
+      nodes: {
+        du1: {
+          status: "MODIFIED",
+          base: {
+            id: "du1",
+            name: "Deployment Unit: web",
+            type: "BOUNDARY",
+            entityType: "DEPLOYMENT_UNIT",
+            evidence: { filePath: "apps/web/package.json", lineNumber: 1 },
+            metadata: { analyzedFiles: Array.from({ length: 200 }, (_, i) => `apps/web/src/f${i}.tsx`) },
+          },
+          target: {
+            id: "du1",
+            name: "Deployment Unit: web",
+            type: "BOUNDARY",
+            entityType: "DEPLOYMENT_UNIT",
+            evidence: { filePath: "apps/web/package.json", lineNumber: 1 },
+            metadata: { analyzedFiles: Array.from({ length: 201 }, (_, i) => `apps/web/src/f${i}.tsx`) },
+          },
+        },
+        extReact: {
+          status: "MODIFIED",
+          base: {
+            id: "extReact",
+            name: "Package: react",
+            type: "OPEN_CONNECTOR",
+            entityType: "EXTERNAL_PACKAGE",
+            evidence: Array.from({ length: 50 }, (_, i) => ({ filePath: `f${i}.tsx`, lineNumber: 1, snippet: "import React from 'react';" })),
+          },
+          target: {
+            id: "extReact",
+            name: "Package: react",
+            type: "OPEN_CONNECTOR",
+            entityType: "EXTERNAL_PACKAGE",
+            evidence: Array.from({ length: 51 }, (_, i) => ({ filePath: `f${i}.tsx`, lineNumber: 1, snippet: "import React from 'react';" })),
+          },
+        },
+        fnToolbar: {
+          status: "ADDED",
+          target: {
+            id: "fnToolbar",
+            name: "Component: FilterSummaryToolbar",
+            type: "CONTRACT",
+            entityType: "REACT_COMPONENT",
+            evidence: { filePath: "packages/ui/src/cars/FilterSummaryToolbar.tsx", lineNumber: 12, snippet: "export function FilterSummaryToolbar() { ... }" },
+          },
+        },
+        fnScreen: {
+          status: "MODIFIED",
+          base: {
+            id: "fnScreen",
+            name: "Component: VirtualizedListScreen",
+            type: "CONTRACT",
+            entityType: "REACT_COMPONENT",
+            metadata: { inputTypes: ["void"], outputType: "JSX.Element" },
+            evidence: { filePath: "packages/app/features/virtualized-list/screen.tsx", lineNumber: 20, snippet: "old body" },
+          },
+          target: {
+            id: "fnScreen",
+            name: "Component: VirtualizedListScreen",
+            type: "CONTRACT",
+            entityType: "REACT_COMPONENT",
+            metadata: { inputTypes: ["FilterProps"], outputType: "JSX.Element" },
+            evidence: { filePath: "packages/app/features/virtualized-list/screen.tsx", lineNumber: 22, snippet: "new body" },
+          },
+        },
+      },
+      edges: {
+        eCrossPkg: {
+          status: "ADDED",
+          target: {
+            id: "eCrossPkg",
+            entityType: "RENDERS",
+            name: "Renders: FilterSummaryToolbar",
+            sourceId: "fnScreen",
+            targetId: "fnToolbar",
+            evidence: { filePath: "packages/app/features/virtualized-list/screen.tsx", lineNumber: 48, snippet: "<FilterSummaryToolbar />" },
+          },
+        },
+        eHookNoise: {
+          status: "ADDED",
+          target: {
+            id: "eHookNoise",
+            entityType: "CALL",
+            name: "Call: useState()",
+            sourceId: "fnToolbar",
+            targetId: "extReact",
+            evidence: { filePath: "packages/ui/src/cars/FilterSummaryToolbar.tsx", lineNumber: 15, snippet: "useState('')" },
+          },
+        },
+      },
+    };
+
+    const verboseJson = JSON.stringify(formatCompactMcpDiff(rawDelta, { verbose: true }));
+    const compact = formatCompactMcpDiff(rawDelta);
+    const compactJson = JSON.stringify(compact);
+
+    assert.ok(compactJson.length < verboseJson.length * 0.15, `Expected >85% payload reduction, got ${compactJson.length} vs ${verboseJson.length}`);
+    assert.equal(compactJson.includes("analyzedFiles"), false);
+    assert.equal(compactJson.includes("snippet"), false);
+    assert.equal("du1" in compact.nodes, false);
+    assert.equal("extReact" in compact.nodes, false);
+    assert.equal(compact.nodes.fnToolbar?.status, "ADDED");
+    assert.equal(compact.nodes.fnToolbar?.file, "packages/ui/src/cars/FilterSummaryToolbar.tsx:12");
+    assert.deepEqual(compact.nodes.fnScreen?.signatureChange, {
+      from: "(void) => JSX.Element",
+      to: "(FilterProps) => JSX.Element",
+    });
+    assert.equal("eCrossPkg" in compact.edges, true);
+    assert.equal("eHookNoise" in compact.edges, false);
+  });
+
+  it("compacts chomp_get_nodes / chomp_get_edges payloads and avoids EXTERNAL_PACKAGE filePath leakage", () => {
+    const sampleNodes = [
+      {
+        id: "duApp",
+        name: "Deployment Unit: @acme/app",
+        type: "BOUNDARY",
+        entityType: "DEPLOYMENT_UNIT",
+        evidence: { filePath: "packages/app" },
+        metadata: {
+          analyzedFiles: Array.from({ length: 40 }, (_, i) => `packages/app/file_${i}.tsx`),
+        },
+      },
+      {
+        id: "extReact",
+        name: "Package: react",
+        type: "OPEN_CONNECTOR",
+        entityType: "EXTERNAL_PACKAGE",
+        evidence: Array.from({ length: 25 }, (_, i) => ({
+          filePath: `packages/app/comp_${i}.tsx`,
+          lineNumber: 1,
+          snippet: 'import React from "react";',
+        })),
+      },
+      {
+        id: "fnComp",
+        name: "Exported Function: BigWidget",
+        type: "CONTRACT",
+        entityType: "EXPORTED_FUNCTION",
+        parentBoundaryId: "duApp",
+        evidence: {
+          filePath: "packages/app/comp_0.tsx",
+          lineNumber: 12,
+          snippet: "export function BigWidget(props: BigWidgetProps) { ... }",
+        },
+        metadata: {
+          bodyHash: "deadbeef",
+          portValves: {
+            tier: "syntactic",
+            inputs: [
+              {
+                name: "props",
+                type: "BigWidgetProps",
+                fields: Array.from({ length: 30 }, (_, i) => ({
+                  name: `prop_${i}`,
+                  type: "string",
+                  optional: true,
+                })),
+              },
+            ],
+            output: { type: "JSX.Element" },
+          },
+        },
+      },
+    ];
+
+    const filteredByFile = filterNodesForMcp(
+      { extractorVersion: "0.2.45", analyzedAt: "2026-11-28T00:00:00Z", nodes: sampleNodes as any, edges: [] },
+      { filePath: "comp_0.tsx" },
+    );
+    assert.deepEqual(filteredByFile.map((n) => n.id), ["fnComp"]);
+
+    const compactNodes = formatCompactMcpNodes(sampleNodes);
+    const compactJson = JSON.stringify(compactNodes);
+    const rawJson = JSON.stringify(sampleNodes);
+    assert.ok(compactJson.length < rawJson.length * 0.25);
+    assert.equal(compactJson.includes("analyzedFiles"), false);
+    assert.equal(compactJson.includes("snippet"), false);
+    assert.equal(compactJson.includes("prop_15"), false);
+    assert.equal(compactNodes[0]?.metadata?.analyzedFileCount, 40);
+    assert.equal(compactNodes[1]?.evidenceCount, 25);
+    assert.equal(compactNodes[1]?.evidence?.length, 3);
+    assert.deepEqual(compactNodes[2]?.metadata?.signature, {
+      inputs: ["props: BigWidgetProps"],
+      output: "JSX.Element",
+    });
+
+    const compactEdges = formatCompactMcpEdges([
+      {
+        id: "eBuiltin",
+        name: "Call: items.map()",
+        entityType: "DYNAMIC_OR_INFERRED",
+        sourceId: "fnComp",
+        evidence: { filePath: "packages/app/comp_0.tsx", lineNumber: 20, snippet: "items.map(...)" },
+        metadata: { resolutionClass: "BUILTIN_OR_PLATFORM" },
+      },
+      {
+        id: "eGap",
+        name: "Call: unknownHelper()",
+        entityType: "DYNAMIC_OR_INFERRED",
+        sourceId: "fnComp",
+        evidence: { filePath: "packages/app/comp_0.tsx", lineNumber: 22, snippet: "unknownHelper()" },
+        metadata: { resolutionClass: "KNOWABLE_GAP", targetSymbol: "unknownHelper" },
+      },
+    ]);
+    assert.equal(compactEdges.length, 1);
+    assert.equal(compactEdges[0]?.id, "eGap");
+    assert.equal("snippet" in (compactEdges[0]?.evidence ?? {}), false);
+
+    // limit prioritizes executable CONTRACT and BOUNDARY over EXPORTED_TYPE and EXTERNAL_PACKAGE
+    const mixedForLimit = [
+      { id: "t1", name: "Type: Foo", type: "CONTRACT", entityType: "EXPORTED_TYPE" },
+      { id: "ext1", name: "Package: zod", type: "OPEN_CONNECTOR", entityType: "EXTERNAL_PACKAGE" },
+      { id: "fn1", name: "Exported Function: runApp", type: "CONTRACT", entityType: "EXPORTED_FUNCTION" },
+      { id: "du1", name: "Deployment Unit: app", type: "BOUNDARY", entityType: "DEPLOYMENT_UNIT" },
+    ];
+    const limited = formatCompactMcpNodes(mixedForLimit, { limit: 2 });
+    assert.deepEqual(limited.map((n) => n.id), ["fn1", "du1"]);
+  });
+
+  it("evaluates live dirty working tree and reports only newly introduced middlemen in architecturalGate", async () => {
+    const repoDir = join(SCRATCH, "live-arch-gate");
+    cpSync(FIXTURE_DIR, repoDir, { recursive: true });
+    runGit(repoDir, ["init", "-b", "main"]);
+    runGit(repoDir, ["config", "user.email", "test@chomp.dev"]);
+    runGit(repoDir, ["config", "user.name", "Chomp Test"]);
+
+    // Seed a pre-existing pass-through wrapper in the committed base repo
+    const srcDir = join(repoDir, "src");
+    mkdirSync(srcDir, { recursive: true });
+    writeFileSync(
+      join(srcDir, "legacyRelay.ts"),
+      [
+        'import { helper } from "./helper";',
+        "export function legacyRelay(x: string) { return helper(x); }",
+        "export function entryCaller() { return legacyRelay('hi'); }",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      join(srcDir, "helper.ts"),
+      "export function helper(x: string) { return x.toUpperCase(); }\n",
+      "utf8",
+    );
+    runGit(repoDir, ["add", "."]);
+    runGit(repoDir, ["commit", "-m", "chore: seed pre-existing wrapper"]);
+
+    const headSha = runGit(repoDir, ["rev-parse", "HEAD"]);
+    const dbDir = join(repoDir, ".chomp");
+    mkdirSync(dbDir, { recursive: true });
+    const dbPath = join(dbDir, "graph.db");
+    const baseGraph = analyzeTarget(repoDir, CORE_EXTRACTOR_VERSION, headSha);
+    const storage = createSQLiteStorage(dbPath);
+    try {
+      await storage.saveRepresentationGraph(
+        {
+          id: "live-arch-gate",
+          name: "live-arch-gate",
+          path: repoDir,
+          extractorVersion: CORE_EXTRACTOR_VERSION,
+          commitSha: headSha,
+        },
+        baseGraph,
+      );
+    } finally {
+      await storage.close();
+    }
+
+    // Dirty the working tree with a NEW pass-through wrapper
+    writeFileSync(
+      join(srcDir, "newWrapper.ts"),
+      [
+        'import { helper } from "./helper";',
+        "export function newWrapper(x: string) { return helper(x); }",
+        "export function secondCaller() { return newWrapper('yo'); }",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const resolved = await resolveLiveAndBaseGraphsForMcp(repoDir, dbPath, "live-arch-gate", {
+      needBaseGraph: true,
+    });
+    assert.equal(resolved.evaluatedSource, "WORKING_TREE");
+    assert.ok(resolved.baseGraph);
+
+    const gate = computeArchitecturalDiffGate(resolved.baseGraph!, resolved.targetGraph, {
+      repoPath: repoDir,
+    });
+    assert.equal(gate.gateStatus, "WARN");
+    assert.equal(gate.summary.newPassThroughWrapperCount, 1);
+    assert.equal(gate.newPassThroughWrappers[0]?.middleman.label, "newWrapper");
+
+    const delta = await computeGraphDeltaWithShims(repoDir, dbPath, "live-arch-gate");
+    const compact = formatCompactMcpDiff(delta);
+    assert.equal((compact as any).architecturalGate?.gateStatus, "WARN");
+    assert.equal((compact as any).architecturalGate?.summary.newPassThroughWrapperCount, 1);
+  });
+
+  it("compacts chomp_audit_design_system by >85% while preserving pavedRoadBlueprint, semanticTokens, and verbose opt-in", () => {
+    const tokenNames = Array.from({ length: 80 }, (_, i) => `--surface-${i}`);
+    const syntheticReport: any = {
+      plugin: { name: "design-system", version: "2.1.0", layer: "L1_DESIGN_SYSTEM", runId: "r1", overlaysPersisted: 25, durationMs: 42 },
+      system: { mode: "adhere", modeReason: "tokens found", configPath: null, configWarnings: [], packages: [{ dir: "apps/web", name: "@acme/web", frontend: true, reason: "react" }], atomCatalog: ["Button", "Input"], tokenSources: ["globals.css"], tierSources: { config: 0, derived: 80, scoped: 0, "theme-bridge": 10 }, themesObserved: ["root", "dark"], primaryTokenFiles: ["globals.css"] },
+      coverage: { unsupportedFiles: [], contrastUnresolved: [], tokensOutsideSystem: [], notes: [] },
+      baseline: { exists: true, path: ".chomp/plugins/design-system/baseline.json" },
+      summary: { bypassedAtomCount: 2, siblingAtomOverlapCount: 0, nestedInteractiveCount: 0, unextractedShapeCount: 0, parallelTwinGroupCount: 0, callSiteOverrideCount: 0, invariantViolationCount: 0, composabilityIssueCount: 0, structuralJsxCloneCount: 0, undefinedTokenCount: 1, undefinedCssClassCount: 0, unbackedSemanticTokenCount: 0, themeSymmetryIssueCount: 0, contrastFailureCount: 0 },
+      routeComposition: Array.from({ length: 15 }, (_, i) => ({ routeId: `r${i}`, routeLabel: `/page-${i}`, tree: { children: Array.from({ length: 20 }, (_, j) => ({ id: `c_${i}_${j}`, filePath: "apps/web/comp.tsx" })) } })),
+      atomicHierarchy: { tierCounts: { ATOM: 10 }, byTier: { ATOM: Array.from({ length: 25 }, (_, i) => ({ entityId: `a${i}`, label: `Atom${i}`, filePath: "apps/web/Atoms.tsx" })) } },
+      alignmentAudit: {
+        bypassedAtoms: [
+          { atomTarget: "Button", bypassingComponent: "Toolbar", bypassingTier: "MOLECULE", filePath: "apps/web/Toolbar.tsx", lineNumber: 14, snippet: "<button className='raw'>Click</button>", recommendation: "Use <Button>" },
+          { atomTarget: "Input", bypassingComponent: "Toolbar", bypassingTier: "MOLECULE", filePath: "apps/web/Toolbar.tsx", lineNumber: 19, snippet: "<input className='raw' />", recommendation: "Use <Input>" },
+        ],
+        siblingAtomOverlaps: [],
+        nestedInteractive: [],
+        unextractedShapes: [],
+        parallelTwins: [],
+        callSiteOverrides: [],
+        propApiDrift: [],
+        invariantViolations: [],
+        composabilityIssues: [],
+      },
+      dryAudit: { structuralJsxClones: [], atomicConsolidation: [], duplicateCssTokens: [] },
+      derivedTokens: [],
+      agentExtendability: {
+        overallScore: 92,
+        grade: "A",
+        evidenceNotes: [],
+        measures: { tokenAdherence: 96, atomAdoption: 90, dryness: 92, encapsulation: 90 },
+        pavedRoadBlueprint: {
+          canonicalTokensByRole: { surfaces: ["--surface-0"], text: ["--text-primary"], borders: ["--border-default"], accents: ["--accent"], states: [] },
+          reusableBuildingBlocks: [{ entityId: "btn1", label: "Button", atomicTier: "ATOM", filePath: "apps/web/Atoms.tsx", rendersInDegree: 18, propSignature: "ButtonProps" }],
+          missingPrimitivesToExtract: [],
+          extensionRules: ["Reuse <Button> and <Input> from Atoms.tsx"],
+        },
+      },
+      tokenCatalog: {
+        primitive: Array.from({ length: 120 }, (_, i) => `--gray-${i}`),
+        semantic: tokenNames,
+        component: Array.from({ length: 50 }, (_, i) => `--btn-slot-${i}`),
+        themeBridge: ["--color-surface"],
+      },
+      tokenRegistry: [
+        ...tokenNames.map((name, i) => ({
+          name,
+          tier: "semantic",
+          declarations: [{ filePath: "globals.css", lineNumber: i + 1, selector: ":root", themeContext: "root", value: `#1122${String(i % 99).padStart(2, "0")}` }],
+          valuesByTheme: {},
+          usages: Array.from({ length: 15 }, (_, u) => ({ filePath: `comp_${u}.tsx`, lineNumber: u + 1, snippet: "color: var(--surface)" })),
+          contrastPairs: Array.from({ length: 8 }, (_, p) => ({ pairId: `p${p}`, darkRatio: 7.2, passesAll: true })),
+        })),
+        {
+          name: "--color-surface",
+          tier: "semantic",
+          declarations: [{ filePath: "globals.css", lineNumber: 200, selector: "@theme", themeContext: "theme-bridge", value: "var(--surface-0)" }],
+          valuesByTheme: {},
+          usages: [],
+          contrastPairs: [],
+        },
+      ],
+      atomicConsolidation: [
+        {
+          atomName: "Button",
+          description: "Interactive button primitive",
+          instanceCount: 20,
+          adopterCount: 18,
+          adoptionRate: 90,
+          distinctFiles: ["Toolbar.tsx"],
+          existingSharedComponent: { name: "Button", filePath: "apps/web/Atoms.tsx", lineNumber: 40 },
+          instances: Array.from({ length: 20 }, (_, i) => ({ componentName: `Comp${i}`, filePath: `Comp${i}.tsx`, lineNumber: i + 1, snippet: "<button>...</button>" })),
+          consolidationGuidance: "Import Button from Atoms.tsx",
+        },
+      ],
+      diagnostics: {
+        undefinedTokens: [{ name: "--missing-tok", occurrenceCount: 1, occurrences: [{ filePath: "Toolbar.tsx", lineNumber: 9, snippet: "var(--missing-tok)" }] }],
+        undefinedCssClasses: [],
+        duplicateTokens: [],
+        unusedTokens: [],
+        unbackedSemanticTokens: [],
+        themeSymmetryIssues: [],
+        typographyTuples: [],
+        typographyRoleClusters: [],
+        contextualStyleOverrides: [],
+        contrastFailures: [],
+        contrastAudits: Array.from({ length: 25 }, (_, i) => ({ pairId: `audit_${i}`, passesAll: true, dark: { fgHex: "#fff", bgHex: "#000", ratio: 21, passes: true } })),
+        dynamicClassPrefixes: [],
+        unusedCssSelectors: [],
+        hardcodedCssLiteralCount: 0,
+      },
+      components: Array.from({ length: 25 }, (_, i) => ({
+        entityId: `comp_${i}`,
+        label: `Component${i}`,
+        filePath: `apps/web/Component${i}.tsx`,
+        atomicTier: "MOLECULE",
+        uiKind: "interactive-control",
+        stylingConventions: ["tailwind"],
+        styleVector: { background: "var(--surface-0)", paddingX: "12px" },
+        inboundCallSites: Array.from({ length: 12 }, (_, k) => ({ caller: `Parent${k}`, filePath: `Parent${k}.tsx`, lineNumber: k })),
+        jsxCallSites: Array.from({ length: 12 }, (_, k) => ({ targetComponent: "Button", filePath: `Component${i}.tsx`, lineNumber: k, snippet: "<Button />" })),
+        propContract: [{ name: "title", type: "string", required: true }],
+        tokensConsumed: ["--surface-0"],
+        renderedComponents: ["Button"],
+        variantAxes: {},
+        arbitraryTailwind: [],
+        rawDomPrimitives: [],
+        inlineStyleLiterals: [],
+        health: { score: 95, status: "healthy" },
+      })),
+      recommendedHighlightNodeIds: ["comp_0"],
+      agentGuidance: ["Reuse <Button>"],
+    };
+
+    const fullJson = JSON.stringify(formatCompactDesignSystemAudit(syntheticReport, { verbose: true }));
+    const compact: any = formatCompactDesignSystemAudit(syntheticReport);
+    const compactJson = JSON.stringify(compact);
+
+    assert.ok(
+      compactJson.length < fullJson.length * 0.15,
+      `Expected >85% compaction, got ${compactJson.length} vs ${fullJson.length}`,
+    );
+    assert.equal("tokenRegistry" in compact, false);
+    assert.equal("routeComposition" in compact, false);
+    assert.equal("atomicHierarchy" in compact, false);
+    assert.equal(compactJson.includes("contrastAudits"), false);
+    assert.equal(compact.semanticTokens.length, 60);
+    assert.equal(compact.semanticTokens[0]?.name, "--surface-0");
+    assert.equal(compact.semanticTokens[0]?.value, "#112200");
+    assert.equal(compact.agentExtendability.score, 92);
+    assert.equal(
+      compact.agentExtendability.pavedRoadBlueprint.reusableBuildingBlocks[0]?.label,
+      "Button",
+    );
+    assert.equal(compact.components.length, 25);
+    assert.equal("jsxCallSites" in (compact.components[0] ?? {}), false);
+    assert.equal(compact.topIssuesSummary.bypassedAtoms?.count, 2);
+    assert.equal(compact.topIssuesSummary.undefinedTokens?.count, 1);
+    assert.equal("contrastFailures" in compact.topIssuesSummary, false);
+  });
+
+  it("does NOT flag argument-specializing helpers, multi-statement guards, test helpers, or cross-package facades as newPassThroughWrappers (0.2.46)", () => {
+    const repoDir = join(SCRATCH, "middleman-specialization-gate");
+    const utilsSrc = join(repoDir, "packages/utils/src");
+    const uiSrc = join(repoDir, "packages/ui/src");
+    mkdirSync(utilsSrc, { recursive: true });
+    mkdirSync(uiSrc, { recursive: true });
+
+    writeFileSync(
+      join(repoDir, "package.json"),
+      JSON.stringify({ name: "mono", private: true, workspaces: ["packages/*"] }, null, 2),
+      "utf8",
+    );
+    writeFileSync(
+      join(repoDir, "packages/utils/package.json"),
+      JSON.stringify({ name: "@acme/utils", version: "1.0.0" }, null, 2),
+      "utf8",
+    );
+    writeFileSync(
+      join(repoDir, "packages/ui/package.json"),
+      JSON.stringify(
+        { name: "@acme/ui", version: "1.0.0", dependencies: { "@acme/utils": "workspace:*" } },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    writeFileSync(
+      join(utilsSrc, "number.ts"),
+      [
+        "export function formatCurrency(value: number, opts?: { currency?: string; decimals?: number }) {",
+        "  return `${opts?.currency ?? '$'}${value.toFixed(opts?.decimals ?? 2)}`;",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      join(uiSrc, "number.ts"),
+      [
+        "export function formatNumber(n: number) {",
+        "  return String(n);",
+        "}",
+        "export function renderPriceCard(n: number) {",
+        "  return formatNumber(n);",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const baseGraph = analyzeTarget(repoDir, CORE_EXTRACTOR_VERSION);
+
+    // Add: (a) option-specializing helper, (b) null-guard helper, (c) unit test helper,
+    // and (d) refactor existing @acme/ui#formatNumber into a backward-compatible cross-package facade
+    writeFileSync(
+      join(utilsSrc, "number.ts"),
+      [
+        "export function formatCurrency(value: number, opts?: { currency?: string; decimals?: number }) {",
+        "  return `${opts?.currency ?? '$'}${value.toFixed(opts?.decimals ?? 2)}`;",
+        "}",
+        "export function formatCarPrice(price: number) {",
+        "  return formatCurrency(price, { currency: 'USD', decimals: 0 });",
+        "}",
+        "export function formatSafePrice(price?: number | null) {",
+        "  if (price == null) return '—';",
+        "  return formatCurrency(price);",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      join(utilsSrc, "number.test.ts"),
+      [
+        'import { formatCarPrice, formatSafePrice } from "./number";',
+        "export function callCarPriceForTest(n: number) { return formatCarPrice(n); }",
+        "export function runSuite() { return callCarPriceForTest(100) + formatSafePrice(null); }",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      join(uiSrc, "number.ts"),
+      [
+        'import { formatCarPrice } from "../../utils/src/number";',
+        "export function formatNumber(n: number) {",
+        "  return formatCarPrice(n);",
+        "}",
+        "export function renderPriceCard(n: number) {",
+        "  return formatNumber(n);",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const targetGraph = analyzeTarget(repoDir, CORE_EXTRACTOR_VERSION);
+    const gate = computeArchitecturalDiffGate(baseGraph, targetGraph, {
+      repoPath: repoDir,
+      isTargetOnDisk: true,
+    });
+
+    assert.equal(gate.summary.newPassThroughWrapperCount, 0);
+    assert.equal(gate.summary.newBoundaryViolationCount, 0);
+    assert.equal(gate.gateStatus, "PASS");
+  });
+
+  it("supports batched searchTerms[] and filePaths[] in filterNodesForMcp and excludes NODE_BUILTIN leakage (0.2.46)", () => {
+    const syntheticGraph: any = {
+      extractorVersion: CORE_EXTRACTOR_VERSION,
+      analyzedAt: new Date().toISOString(),
+      nodes: [
+        {
+          id: "n-pull",
+          name: "Exported Function: pullSyncBatch",
+          type: "CONTRACT",
+          entityType: "EXPORTED_FUNCTION",
+          patternId: "contract.exported-function",
+          evidence: { filePath: "packages/client/src/pull.ts", lineNumber: 10 },
+        },
+        {
+          id: "n-push",
+          name: "Exported Function: pushSyncBatch",
+          type: "CONTRACT",
+          entityType: "EXPORTED_FUNCTION",
+          patternId: "contract.exported-function",
+          evidence: { filePath: "packages/client/src/push.ts", lineNumber: 20 },
+        },
+        {
+          id: "n-builtin",
+          name: "Package: node:child_process",
+          type: "OPEN_CONNECTOR",
+          entityType: "NODE_BUILTIN",
+          patternId: "boundary.external-import",
+          evidence: [{ filePath: "packages/client/src/pull.ts", lineNumber: 1 }],
+        },
+      ],
+      edges: [],
+    };
+
+    const byBatchTerms = filterNodesForMcp(syntheticGraph, {
+      searchTerms: ["pullSyncBatch", "pushSyncBatch"],
+    });
+    assert.deepEqual(
+      byBatchTerms.map((n) => n.id),
+      ["n-pull", "n-push"],
+    );
+
+    const byBatchPaths = filterNodesForMcp(syntheticGraph, {
+      filePaths: ["src/pull.ts", "src/push.ts"],
+    });
+    assert.deepEqual(
+      byBatchPaths.map((n) => n.id),
+      ["n-pull", "n-push"],
+      "NODE_BUILTIN connectors must not leak into filePath/filePaths contract queries",
+    );
+  });
+
+  it("strips *.test.ts diff noise and emits top-level gateStatus in formatCompactMcpDiff (0.2.46)", () => {
+    const rawDelta: any = {
+      baseStatus: "FRESH",
+      baseCommitSha: "aaa1111",
+      headCommitSha: "aaa1111",
+      gateStatus: "PASS",
+      architecturalGate: {
+        gateStatus: "PASS",
+        summary: {
+          newPassThroughWrapperCount: 0,
+          newDuplicateFlowCount: 0,
+          newDuplicateSymbolCount: 0,
+          newBoundaryViolationCount: 0,
+          newCycleCount: 0,
+        },
+        newPassThroughWrappers: [],
+        newDuplicateFlows: [],
+        newDuplicateSymbols: [],
+        newBoundaryViolations: [],
+        newCycles: { packageCycles: [], contractCycles: [] },
+      },
+      nodes: {
+        prodFn: {
+          status: "ADDED",
+          target: {
+            id: "prodFn",
+            name: "Exported Function: formatPrice",
+            type: "CONTRACT",
+            entityType: "EXPORTED_FUNCTION",
+            evidence: { filePath: "packages/utils/src/number.ts", lineNumber: 5 },
+          },
+        },
+        testCall: {
+          status: "ADDED",
+          target: {
+            id: "testCall",
+            name: "Call: x.toLocaleString()",
+            type: "OPEN_CONNECTOR",
+            entityType: "EXTERNAL_CALL",
+            evidence: { filePath: "packages/utils/src/number.test.ts", lineNumber: 18 },
+          },
+        },
+      },
+      edges: {
+        testEdge: {
+          status: "ADDED",
+          target: {
+            id: "testEdge",
+            name: "Call: formatPrice()",
+            entityType: "CALL",
+            sourceId: "testSuite",
+            targetId: "prodFn",
+            evidence: { filePath: "packages/utils/src/number.test.ts", lineNumber: 12 },
+          },
+        },
+      },
+    };
+
+    const compact: any = formatCompactMcpDiff(rawDelta);
+    assert.equal(compact.gateStatus, "PASS");
+    assert.ok("prodFn" in compact.nodes);
+    assert.equal("testCall" in compact.nodes, false);
+    assert.equal("testEdge" in compact.edges, false);
+    assert.equal(compact.summary.omittedNoise.testFileNodes, 1);
+    assert.equal(compact.summary.omittedNoise.testFileEdges, 1);
+  });
+
+  it("flags shared UI -> backend API upward imports as BOUNDARY-UPWARD-LAYER-CALL while allowing shared foundation @acme/utils (0.2.46)", () => {
+    const mkNode = (
+      id: string,
+      name: string,
+      type: "BOUNDARY" | "CONTRACT",
+      entityType: string,
+      filePath: string,
+      parentBoundaryId?: string,
+    ): any => ({
+      id,
+      name,
+      type,
+      entityType,
+      patternId: "test",
+      scope: "USER",
+      ...(parentBoundaryId ? { parentBoundaryId } : {}),
+      evidence: { filePath, lineNumber: 1 },
+    });
+
+    const baseGraph: any = {
+      extractorVersion: CORE_EXTRACTOR_VERSION,
+      analyzedAt: new Date().toISOString(),
+      nodes: [
+        mkNode("du-api", "Deployment Unit: @acme/api", "BOUNDARY", "DEPLOYMENT_UNIT", "packages/api"),
+        mkNode("du-ui", "Deployment Unit: @acme/ui", "BOUNDARY", "DEPLOYMENT_UNIT", "packages/ui"),
+        mkNode("ep-cars", "API Endpoint: cars.list", "CONTRACT", "API_ENDPOINT", "packages/api/src/routes/cars.ts", "du-api"),
+        mkNode("ui-card", "Exported Function: CarListItem", "CONTRACT", "EXPORTED_FUNCTION", "packages/ui/src/CarListItem.tsx", "du-ui"),
+      ],
+      edges: [],
+    };
+
+    // Case 1: Bad — @acme/ui imports formatPrice upward from backend @acme/api
+    const badTargetGraph: any = {
+      ...baseGraph,
+      nodes: [
+        ...baseGraph.nodes,
+        mkNode("api-fmt", "Exported Function: formatPrice", "CONTRACT", "EXPORTED_FUNCTION", "packages/api/src/index.ts", "du-api"),
+      ],
+      edges: [
+        {
+          id: "e-ui-api",
+          name: "Call: formatPrice()",
+          type: "RELATIONSHIP",
+          entityType: "CALL",
+          patternId: "relationship.function-call",
+          sourceId: "ui-card",
+          targetId: "api-fmt",
+          status: "DETERMINISTIC",
+          confidence: "HIGH",
+          scope: "USER",
+          evidence: { filePath: "packages/ui/src/CarListItem.tsx", lineNumber: 8 },
+        },
+      ],
+    };
+
+    const badGate = computeArchitecturalDiffGate(baseGraph, badTargetGraph);
+    assert.equal(badGate.gateStatus, "WARN");
+    assert.equal(badGate.summary.newBoundaryViolationCount, 1);
+    assert.equal(badGate.newBoundaryViolations[0]?.ruleId, "BOUNDARY-UPWARD-LAYER-CALL");
+
+    // Case 2: Clean — extract @acme/utils foundation package and have both @acme/api and @acme/ui depend downward on it
+    const cleanTargetGraph: any = {
+      ...baseGraph,
+      nodes: [
+        ...baseGraph.nodes,
+        mkNode("du-utils", "Deployment Unit: @acme/utils", "BOUNDARY", "DEPLOYMENT_UNIT", "packages/utils"),
+        mkNode("utils-fmt", "Exported Function: formatPrice", "CONTRACT", "EXPORTED_FUNCTION", "packages/utils/src/index.ts", "du-utils"),
+      ],
+      edges: [
+        {
+          id: "e-ui-utils",
+          name: "Call: formatPrice()",
+          type: "RELATIONSHIP",
+          entityType: "CALL",
+          patternId: "relationship.function-call",
+          sourceId: "ui-card",
+          targetId: "utils-fmt",
+          status: "DETERMINISTIC",
+          confidence: "HIGH",
+          scope: "USER",
+          evidence: { filePath: "packages/ui/src/CarListItem.tsx", lineNumber: 8 },
+        },
+        {
+          id: "e-api-utils",
+          name: "Call: formatPrice()",
+          type: "RELATIONSHIP",
+          entityType: "CALL",
+          patternId: "relationship.function-call",
+          sourceId: "ep-cars",
+          targetId: "utils-fmt",
+          status: "DETERMINISTIC",
+          confidence: "HIGH",
+          scope: "USER",
+          evidence: { filePath: "packages/api/src/routes/cars.ts", lineNumber: 12 },
+        },
+      ],
+    };
+
+    const cleanGate = computeArchitecturalDiffGate(baseGraph, cleanTargetGraph);
+    assert.equal(cleanGate.summary.newBoundaryViolationCount, 0);
+    assert.equal(cleanGate.gateStatus, "PASS");
   });
 });

@@ -1,14 +1,15 @@
 import { after, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { createSQLiteStorage } from "@chomp/db";
-import { analyzeTarget, type RepresentationGraph } from "@chomp/core";
+import { createSQLiteStorage } from "@getchomp/db";
+import { analyzeTarget, type RepresentationGraph } from "@getchomp/core";
 import "./plugins/index.js";
 import {
   classifyAtomicTier,
   classifyTokenTier,
+  computeSubtreeHealth,
   createDesignSystemPlugin,
   resolveAtomCatalog,
   computeRelativeLuminance,
@@ -22,8 +23,26 @@ import {
   parseCssStylesheet,
   scanTsxOrTsFile,
   UI_ROLE_CONVENTIONS,
+  type DesignSystemAnalysisReport,
 } from "./designSystemPlugin.js";
 import { DEFAULT_DESIGN_SYSTEM_CONFIG } from "./designSystem/config.js";
+import {
+  readMergeDecisions,
+  removeMergeDecision,
+  upsertMergeDecision,
+} from "./designSystem/merges.js";
+import {
+  buildTokenLookupMaps,
+  computeStyleVectorDeltas,
+  extractStyleVectorFromCssRule,
+} from "./designSystem/styleVectors.js";
+import {
+  analyzeTokenLineageAndSymmetry,
+  computeLiveReferencedTokens,
+  deriveTokenTiers,
+  isScaleStepTokenName,
+} from "./designSystem/tokens.js";
+import { clusterLiteralValues, lengthCategoryOfTokenName } from "./designSystem/valueClusters.js";
 import {
   getChompPlugin,
   listChompPlugins,
@@ -737,15 +756,15 @@ describe("Design System & Frontend Agent Plugin (L1_DESIGN_SYSTEM)", () => {
           evidence: { filePath: "apps/web/src/app/page.tsx", lineNumber: 1 },
         },
         {
-          id: "route-styleguide",
-          name: "Next.js App Page Route: /styleguide",
+          id: "route-alt",
+          name: "Next.js App Page Route: /alt",
           type: "CONTRACT",
-          entityType: "NEXT_PAGE_ROUTE",
-          patternId: "contract.nextjs.app-page-route",
+          entityType: "NEXTJS_PAGE",
+          patternId: "nextjs.app-page",
           parentBoundaryId: "6cec2c1208dc",
           scope: "USER",
           evidence: {
-            filePath: "apps/web/src/app/styleguide/page.tsx",
+            filePath: "apps/web/src/app/layout.tsx",
             lineNumber: 1,
           },
         },
@@ -814,21 +833,22 @@ describe("Design System & Frontend Agent Plugin (L1_DESIGN_SYSTEM)", () => {
           scope: "USER",
           evidence: {
             filePath:
-              "apps/web/src/styleguide/tailwind/TailwindComponents.tsx",
-            lineNumber: 690,
+              "apps/web/src/components/visualizer/VisualizerPrimitivesTw.tsx",
+            lineNumber: 1644,
           },
         },
         {
-          id: "styleguide-sheet",
-          name: "Exported Function: StyleguideSheet",
+          id: "rules-settings-drawer",
+          name: "Exported Function: RulesSettingsDrawer",
           type: "CONTRACT",
           entityType: "EXPORTED_FUNCTION",
           patternId: "contract.exported-function",
           parentBoundaryId: "6cec2c1208dc",
           scope: "USER",
           evidence: {
-            filePath: "apps/web/src/styleguide/StyleguideSheet.tsx",
-            lineNumber: 1,
+            filePath:
+              "apps/web/src/components/visualizer/RulesSettingsDrawer.tsx",
+            lineNumber: 331,
           },
         },
       ],
@@ -898,35 +918,35 @@ describe("Design System & Frontend Agent Plugin (L1_DESIGN_SYSTEM)", () => {
           evidence: {
             filePath:
               "apps/web/src/components/visualizer/VisualizerHudControls.tsx",
-            lineNumber: 120,
+            lineNumber: 131,
           },
         },
         {
           id: "e6",
-          name: "Renders StyleguideSheet",
+          name: "Renders VisualizerHudControls",
           type: "RELATIONSHIP",
           entityType: "RENDERS",
           patternId: "relationship.renders",
-          sourceId: "route-styleguide",
-          targetId: "styleguide-sheet",
+          sourceId: "route-alt",
+          targetId: "hud-controls",
           status: "DETERMINISTIC",
           evidence: {
-            filePath: "apps/web/src/app/styleguide/page.tsx",
-            lineNumber: 13,
+            filePath: "apps/web/src/app/layout.tsx",
+            lineNumber: 1,
           },
         },
         {
           id: "e7",
-          name: "Renders ChompHudControlsTw",
+          name: "Renders RulesSettingsDrawer",
           type: "RELATIONSHIP",
           entityType: "RENDERS",
           patternId: "relationship.renders",
-          sourceId: "styleguide-sheet",
-          targetId: "hud-controls-tw",
+          sourceId: "route-alt",
+          targetId: "rules-settings-drawer",
           status: "DETERMINISTIC",
           evidence: {
-            filePath: "apps/web/src/styleguide/StyleguideSheet.tsx",
-            lineNumber: 100,
+            filePath: "apps/web/src/components/GraphVisualizer.tsx",
+            lineNumber: 6241,
           },
         },
       ],
@@ -950,7 +970,7 @@ describe("Design System & Frontend Agent Plugin (L1_DESIGN_SYSTEM)", () => {
     assert.ok(homeRoute, "Expected routeComposition entry for /");
     assert.ok(
       homeRoute.sharedComponentsUsed.includes("ChompHudControlsTw"),
-      "Expected ChompHudControlsTw to be recognized as shared across / and /styleguide",
+      "Expected ChompHudControlsTw to be recognized as shared across both routes",
     );
     assert.ok(homeRoute.compositionTree.children.length > 0);
 
@@ -1325,6 +1345,667 @@ describe("Design System & Frontend Agent Plugin (L1_DESIGN_SYSTEM)", () => {
     } finally {
       unregisterChompPlugin(warnPluginName);
       unregisterChompPlugin(boomPluginName);
+    }
+  });
+
+  it("isolates hooks from atomic atoms, avoids multi-export adopterCount inflation, populates component health/usage/similarity, builds tokenRegistry, and persists merge decisions", async () => {
+    const scratchRepo = mkdtempSync(join(BASELINE_DIR, "ds-catalog-fixes-"));
+    writeFileSync(
+      join(scratchRepo, "package.json"),
+      JSON.stringify({ name: "@scratch/web", version: "1.0.0", dependencies: { react: "^19.0.0" } }),
+      "utf8",
+    );
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(join(scratchRepo, "src/components/ui"), { recursive: true });
+    mkdirSync(join(scratchRepo, "src/components/panels"), { recursive: true });
+    mkdirSync(join(scratchRepo, "src/styles"), { recursive: true });
+
+    writeFileSync(
+      join(scratchRepo, "src/app_layout.tsx"),
+      [
+        "function Work_Sans(_opts: { variable: string }) { return { variable: 'ws' }; }",
+        "const workSans = Work_Sans({ variable: '--font-work-sans' });",
+        "export function LayoutShell() { return <div className={workSans.variable} />; }",
+      ].join("\n"),
+      "utf8",
+    );
+
+    writeFileSync(
+      join(scratchRepo, "src/styles/tokens.css"),
+      [
+        "@theme inline {",
+        "  --color-accent: var(--accent);",
+        "  --text-color-accent: var(--accent-text);",
+        "  --font-mono: var(--font-code);",
+        "}",
+        ':root, [data-theme="dark"] {',
+        "  --surface-canvas: #0d1117;",
+        "  --accent: #38bdf8;",
+        "  --accent-text: #38bdf8;",
+        "  --accent-alt: #38bdf9;",
+        "  --font-code: 'Roboto Mono', monospace;",
+        "  --font-family-sans: var(--font-work-sans), sans-serif;",
+        "  --font-size-sm: 12px;",
+        "  --font-size-caption: 0.75rem;",
+        "}",
+        ".card { background: var(--surface-canvas); color: var(--accent); font-family: var(--font-family-sans); font-size: var(--font-size-sm); }",
+      ].join("\n"),
+      "utf8",
+    );
+
+    writeFileSync(
+      join(scratchRepo, "src/components/ui/Atoms.tsx"),
+      [
+        "import React from 'react';",
+        "export function Button(props: { label: string; disabled?: boolean; active?: boolean }) {",
+        "  return <button disabled={props.disabled} className={props.active ? 'active' : 'rest'}>{props.label}</button>;",
+        "}",
+        "export function Input(props: { value?: string; disabled?: boolean }) {",
+        "  return <input value={props.value} disabled={props.disabled} />;",
+        "}",
+        "export function useAccordionState(initialOpen: boolean) {",
+        "  const [open, setOpen] = React.useState(initialOpen);",
+        "  return { open, toggle: () => setOpen((v) => !v) };",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+
+    writeFileSync(
+      join(scratchRepo, "src/components/panels/AlphaDrawer.tsx"),
+      [
+        "import { Button, Input, useAccordionState } from '../ui/Atoms';",
+        "export function AlphaDrawer(props: { open: boolean; onClose: () => void; title: string }) {",
+        "  const acc = useAccordionState(props.open);",
+        "  return <aside className='bg-accent text-accent font-mono'><Button label={props.title} active={acc.open} /><Input value='q' /></aside>;",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+
+    writeFileSync(
+      join(scratchRepo, "src/components/panels/BetaDrawer.tsx"),
+      [
+        "import { Button } from '../ui/Atoms';",
+        "export function BetaDrawer(props: { open: boolean; onClose: () => void; heading: string }) {",
+        "  return <aside className='bg-accent'><Button label={props.heading} /><button>raw</button><input placeholder='raw' /><div><span>dup</span><span>clone</span><em>a</em></div><div><span>dup</span><span>clone</span><em>b</em></div><div><span>dup</span><span>clone</span><em>c</em></div></aside>;",
+        "}",
+        "export function GammaBadge() { return <span>ok</span>; }",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const g = analyzeTarget(scratchRepo);
+    const audit = await auditDesignSystem({
+      repoPath: scratchRepo,
+      repoId: "scratch-catalog",
+      repoName: "scratch-catalog",
+      graph: g,
+      limit: 500,
+      persistOverlays: false,
+      autoPinCleanBaseline: false,
+    });
+
+    // 1. Custom hook is NOT classified as ATOM or matched by atomic-dir.atom
+    const hookComp = audit.components.find((c) => c.label === "useAccordionState");
+    if (hookComp) {
+      assert.equal(hookComp.uiKind, "hook");
+      assert.notEqual(hookComp.atomicTier, "ATOM");
+    }
+
+    // 2. Multi-export Atoms.tsx counts Button (used by AlphaDrawer & BetaDrawer = 2) distinctly from Input (1)
+    const buttonCons = audit.atomicConsolidation.find((a) => a.atomName === "Button");
+    const inputCons = audit.atomicConsolidation.find((a) => a.atomName === "Input");
+    assert.ok(buttonCons && inputCons);
+    assert.equal(buttonCons.adopterCount, 2);
+    assert.equal(inputCons.adopterCount, 1);
+
+    // 3. Component inboundCallSites, usageCount, observedStates, health & similarComponents
+    const buttonProf = audit.components.find((c) => c.label === "Button");
+    assert.ok(buttonProf, "Expected Button component profile");
+    assert.equal(buttonProf.uiKind, "component");
+    assert.equal(buttonProf.usageCount, 2);
+    assert.equal(buttonProf.inboundCallSites.length, 2);
+    assert.ok(buttonProf.observedStates.includes("rest"));
+    assert.ok(buttonProf.observedStates.includes("disabled"));
+    assert.ok(buttonProf.observedStates.includes("active"));
+    assert.equal(buttonProf.health.status, "healthy");
+
+    const alphaProf = audit.components.find((c) => c.label === "AlphaDrawer");
+    const betaProf = audit.components.find((c) => c.label === "BetaDrawer");
+    const gammaProf = audit.components.find((c) => c.label === "GammaBadge");
+    assert.ok(alphaProf && betaProf && gammaProf);
+    assert.ok(
+      alphaProf.tokensConsumed.includes("--accent") &&
+        alphaProf.tokensConsumed.includes("--text-color-accent") &&
+        alphaProf.tokensConsumed.includes("--font-mono"),
+      `Expected @theme utility bridge tokens in AlphaDrawer, got ${alphaProf.tokensConsumed.join(", ")}`,
+    );
+    assert.equal(gammaProf.health.breakdown.duplicateClones, 0, "Sibling export GammaBadge must not inherit BetaDrawer clones");
+    assert.ok(
+      alphaProf.similarComponents.some((s) => s.entityId === betaProf.entityId && s.similarity >= 22),
+      "Expected AlphaDrawer and BetaDrawer to match in similarComponents",
+    );
+
+    // 4. tokenRegistry categorizes color + typography & detects similarTokens & next/font vars
+    const accentEntry = audit.tokenRegistry.find((t) => t.name === "--accent");
+    assert.ok(accentEntry);
+    assert.equal(accentEntry.category, "color");
+    assert.ok(accentEntry.usageCount >= 1, "Expected Tailwind @theme utility usage attribution for --accent");
+    assert.ok(
+      accentEntry.similarTokens.some((s) => s.name === "--accent-alt" && (s.distance ?? 1) <= 0.045),
+      "Expected OKLab similarity between --accent and --accent-alt",
+    );
+
+    const fontWorkSans = audit.tokenRegistry.find((t) => t.name === "--font-work-sans");
+    assert.ok(fontWorkSans, "Expected next/font variable --font-work-sans in tokenRegistry");
+    assert.equal(fontWorkSans.category, "typography");
+    assert.equal(fontWorkSans.subCategory, "font-family");
+    assert.equal(fontWorkSans.valuesByTheme.root?.resolved, '"Work Sans"');
+    const fontFamilySans = audit.tokenRegistry.find((t) => t.name === "--font-family-sans");
+    assert.equal(fontFamilySans?.valuesByTheme.root?.resolved, '"Work Sans", sans-serif');
+
+    const fontSizeSm = audit.tokenRegistry.find((t) => t.name === "--font-size-sm");
+    assert.ok(fontSizeSm);
+    assert.equal(fontSizeSm.category, "typography");
+    assert.equal(fontSizeSm.subCategory, "font-size");
+    assert.equal(fontSizeSm.valuesByTheme.dark?.px ?? fontSizeSm.valuesByTheme.root?.px, 12);
+    assert.ok(
+      fontSizeSm.similarTokens.some((s) => s.name === "--font-size-caption" && s.pxDiff === 0),
+      "Expected 12px vs 0.75rem (12px) typography match",
+    );
+
+    // 5. Persistent merge decisions CRUD
+    const { decision, decisions } = upsertMergeDecision(scratchRepo, {
+      kind: "component",
+      sourceId: betaProf.entityId,
+      sourceLabel: betaProf.label,
+      sourceFilePath: betaProf.filePath,
+      targetId: alphaProf.entityId,
+      targetLabel: alphaProf.label,
+      targetFilePath: alphaProf.filePath,
+      similarity: 80,
+      sharedSignals: ["renders Button"],
+    });
+    assert.equal(decisions.length, 1);
+    assert.equal(readMergeDecisions(scratchRepo).length, 1);
+    assert.equal(readMergeDecisions(scratchRepo)[0]?.sourceId, betaProf.entityId);
+    const removed = removeMergeDecision(scratchRepo, decision.id, "component");
+    assert.equal(removed.removed, true);
+    assert.equal(readMergeDecisions(scratchRepo).length, 0);
+  });
+
+  it("Phase 1 Upgrade 1: expands intra-function className variables/branches, flags undefinedCssClasses, and resolves local lit() slots", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "chomp-ds-u1-"));
+    try {
+      mkdirSync(join(tmp, "src/components"), { recursive: true });
+      writeFileSync(
+        join(tmp, "package.json"),
+        JSON.stringify({ name: "u1-app", dependencies: { react: "^19.0.0" } }),
+        "utf8",
+      );
+      writeFileSync(
+        join(tmp, "src/styles.css"),
+        `.ds-btn { padding: 4px 8px; }
+.ds-btn--primary { color: #ffffff; }
+.ds-btn--ghost { color: #999999; }
+.ds-tone--ok { color: #00aa00; }`,
+        "utf8",
+      );
+      const compSource = `import React from "react";
+export function ActionControl({ mode, variant }: { mode: number; variant: string }) {
+  const base = "ds-btn";
+  const merged = [base, mode === 1 ? "ds-btn--primary" : "ds-btn--ghost"].filter(Boolean).join(" ");
+  const manyBranches =
+    mode === 0 ? "b-0" : mode === 1 ? "b-1" : mode === 2 ? "b-2" :
+    mode === 3 ? "b-3" : mode === 4 ? "b-4" : mode === 5 ? "b-5" :
+    mode === 6 ? "b-6" : mode === 7 ? "b-7" : "b-8";
+  const toneCls = \`ds-tone--\${variant}\`;
+  return <button className={\`\${merged} \${manyBranches} \${toneCls} ghost-undefined-cls\`}>Go</button>;
+}
+export function CanvasSlotDemo(props: any) {
+  const { t, lit } = makeSlotRecorder(props);
+  let branchAlpha = lit(1);
+  t("branch", "stroke-alpha", branchAlpha);
+  let strokeWidth = lit(2.5);
+  t("card", "stroke-width", strokeWidth);
+}`;
+      writeFileSync(join(tmp, "src/components/ActionControl.tsx"), compSource, "utf8");
+
+      const scanned = scanTsxOrTsFile("src/components/ActionControl.tsx", compSource, {
+        knownCssClasses: new Set(["ds-btn", "ds-btn--primary", "ds-btn--ghost"]),
+        knownThemeColorSlugs: new Set(),
+        canvasSlotRecorderFactories: ["makeSlotRecorder"],
+        atomDefinitions: DEFAULT_DESIGN_SYSTEM_CONFIG.atoms.definitions,
+      });
+
+      const buckets = [...scanned.functionsAndClasses.values()];
+      const actionFn = buckets.find((f) => f.name === "ActionControl");
+      assert.ok(actionFn, "Expected ActionControl bucket");
+      assert.ok(actionFn.cssClassesUsed.has("ds-btn"));
+      assert.ok(actionFn.cssClassesUsed.has("ds-btn--primary"));
+      assert.ok(actionFn.cssClassesUsed.has("ds-btn--ghost"));
+      assert.ok(actionFn.cssClassesUsed.has("b-8"), "Expected all >=9 ternary branches expanded within MAX_CLASS_BRANCHES");
+      assert.ok(actionFn.dynamicClassPrefixes.has("ds-tone--*"));
+
+      const slotFn = buckets.find((f) => f.name === "CanvasSlotDemo");
+      assert.ok(slotFn, "Expected CanvasSlotDemo bucket");
+      assert.equal(slotFn.canvasLiteralCount, 1, "Opaque lit(1) stroke-alpha must be exempted while lit(2.5) stroke-width is recorded");
+      const widthSlot = slotFn.canvasLiterals.find((s) => s.slot === "card" && s.prop === "stroke-width");
+      assert.ok(widthSlot, "Expected local-variable lit() slot attribution");
+      assert.equal(widthSlot.value, "2.5");
+
+      const graph = analyzeTarget(tmp, "0.1.0");
+      const res = await runChompPlugin(createDesignSystemPlugin(), {
+        repoPath: tmp,
+        repoId: "u1-repo",
+        repoName: "u1-app",
+        graph,
+        persist: false,
+      });
+      const report = res.summary.report as DesignSystemAnalysisReport;
+      const undef = report.diagnostics.undefinedCssClasses.map((u) => u.className);
+      assert.ok(undef.includes("ghost-undefined-cls"), `Expected ghost-undefined-cls in undefinedCssClasses, got ${undef.join(", ")}`);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("Phase 1 Upgrade 2: enforces authorized atom ownership, Switch exemption, nestedInteractive, and cycle-safe subtree rollup", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "chomp-ds-u2-"));
+    try {
+      mkdirSync(join(tmp, "src/components/ui"), { recursive: true });
+      writeFileSync(
+        join(tmp, "package.json"),
+        JSON.stringify({ name: "u2-app", dependencies: { react: "^19.0.0" } }),
+        "utf8",
+      );
+      writeFileSync(
+        join(tmp, "src/styles.css"),
+        `:root { --bg: #ffffff; --fg: #111111; }
+.pill { border-radius: 9999px; height: 18px; padding: 0 6px; font-size: 10px; background: var(--bg); color: var(--fg); }`,
+        "utf8",
+      );
+      writeFileSync(
+        join(tmp, "src/components/ui/Atoms.tsx"),
+        `import React from "react";
+export function Button({ children, onClick }: { children: React.ReactNode; onClick?: () => void }) {
+  return <button type="button" onClick={onClick}>{children}</button>;
+}
+export function Switch({ checked, onClick }: { checked: boolean; onClick: () => void }) {
+  return <button type="button" role="switch" aria-checked={checked} onClick={onClick}><span /></button>;
+}
+export function Badge({ children }: { children: React.ReactNode }) {
+  return <span className="pill">{children}</span>;
+}
+export function DiffBadge({ label }: { label: string }) {
+  return <span className="pill">{label}</span>;
+}
+export function HudTriggerSlot({ label, onClick }: { label: string; onClick: () => void }) {
+  return <div className="slot"><span>{label}</span><button type="button" onClick={onClick}>Open</button></div>;
+}`,
+        "utf8",
+      );
+      writeFileSync(
+        join(tmp, "src/components/PeerTreeRow.tsx"),
+        `import React from "react";
+export function PeerTreeRow({ onSelect, onExpand }: { onSelect: () => void; onExpand: () => void }) {
+  return (
+    <div role="button" onClick={onSelect}>
+      <span>Node</span>
+      <button type="button" onClick={onExpand}>+</button>
+    </div>
+  );
+}
+export function CleanWrapper({ onSelect, onExpand }: { onSelect: () => void; onExpand: () => void }) {
+  return <section><PeerTreeRow onSelect={onSelect} onExpand={onExpand} /></section>;
+}`,
+        "utf8",
+      );
+
+      const graph = analyzeTarget(tmp, "0.1.0");
+      const res = await runChompPlugin(createDesignSystemPlugin(), {
+        repoPath: tmp,
+        repoId: "u2-repo",
+        repoName: "u2-app",
+        graph,
+        persist: false,
+      });
+      const report = res.summary.report as DesignSystemAnalysisReport;
+
+      const switchProf = report.components.find((c) => c.label === "Switch");
+      const slotProf = report.components.find((c) => c.label === "HudTriggerSlot");
+      const wrapperProf = report.components.find((c) => c.label === "CleanWrapper");
+      const peerRowProf = report.components.find((c) => c.label === "PeerTreeRow");
+      assert.equal(switchProf?.atomicTier, "ATOM", "Canonical Switch must remain ATOM");
+      assert.ok(slotProf && slotProf.atomicTier !== "ATOM", "Chrome wrapper HudTriggerSlot must not keep ATOM tier");
+
+      assert.equal(
+        report.alignmentAudit.siblingAtomOverlaps.some((s) => s.componentName === "Switch" && s.atomTarget === "Button"),
+        false,
+        "<button role='switch'> must not produce Switch->Button overlap",
+      );
+      assert.ok(
+        report.alignmentAudit.siblingAtomOverlaps.some((s) => s.componentName === "DiffBadge" && s.atomTarget === "Badge"),
+        "DiffBadge should flag SiblingAtomOverlapFinding against canonical Badge",
+      );
+      assert.ok(
+        report.alignmentAudit.nestedInteractive.some((n) => n.componentName === "PeerTreeRow" && n.outerTag.includes("button") && n.innerTag === "button"),
+        "Expected nestedInteractive on div[role='button'] > button",
+      );
+      assert.ok(wrapperProf && peerRowProf);
+      assert.ok((wrapperProf.health.subtreeIssueCount ?? 0) > 0, "Expected descendant issue propagation to CleanWrapper");
+      assert.equal(wrapperProf.health.subtreeScore, peerRowProf.health.score);
+
+      const wrapperOverlay = res.overlays.find((o) => o.entityId === wrapperProf.entityId);
+      const wrapperBadge = (wrapperOverlay?.payload as { presentation?: { summary?: { badge?: { text?: string }; issueCount?: number } } } | undefined)?.presentation?.summary;
+      assert.ok(
+        wrapperBadge?.badge?.text?.startsWith("Aligned · "),
+        `Expected 'Aligned · N in subtree' badge on clean parent, got ${wrapperBadge?.badge?.text}`,
+      );
+      assert.equal(wrapperBadge?.issueCount, 0, "Clean parent local issueCount must remain 0 to avoid double-counting");
+
+      // Direct cycle-safe unit check on A <-> B recursion
+      const nodes = new Map([
+        ["A", { entityId: "A", label: "CompA", filePath: "a.tsx", directScore: 100, directStatus: "healthy" as const, directIssueCount: 0 }],
+        ["B", { entityId: "B", label: "CompB", filePath: "b.tsx", directScore: 70, directStatus: "warn" as const, directIssueCount: 2 }],
+      ]);
+      const edges = new Map([
+        ["A", new Set(["B"])],
+        ["B", new Set(["A"])],
+      ]);
+      const cyclic = computeSubtreeHealth(nodes, edges);
+      assert.equal(cyclic.get("A")?.subtreeScore, 70);
+      assert.equal(cyclic.get("A")?.subtreeIssueCount, 2);
+      assert.equal(cyclic.get("B")?.subtreeIssueCount, 0);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("Phase 1 Upgrade 3: computes StylePropertyVector deltas, detects Tabs/SegmentedControl without button double-count, and enforces Tailwind v4 scale", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "chomp-ds-u3-"));
+    try {
+      mkdirSync(join(tmp, "src/components"), { recursive: true });
+      writeFileSync(
+        join(tmp, "package.json"),
+        JSON.stringify({ name: "u3-app", dependencies: { react: "^19.0.0", tailwindcss: "^4.0.0" } }),
+        "utf8",
+      );
+      const cssSrc = `:root { --space-1: 4px; --space-2: 6px; }
+.inp { height: 32px; padding: var(--space-2) 10px; border: 1px solid #444; font-size: 12px; }
+.sel { height: 28px; padding: calc(var(--space-1) + var(--space-1)) 10px; border: 1px solid #444; font-size: 12px; }`;
+      writeFileSync(join(tmp, "src/styles.css"), cssSrc, "utf8");
+      const parsedCss = parseCssStylesheet("src/styles.css", cssSrc);
+      const maps = buildTokenLookupMaps(parsedCss.tokenDeclarations);
+      const inpVec = extractStyleVectorFromCssRule(parsedCss.styleRules.find((r) => r.selector === ".inp")!, maps);
+      const selVec = extractStyleVectorFromCssRule(parsedCss.styleRules.find((r) => r.selector === ".sel")!, maps);
+      const deltas = computeStyleVectorDeltas(inpVec, selVec);
+      assert.ok(deltas.some((d) => d.property === "height" && d.leftValue !== d.rightValue));
+      assert.ok(deltas.some((d) => d.property === "paddingY" && d.leftValue === "6px" && d.rightValue === "8px"));
+
+      writeFileSync(
+        join(tmp, "src/components/Controls.tsx"),
+        `import React from "react";
+export function ControlPanel({ tab, setTab, mode, setMode }: any) {
+  return (
+    <div className="gap-1.5 px-2.5 w-67.5 w-59">
+      <div role="tablist">
+        {["one", "two"].map((t) => (
+          <button key={t} role="tab" aria-selected={tab === t} onClick={() => setTab(t)}>{t}</button>
+        ))}
+      </div>
+      <div className="rounded border">
+        <button type="button" onClick={() => setMode("a")} className={mode === "a" ? "bg-sky-500" : "bg-transparent"}>A</button>
+        <button type="button" onClick={() => setMode("b")} className={mode === "b" ? "bg-sky-500" : "bg-transparent"}>B</button>
+      </div>
+    </div>
+  );
+}`,
+        "utf8",
+      );
+      const graph = analyzeTarget(tmp, "0.1.0");
+      const res = await runChompPlugin(createDesignSystemPlugin(), {
+        repoPath: tmp,
+        repoId: "u3",
+        repoName: "u3-app",
+        graph,
+        persist: false,
+      });
+      const report = res.summary.report as DesignSystemAnalysisReport;
+
+      const shapes = report.alignmentAudit.unextractedShapes;
+      assert.ok(shapes.some((s) => s.shapeKind === "Tabs" && s.tone === "info"), "Expected Tabs shape finding");
+      assert.ok(shapes.some((s) => s.shapeKind === "SegmentedControl" && s.tone === "info"), "Expected SegmentedControl shape finding");
+      const magic = (report.components.find((c) => c.label === "ControlPanel")?.magicSpacingUtilities ?? []).map((m) => m.className);
+      assert.ok(magic.includes("w-67.5") && magic.includes("w-59"), `Expected magic widths flagged, got ${magic.join(", ")}`);
+      assert.ok(!magic.includes("gap-1.5") && !magic.includes("px-2.5"), "Standard half-steps must not be flagged as magic");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("Phase 1 Upgrade 4: classifies scale steps across themes, detects symmetry/unbacked tokens, transitive liveness, --geom-* exclusion, and inherited bg contrast", async () => {
+    assert.equal(isScaleStepTokenName("--yellow-9"), true);
+    assert.equal(lengthCategoryOfTokenName("--geom-edge-width"), null);
+
+    const css = `:root {
+  --primitive-slate: #ffffff;
+  --geom-edge-width: 2px;
+  --dead-raw: #123456;
+  --live-raw: #090d16;
+}
+:root, [data-theme="dark"] {
+  --yellow-9: #face1d;
+  --surface-hud: #13181f;
+  --border-default: #282f39;
+  --accent-link: var(--yellow-9);
+  --badge-fill: #1a2028;
+  --sandbox-badge-fill: #1a2028;
+  --only-dark: #222222;
+}
+[data-theme="light"] {
+  --yellow-9: #f5c400;
+  --surface-hud: var(--primitive-slate);
+  --border-default: #cfd6df;
+  --accent-link: #6e5300;
+  --badge-fill: #e5e9ef;
+  --sandbox-badge-fill: #e5e9ef;
+}
+@theme inline {
+  --color-hud: var(--surface-hud);
+  --color-yellow-9: var(--yellow-9);
+  --color-dead: var(--dead-raw);
+  --text-hud-sm: 10px;
+}`;
+    const parsed = parseCssStylesheet("src/tokens.css", css);
+    const derivedTiers = deriveTokenTiers(parsed.tokenDeclarations, DEFAULT_DESIGN_SYSTEM_CONFIG.tokens.tiers);
+    const lineage = analyzeTokenLineageAndSymmetry(parsed.tokenDeclarations, derivedTiers);
+    assert.equal(derivedTiers.get("--yellow-9")?.tier, "primitive");
+    assert.ok(lineage.unbackedSemanticTokens.some((u) => u.name === "--border-default"));
+    assert.ok(lineage.themeSymmetryIssues.some((s) => s.kind === "missing-in-theme" && s.tokenName === "--only-dark"));
+    assert.ok(lineage.themeSymmetryIssues.some((s) => s.kind === "reference-vs-literal" && s.tokenName === "--accent-link"));
+    assert.ok(lineage.themeSymmetryIssues.some((s) => s.kind === "duplicate-parallel-token"));
+
+    const { liveTokens } = computeLiveReferencedTokens(
+      new Set(["--color-hud", "--live-raw"]),
+      parsed.tokenDeclarations,
+    );
+    assert.equal(liveTokens.has("--dead-raw"), false, "Dead @theme bridge must not keep --dead-raw alive");
+    assert.equal(liveTokens.has("--surface-hud"), true);
+
+    const clusters = clusterLiteralValues(
+      [{ kind: "length", value: "2px", surface: "css-rule", context: "margin", filePath: "a.css", lineNumber: 1, snippet: "" }],
+      parsed.tokenDeclarations.map((t) => ({ name: t.name, value: t.value, themeContext: t.themeContext })),
+      DEFAULT_DESIGN_SYSTEM_CONFIG.clustering,
+    );
+    assert.equal(clusters.every((c) => c.existingTokenMatch?.name !== "--geom-edge-width"), true);
+
+    const tmp = mkdtempSync(join(tmpdir(), "chomp-ds-u4-"));
+    try {
+      mkdirSync(join(tmp, "src/components"), { recursive: true });
+      writeFileSync(join(tmp, "package.json"), JSON.stringify({ name: "u4-app", dependencies: { react: "^19.0.0" } }), "utf8");
+      writeFileSync(join(tmp, "src/styles.css"), css, "utf8");
+      writeFileSync(
+        join(tmp, "src/components/HudStatus.tsx"),
+        `import React from "react";
+export function HudStatus() {
+  return (
+    <div className="bg-hud">
+      <span className="text-hud-sm text-yellow-9">Warn</span>
+    </div>
+  );
+}`,
+        "utf8",
+      );
+      const graph = analyzeTarget(tmp, "0.1.0");
+      const res = await runChompPlugin(createDesignSystemPlugin(), {
+        repoPath: tmp,
+        repoId: "u4",
+        repoName: "u4-app",
+        graph,
+        persist: false,
+      });
+      const report = res.summary.report as DesignSystemAnalysisReport;
+      assert.equal(report.summary.contrastPairsUnresolved ?? 0, 0, "@theme --text-hud-sm font-size must not trigger unresolved color contrast");
+      assert.ok(
+        report.diagnostics.contrastFailures.some((f) => f.foregroundToken === "--yellow-9" && f.backgroundToken === "--color-hud" && !f.light?.passes),
+        "Ancestor bg-hud should catch light-mode text-yellow-9 contrast failure",
+      );
+      assert.ok(
+        report.components.find((c) => c.label === "HudStatus")?.primitiveScaleSkips?.some((s) => s.tokenOrClass === "text-yellow-9"),
+        "Expected primitiveScaleSkips for text-yellow-9",
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("Phase 1 Upgrade 5: clusters typography tuples by role and flags descendant heading and cross-block BEM overrides", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "chomp-ds-u5-"));
+    try {
+      mkdirSync(join(tmp, "src/components"), { recursive: true });
+      writeFileSync(join(tmp, "package.json"), JSON.stringify({ name: "u5-app", dependencies: { react: "^19.0.0" } }), "utf8");
+      writeFileSync(
+        join(tmp, "src/styles.css"),
+        `:root { --font-heading: "Rubik", sans-serif; }
+.title-a { font-family: var(--font-heading); font-size: 16px; font-weight: 700; }
+.title-b { font-family: var(--font-heading); font-size: 18px; font-weight: 600; }
+.drawer h1 { font-size: 13px; margin: 0; }
+.panel > .card__summary { margin-top: 2px; }`,
+        "utf8",
+      );
+      writeFileSync(
+        join(tmp, "src/components/Headings.tsx"),
+        `import React from "react";
+export function Headings() {
+  return <div className="drawer panel"><h1 className="title-a">A</h1><h2 className="title-b">B</h2><p className="card__summary">C</p></div>;
+}`,
+        "utf8",
+      );
+      const graph = analyzeTarget(tmp, "0.1.0");
+      const res = await runChompPlugin(createDesignSystemPlugin(), {
+        repoPath: tmp,
+        repoId: "u5",
+        repoName: "u5-app",
+        graph,
+        persist: false,
+      });
+      const report = res.summary.report as DesignSystemAnalysisReport;
+      const overrides = report.diagnostics.contextualStyleOverrides;
+      assert.ok(overrides.some((o) => o.kind === "descendant-heading-override" && o.selector === ".drawer h1"));
+      assert.ok(overrides.some((o) => o.kind === "cross-block-bem-override" && o.selector === ".panel > .card__summary"));
+      const headingCluster = report.diagnostics.typographyRoleClusters.find((c) => c.role === "heading");
+      assert.ok(headingCluster && headingCluster.tupleCount >= 2);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("calibrates self-owned UI library atoms, extrinsic >=96px fixed-width / floating composability, and icon glyph heading role", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "chomp-ds-calib-"));
+    try {
+      mkdirSync(join(tmp, "src/components/ui"), { recursive: true });
+      writeFileSync(
+        join(tmp, "package.json"),
+        JSON.stringify({ name: "calib-app", dependencies: { react: "^19.0.0" } }),
+        "utf8",
+      );
+      writeFileSync(
+        join(tmp, "src/styles.css"),
+        `.toggle-track { width: 32px; height: 18px; }
+.floating-tip { position: absolute; min-width: 240px; }
+.wide-card { width: 140px; }
+.close-glyph { font-size: 18px; line-height: 1; }`,
+        "utf8",
+      );
+      writeFileSync(
+        join(tmp, "src/components/ui/primitives.tsx"),
+        `import React from "react";
+export function Badge({ children }: { children: React.ReactNode }) {
+  return <span>{children}</span>;
+}
+export function ToggleSwitch({ checked, onClick }: { checked: boolean; onClick: () => void }) {
+  return <button type="button" role="switch" aria-checked={checked} className="toggle-track" onClick={onClick}><Badge>S</Badge></button>;
+}
+export function Modal({ children }: { children: React.ReactNode }) {
+  return <div role="dialog" className="panel"><button type="button" className="close-glyph">×</button>{children}</div>;
+}
+export function FloatingTooltip({ text }: { text: string }) {
+  return <div role="tooltip" className="floating-tip">{text}</div>;
+}
+export function FixedPanel({ children }: { children: React.ReactNode }) {
+  return <div className="wide-card"><ToggleSwitch checked={true} onClick={() => {}} />{children}</div>;
+}`,
+        "utf8",
+      );
+      writeFileSync(
+        join(tmp, "src/components/AppShell.tsx"),
+        `import React from "react";
+import { Modal, FloatingTooltip, FixedPanel } from "./ui/primitives";
+export function AppShell() {
+  return <FixedPanel><Modal><FloatingTooltip text="Info" /></Modal></FixedPanel>;
+}`,
+        "utf8",
+      );
+
+      const graph = analyzeTarget(tmp, "0.1.0");
+      const res = await runChompPlugin(createDesignSystemPlugin(), {
+        repoPath: tmp,
+        repoId: "calib",
+        repoName: "calib-app",
+        graph,
+        persist: false,
+      });
+      const report = res.summary.report as DesignSystemAnalysisReport;
+
+      // Modal (`MOLECULE` in ui/primitives.tsx) must not be flagged as bypassing `<Dialog>` with itself
+      const dialogCons = report.atomicConsolidation.find((a) => a.atomName === "Dialog");
+      assert.equal(dialogCons, undefined, "Modal must not report itself as a bypassed Dialog");
+
+      // Intrinsic 32px ToggleSwitch & position:absolute 240px FloatingTooltip must NOT flag fixed-width,
+      // while extrinsic 140px (>=96px) FixedPanel (if molecule/atom) WOULD flag it
+      const composability = report.alignmentAudit.composabilityIssues;
+      assert.equal(
+        composability.some((c) => c.component === "ToggleSwitch" && c.kind === "fixed-width"),
+        false,
+        "Intrinsic 32px control width must not trigger fixed-width composability issue",
+      );
+      assert.equal(
+        composability.some((c) => c.component === "FloatingTooltip" && c.kind === "fixed-width"),
+        false,
+        "position:absolute floating overlay must not trigger fixed-width composability issue",
+      );
+
+      // Glyph close button (18px, inherit family/weight, line-height: 1) must infer "other", not "heading"
+      const headingTuples = report.diagnostics.typographyTuples.filter((t) => t.inferredRole === "heading");
+      assert.equal(
+        headingTuples.some((t) => t.occurrences.some((o) => o.symbol === ".close-glyph")),
+        false,
+        ".close-glyph icon sizing must not be classified as heading role",
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
     }
   });
 });

@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
-import { analyzeTarget, type RepresentationGraph } from "@chomp/core";
+import { analyzeTarget, type RepresentationGraph } from "@getchomp/core";
 import {
   auditGraphHealth,
   buildActiveViewUrl,
@@ -11,6 +11,7 @@ import {
   findGraphRedundancies,
   formatEnrichNodesSummary,
   hydrateNodeOverlays,
+  packageMatchesFilter,
   resolveViewNodeIds,
   resolveViewTargetAltitude,
 } from "./intelligence.js";
@@ -170,7 +171,7 @@ function createSampleGraph(): RepresentationGraph {
   };
 }
 
-describe("@chomp/mcp Architectural Intelligence Engine", () => {
+describe("@getchomp/mcp Architectural Intelligence Engine", () => {
   it("filterNodesForMcp and resolveViewNodeIds support search_term and packageName fast path", () => {
     const graph = createSampleGraph();
     const coreNodes = filterNodesForMcp(graph, {
@@ -276,7 +277,7 @@ describe("@chomp/mcp Architectural Intelligence Engine", () => {
     );
   });
 
-  it("dogfoods all 4 intelligence tools against the @chomp/mcp package graph with 100% connectivity and 0 unresolved calls", () => {
+  it("dogfoods all 4 intelligence tools against the @getchomp/mcp package graph with 100% connectivity and 0 unresolved calls", () => {
     const repoRoot = resolve(import.meta.dirname, "../../..");
     const rawGraph = analyzeTarget(resolve(repoRoot, "packages"));
     const liveGraph: RepresentationGraph = {
@@ -956,7 +957,7 @@ describe("@chomp/mcp Architectural Intelligence Engine", () => {
       graph,
       ["route-orders", "fn-process"],
       "package",
-      "@chomp/core"
+      "@getchomp/core"
     );
     assert.equal(explicitPkg.viewLevel, "package");
     assert.equal(explicitPkg.packageName, "core");
@@ -964,9 +965,9 @@ describe("@chomp/mcp Architectural Intelligence Engine", () => {
       buildActiveViewUrl({
         baseUrl: "http://localhost:5555",
         viewLevel: "package",
-        packageName: "@chomp/core",
+        packageName: "@getchomp/core",
       }),
-      "http://localhost:5555/?view=active&level=package&pkg=@chomp/core"
+      "http://localhost:5555/?view=active&level=package&pkg=@getchomp/core"
     );
 
     // Git branch resolution works for git worktrees and standard repos
@@ -1036,8 +1037,20 @@ describe("@chomp/mcp Architectural Intelligence Engine", () => {
     assert.equal(verifiedBlast.summary?.portMismatchCount, 1);
     assert.ok(
       verifiedBlast.preEditGuidance.some((g) =>
-        g.includes("Port Valve Mismatches (1)") && g.includes("submitBrokenOrder")
+        g.includes("Type Mismatches (1)") && g.includes("submitBrokenOrder")
       )
     );
+  });
+
+  it("packageMatchesFilter matches package names strictly without leaking mid-word file substrings", () => {
+    assert.equal(packageMatchesFilter("web", "apps/web/src/styleguide/adapterSandbox.ts", "db"), false);
+    assert.equal(packageMatchesFilter("web", "apps/web/src/app/page.tsx", "chomp"), false);
+    assert.equal(packageMatchesFilter("db", "packages/db/src/interface.ts", "db"), true);
+    assert.equal(packageMatchesFilter("@getchomp/db", "packages/db/src/interface.ts", "db"), true);
+    assert.equal(packageMatchesFilter("core", undefined, "@getchomp/core"), true);
+    assert.equal(packageMatchesFilter("core", "packages/core/src/index.ts", "packages/core"), true);
+    assert.equal(packageMatchesFilter("", "packages/core/src/index.ts", "core"), true);
+    assert.equal(packageMatchesFilter("", "apps/web/src/styleguide/adapterSandbox.ts", "db"), false);
+    assert.equal(packageMatchesFilter("@acme/core", undefined, "@other/core"), false);
   });
 });

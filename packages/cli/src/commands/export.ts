@@ -20,17 +20,13 @@ import { createSQLiteStorage } from "@getchomp/db";
 import {
   applyActivePluginProjections,
   discoverPluginsInDir,
-  getPluginEnvStatus,
-  getPluginMcpToolSummaries,
-  getPluginStateDirRel,
   isRegisteredStructuralPluginOverlay,
-  listChompPlugins,
-  loadPluginSettings,
 } from "@getchomp/mcp";
-import type {
-  EntityOverlayItem,
-  EntityPluginPresentation,
-  LayoutData,
+import {
+  buildStaticDemoAgentSummary,
+  type EntityOverlayItem,
+  type EntityPluginPresentation,
+  type LayoutData,
 } from "@getchomp/core";
 
 import { stripEvidenceSnippetsFromGraph } from "../visualizer/cloudLayoutClient.js";
@@ -63,7 +59,7 @@ import {
   resolveDefaultCliTarget,
 } from "../utils/masterContext.js";
 import { runAnalyze } from "./analyze.js";
-import { buildLayout } from "../server/graphLayoutState.js";
+import { buildLayout, getPluginRegistryMeta } from "../server/graphLayoutState.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -348,25 +344,7 @@ export async function runExport(
 
   // Build plugin overview + per-entity presentations for 0ms static drawer hydration
   const pluginRuns: PluginRunMap = new Map();
-  const registryMeta = listChompPlugins().map((p) => {
-    const settings = p.settingsSchema ? loadPluginSettings(repoPath, p) : undefined;
-    const envStatus = settings ? getPluginEnvStatus(p, settings) : undefined;
-    return {
-      name: p.name,
-      displayName: p.displayName,
-      description: p.description,
-      version: p.version,
-      layer: p.layer as string,
-      defaultEnabled: p.defaultEnabled ?? true,
-      stateDir: getPluginStateDirRel(p.name),
-      ...(p.settingsSchema ? { settingsSchema: p.settingsSchema } : {}),
-      ...(settings ? { settings } : {}),
-      ...(envStatus ? { envStatus } : {}),
-      ...(p.mcpTools && p.mcpTools.length > 0
-        ? { mcpTools: getPluginMcpToolSummaries(p) }
-        : {}),
-    };
-  });
+  const registryMeta = getPluginRegistryMeta(repoPath);
 
   const structureFp = computeStructureFingerprint(
     graph.nodes as any,
@@ -411,6 +389,7 @@ export async function runExport(
       pluginOverlays,
       entityId,
       registry: registryMeta,
+      nodes: graph.nodes as any,
     });
     if (items.length > 0) {
       presentations[entityId] = items;
@@ -470,7 +449,7 @@ export async function runExport(
   writeJsonArtifact(join(outDir, "api", "plugins.json"), pluginsOverview);
 
   // 3. Write chomp-snapshot.json & chomp-snapshot.js (0ms window.__CHOMP_STATIC_SNAPSHOT__)
-  const snapshotPayload = {
+  const snapshotBase = {
     version: 1,
     exportedAt: new Date().toISOString(),
     ...(resolvedRepositoryUrl ? { repositoryUrl: resolvedRepositoryUrl } : {}),
@@ -484,6 +463,11 @@ export async function runExport(
     overlays,
     plugins: pluginsOverview,
     presentations,
+  };
+  const agentSummary = buildStaticDemoAgentSummary(snapshotBase);
+  const snapshotPayload = {
+    ...snapshotBase,
+    agentSummary,
   };
 
   const snapshotJsonPath = join(outDir, "chomp-snapshot.json");

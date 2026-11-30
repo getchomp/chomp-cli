@@ -72,6 +72,8 @@ describe("AGENTS.md §9 Architectural Boundary Rules (@chomp/core)", () => {
         ) {
           const spec = node.moduleSpecifier.text;
           if (
+            spec === "@getchomp/db" ||
+            spec.startsWith("@getchomp/db/") ||
             spec === "@chomp/db" ||
             spec.startsWith("@chomp/db/") ||
             spec === "better-sqlite3" ||

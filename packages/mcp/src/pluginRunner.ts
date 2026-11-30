@@ -34,6 +34,7 @@ import {
   isValidEnvVarName,
   resolvePluginSettings,
   sanitizePluginPresentation,
+  type PluginApplicability,
   type PluginInspectorScope,
   type PluginSettingField,
   type PluginSettingValue,
@@ -235,6 +236,12 @@ export interface ChompPlugin {
    * (participates in `structureFp` even when custom classification rules do not reference overlays).
    */
   isStructuralOverlay?: (overlay: ChompPluginProjectionOverlayLike) => boolean;
+  /**
+   * Optional fast applicability check for a repository (e.g. `design-system` returns
+   * `{ applicable: false, reason: "Not applicable — no frontend packages detected" }`
+   * on backend/CLI repos with 0 frontend packages).
+   */
+  checkApplicability?: (repoPath: string) => PluginApplicability;
   /** Optional MCP tools owned by this plugin and auto-registered on the `@getchomp/mcp` server. */
   mcpTools?: ChompPluginMcpTool[];
   /** Optional terminal summary lines printed by `chomp plugin run <name>`. */
@@ -370,6 +377,7 @@ export function resolveEffectivePlugin(
     inspectorScopes: pluginOrName.inspectorScopes ?? registered.inspectorScopes,
     settingsSchema: pluginOrName.settingsSchema ?? registered.settingsSchema,
     scanRepoFiles: pluginOrName.scanRepoFiles ?? registered.scanRepoFiles,
+    checkApplicability: pluginOrName.checkApplicability ?? registered.checkApplicability,
     mcpTools: pluginOrName.mcpTools ?? registered.mcpTools,
     formatCliSummary: pluginOrName.formatCliSummary ?? registered.formatCliSummary,
   };

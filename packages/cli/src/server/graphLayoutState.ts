@@ -362,6 +362,16 @@ export function getPluginRegistryMeta(repoPath?: string) {
     const settings = p.settingsSchema ? loadPluginSettings(repoPath, p) : undefined;
     const envStatus = settings ? getPluginEnvStatus(p, settings) : undefined;
     const lastRun = readPluginLastRun(repoPath, p.name);
+    let applicability:
+      | { applicable: boolean; reason?: string; hudStatus?: string }
+      | undefined;
+    if (repoPath && typeof p.checkApplicability === "function") {
+      try {
+        applicability = p.checkApplicability(repoPath);
+      } catch {
+        applicability = undefined;
+      }
+    }
     return {
       name: p.name,
       displayName: p.displayName,
@@ -370,6 +380,17 @@ export function getPluginRegistryMeta(repoPath?: string) {
       ...(p.order !== undefined ? { order: p.order } : {}),
       layer: p.layer as string,
       defaultEnabled: p.defaultEnabled ?? true,
+      ...(applicability && applicability.applicable === false
+        ? {
+            applicable: false,
+            ...(applicability.reason
+              ? { inapplicableReason: applicability.reason }
+              : {}),
+            ...(applicability.hudStatus
+              ? { inapplicableHudStatus: applicability.hudStatus }
+              : {}),
+          }
+        : {}),
       ...(p.inspectorScopes ? { inspectorScopes: p.inspectorScopes } : {}),
       stateDir: getPluginStateDirRel(p.name),
       ...(p.settingsSchema ? { settingsSchema: p.settingsSchema } : {}),

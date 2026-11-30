@@ -318,6 +318,15 @@ export interface PluginToolDescriptorSummary {
   description: string;
 }
 
+export interface PluginApplicability {
+  /** True when the plugin applies to the target repository. */
+  applicable: boolean;
+  /** Concise reason surfaced in Settings -> Plugins when `applicable === false`. */
+  reason?: string;
+  /** Concise status label surfaced if shown passively in the HUD when `applicable === false`. */
+  hudStatus?: string;
+}
+
 export interface PluginOverviewEntry {
   /** Overlay `source` (plugin name), e.g. `design-system`. */
   source: string;
@@ -329,6 +338,10 @@ export interface PluginOverviewEntry {
   order?: number;
   /** Default visibility when not explicitly overridden in `.chomp/rules.json` (defaults to `true`). */
   defaultEnabled?: boolean;
+  /** Whether this plugin applies to the active repository (defaults to `true` when omitted). */
+  applicable?: boolean;
+  /** Concise explanation when `applicable === false` (e.g. `"Not applicable — no frontend packages detected"`). */
+  inapplicableReason?: string;
   /** Repo-relative plugin state folder (e.g. `.chomp/plugins/local-shims`). */
   stateDir?: string;
   /** Declarative settings schema automatically rendered in the Explorer Settings drawer. */

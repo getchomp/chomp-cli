@@ -24,15 +24,18 @@ import {
   SHIM_OVERLAY_LAYER,
   analyzeTarget,
   readPresentationFromPayload,
-} from "@chomp/core";
-import { createSQLiteStorage } from "@chomp/db";
+} from "@getchomp/core";
+import { createSQLiteStorage } from "@getchomp/db";
 import {
   ENRICH_NODES_PLUGIN_NAME,
   LOCAL_SHIMS_FILE_REL,
   LOCAL_SHIMS_PLUGIN_NAME,
   SEMANTIC_OVERLAY_LAYER,
+  SEMANTIC_SIDECAR_FILE_REL,
   applyActivePluginProjections,
   auditGraphHealth,
+  buildEnrichmentQueue,
+  buildEnrichmentStatus,
   computeBlastRadius,
   computeGraphDeltaWithShims,
   discoverPluginsInDir,
@@ -46,11 +49,15 @@ import {
   listChompPlugins,
   loadActiveGraphWithShims,
   loadPluginSettings,
+  localShimsPlugin,
   manageLocalShims,
+  registerChompPlugin,
   runChompPlugin,
   savePluginSettings,
   unregisterChompPlugin,
+  withStorage,
 } from "./index.js";
+import { enrichNodesPluginModule } from "./plugins/enrich-nodes/index.js";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../../..");
 const USER_CONVENTIONS_FIXTURE = resolve(REPO_ROOT, "fixtures/test-repos/user-conventions");
@@ -116,24 +123,55 @@ describe("localShimsPlugin & manageLocalShims (`L1_SHIMS` / `chomp_local_shims`)
         rawGraph
       );
 
-      // 1. Suggest shims from both KNOWABLE_GAP (`checkout -> di.pay`) and DYNAMIC_BOUNDARY (`dynamicDispatch -> bus.chargeCard`)
-      const suggestRes = await manageLocalShims({
+      // 1. Default suggest strictly surfaces unhandled patterns (`KNOWABLE_GAP`: `checkout -> di.pay`) and ignores routine `DYNAMIC_BOUNDARY` callbacks unless `includeDynamic: true`
+      const defaultSuggestRes = await manageLocalShims({
         action: "suggest",
         repoPath: repoDir,
         repoId,
         graph: rawGraph,
       });
-      assert.equal(suggestRes.action, "suggest");
+      assert.equal(defaultSuggestRes.action, "suggest");
+      const defaultSuggestions = defaultSuggestRes.suggestions as Array<any>;
+      assert.equal(
+        defaultSuggestions.some((s) => /dynamicDispatch/.test(s.sourceNode.name)),
+        false,
+        "Default suggest must not flag routine DYNAMIC_BOUNDARY parameter callbacks"
+      );
+      const checkoutSuggestion = defaultSuggestions.find((s) => /checkout/.test(s.sourceNode.name));
+      assert.ok(checkoutSuggestion, "Expected KNOWABLE_GAP suggestion for checkout -> di.pay");
+
+      const preRun = await runChompPlugin(getChompPlugin(LOCAL_SHIMS_PLUGIN_NAME)!, {
+        repoPath: repoDir,
+        repoId,
+        storage,
+        graph: rawGraph,
+        persist: true,
+      });
+      assert.equal(preRun.summary.remainingUnresolvedCallCount, 1);
+      const preOverlays = await storage.getEntityOverlays(repoId, { layers: [SHIM_OVERLAY_LAYER] });
+      const preDuPres = readPresentationFromPayload(
+        preOverlays.find((o) => !touchedShimNode(rawGraph, o.entityId))?.payload
+      )!;
+      assert.equal(preDuPres.summary?.badge?.text, "1 unresolved");
+      assert.ok(
+        Array.isArray(preDuPres.summary?.items) && preDuPres.summary!.items!.length === 1,
+        "Pre-bridge HUD summary lists only the 1 genuine unresolved pattern"
+      );
+
+      const suggestRes = await manageLocalShims({
+        action: "suggest",
+        repoPath: repoDir,
+        repoId,
+        graph: rawGraph,
+        includeDynamic: true,
+      });
       const suggestions = suggestRes.suggestions as Array<any>;
-      assert.ok(suggestions.length >= 2, "Expected suggestions for both checkout and dynamicDispatch");
       const dynamicSuggestion = suggestions.find((s) => /dynamicDispatch/.test(s.sourceNode.name));
-      const checkoutSuggestion = suggestions.find((s) => /checkout/.test(s.sourceNode.name));
-      assert.ok(dynamicSuggestion, "Expected DYNAMIC_BOUNDARY suggestion for dynamicDispatch");
+      assert.ok(dynamicSuggestion, "Opt-in includeDynamic: true surfaces DYNAMIC_BOUNDARY suggestion");
       assert.ok(
         dynamicSuggestion.candidateTargets.some((t: any) => /chargeCard/.test(t.name)),
         "Candidate target on bus.chargeCard should surface matching `chargeCard` contract"
       );
-      assert.ok(checkoutSuggestion, "Expected KNOWABLE_GAP suggestion for checkout -> di.pay");
 
       // 2. Dry-run validate (both matched and unmatched)
       const validateRes = await manageLocalShims({
@@ -200,14 +238,14 @@ describe("localShimsPlugin & manageLocalShims (`L1_SHIMS` / `chomp_local_shims`)
         "Layer 0 nodes in SQLite must never be mutated by local-shims"
       );
 
-      // 5. Verify L1_SHIMS overlays carry file-hash inputs, "Custom links" UX metadata, order before Design system, and unhandled pattern items
-      assert.equal(getChompPlugin(LOCAL_SHIMS_PLUGIN_NAME)?.displayName, "Custom links");
+      // 5. Verify L1_SHIMS overlays carry file-hash inputs, "Bridges" UX metadata, order before Design system, and concise description
+      assert.equal(getChompPlugin(LOCAL_SHIMS_PLUGIN_NAME)?.displayName, "Bridges");
       const orderedNames = listChompPlugins().map((p) => p.displayName ?? p.name);
-      const enrichIdx = orderedNames.indexOf("Enrich nodes");
+      const enrichIdx = orderedNames.indexOf("Summaries");
       const designIdx = orderedNames.indexOf("Design system");
       assert.ok(
         enrichIdx >= 0 && designIdx >= 0 && enrichIdx < designIdx,
-        `Expected Enrich nodes before Design system, got: ${orderedNames.join(", ")}`
+        `Expected Summaries before Design system, got: ${orderedNames.join(", ")}`
       );
       const shimOverlays = await storage.getEntityOverlays(repoId, {
         layers: [SHIM_OVERLAY_LAYER],
@@ -222,15 +260,28 @@ describe("localShimsPlugin & manageLocalShims (`L1_SHIMS` / `chomp_local_shims`)
       const shimDuPres = readPresentationFromPayload(
         shimOverlays.find((o) => !touchedShimNode(rawGraph, o.entityId))?.payload
       )!;
-      assert.ok(shimDuPres.summary?.description?.includes("unlocks"), "Custom links HUD summary includes concise unlock description");
       assert.ok(
-        Array.isArray(shimDuPres.summary?.items) && shimDuPres.summary!.items!.length >= 1,
-        "Custom links HUD summary lists unhandled call patterns"
+        shimDuPres.summary?.description?.includes("unresolved"),
+        "Bridges HUD summary includes concise description"
+      );
+      assert.equal(
+        shimDuPres.summary?.badge?.text,
+        "2 active",
+        "Once genuine KNOWABLE_GAP is adapted, routine DYNAMIC_BOUNDARY calls are not counted as unhandled"
       );
 
       // 6. Verify projected graph resolves unresolved hotspot, traces blast radius, and surfaces in chomp_get_diff
       const projected = await loadActiveGraphWithShims(repoDir, dbPath, repoId);
       assert.ok(projected);
+      const syntheticStripeNode = projected.nodes.find((n) => /stripe\.com/.test(n.name));
+      assert.ok(syntheticStripeNode, "Projected graph should include synthetic Stripe OPEN_CONNECTOR");
+      const activeShimsView = shimDuPres.summary?.views?.find(
+        (v) => v.id === "active-shimmed-links"
+      );
+      assert.ok(
+        activeShimsView?.highlightNodeIds.includes(syntheticStripeNode.id),
+        "Active adapters spotlight view must include synthetic OPEN_CONNECTOR target IDs"
+      );
       const rawHealth = auditGraphHealth(rawGraph, { repoPath: repoDir });
       const projectedHealth = auditGraphHealth(projected, { repoPath: repoDir });
       assert.ok(
@@ -274,7 +325,22 @@ describe("localShimsPlugin & manageLocalShims (`L1_SHIMS` / `chomp_local_shims`)
       );
       rmSync(join(dbDir, "rules.json"), { force: true });
 
-      // 8. Remove all shims and verify status resets cleanly
+      // 8. Deleting shims.json on disk immediately stops projecting stale DB L1_SHIMS overlays
+      const shimsDiskPath = join(repoDir, LOCAL_SHIMS_FILE_REL);
+      const savedManifestText = readFileSync(shimsDiskPath, "utf8");
+      rmSync(shimsDiskPath, { force: true });
+      const afterDiskDelete = applyActivePluginProjections(rawGraph, {
+        repoPath: repoDir,
+        overlays: shimOverlays,
+      });
+      assert.equal(
+        afterDiskDelete.edges.some((e) => e.metadata?.source === "USER_SHIM"),
+        false,
+        "Deleting shims.json on disk must not fall back to stale L1_SHIMS DB overlays"
+      );
+      writeFileSync(shimsDiskPath, savedManifestText, "utf8");
+
+      // 9. Remove all shims and verify status resets cleanly
       const removeRes = await manageLocalShims({
         action: "remove",
         repoPath: repoDir,
@@ -344,8 +410,8 @@ describe("enrichNodesPlugin (`L1_SEMANTIC` / `chomp_enrich_nodes`)", () => {
       const duPres0 = readPresentationFromPayload(duOverlay0.payload)!;
       assert.equal(duPres0.summary?.status, "warn");
       assert.equal(duPres0.summary?.views, undefined, "enrich-nodes must not emit canvas Spotlight views");
-      assert.equal(duPres0.summary?.headline, "No nodes enriched yet · 1 ready");
-      assert.match(duPres0.summary?.description ?? "", /plain-English station names/);
+      assert.equal(duPres0.summary?.headline, "No nodes summarized yet · 1 ready");
+      assert.match(duPres0.summary?.description ?? "", /plain-English names/);
       assert.ok(
         duPres0.summary?.prompt?.text.includes("chomp_enrich_nodes"),
         "Un-enriched HUD summary must include copyable chomp_enrich_nodes prompt"
@@ -404,8 +470,8 @@ describe("enrichNodesPlugin (`L1_SEMANTIC` / `chomp_enrich_nodes`)", () => {
       if (metricsBlock.kind === "metrics") {
         assert.deepEqual(
           metricsBlock.items.map((m) => m.label),
-          ["Coverage", "Enriched", "Stale"],
-          "Package inspector shows only Coverage, Enriched, and Stale metrics (no Domains)"
+          ["Coverage", "Summarized", "Stale"],
+          "Package inspector shows only Coverage, Summarized, and Stale metrics (no Domains)"
         );
       }
 
@@ -431,7 +497,8 @@ describe("enrichNodesPlugin (`L1_SEMANTIC` / `chomp_enrich_nodes`)", () => {
       )!;
       assert.equal(staleDuPres.summary?.status, "warn");
       assert.equal(staleDuPres.summary?.issueCount, 1);
-      assert.ok(staleDuPres.summary?.prompt?.label.toLowerCase().includes("stale"));
+      assert.equal(staleDuPres.summary?.prompt?.label, "Copy refresh prompt");
+      assert.match(staleDuPres.summary?.prompt?.text ?? "", /stale/i);
       const staleMetrics = staleDuPres.sections[0]!.blocks[0]!;
       if (staleMetrics.kind === "metrics") {
         const staleCard = staleMetrics.items.find((m) => m.id === "stale-count")!;
@@ -441,6 +508,360 @@ describe("enrichNodesPlugin (`L1_SEMANTIC` / `chomp_enrich_nodes`)", () => {
     } finally {
       await storage.close();
     }
+  });
+
+  it("hardens plugin runtime: bare plugin metadata inheritance, serialized concurrent runs, and unknown entityId warnings", async () => {
+    const repoDir = join(SCRATCH, "runtime-harden-repo");
+    mkdirSync(join(repoDir, "src"), { recursive: true });
+    writeFileSync(
+      join(repoDir, "package.json"),
+      JSON.stringify({ name: "runtime-harden-repo", version: "1.0.0" }, null, 2),
+      "utf8"
+    );
+    writeFileSync(
+      join(repoDir, "src", "di.ts"),
+      `export const di: Record<string, any> = {};\n`,
+      "utf8"
+    );
+    writeFileSync(
+      join(repoDir, "src", "target.ts"),
+      `export function realHandler() { return 1; }\n`,
+      "utf8"
+    );
+    writeFileSync(
+      join(repoDir, "src", "caller.ts"),
+      `import { di } from "./di.js";\nexport function runJob() { return di.exec(); }\n`,
+      "utf8"
+    );
+    writeFileSync(
+      join(repoDir, "chomp.config.json"),
+      JSON.stringify(
+        {
+          shims: [
+            {
+              id: "cfg-shim-1",
+              sourceName: "runJob",
+              callName: "di.exec",
+              targetName: "realHandler",
+            },
+          ],
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+
+    const graph = analyzeTarget(repoDir);
+    const dbDir = join(repoDir, ".chomp");
+    mkdirSync(dbDir, { recursive: true });
+    const dbPath = join(dbDir, "graph.db");
+    const repoId = "runtime_harden_repo";
+
+    const storage = createSQLiteStorage(dbPath);
+    try {
+      await storage.saveRepresentationGraph(
+        { id: repoId, name: "runtime-harden-repo", path: repoDir },
+        graph
+      );
+    } finally {
+      await storage.close();
+    }
+
+    // 1. Bare `localShimsPlugin` inherits `scanRepoFiles: false` & `settingsSchema` from registered module
+    savePluginSettings(repoDir, LOCAL_SHIMS_PLUGIN_NAME, { includeConfigShims: false });
+    const bareRun = await runChompPlugin(localShimsPlugin, {
+      repoPath: repoDir,
+      repoId,
+      dbPath,
+      graph,
+      persist: true,
+    });
+    assert.equal(bareRun.summary.activeShims, 0, "includeConfigShims: false must be honored by bare localShimsPlugin");
+    assert.equal(bareRun.acceptedFileCount, 1, "scanRepoFiles: false inherited so only chomp.config.json is accepted");
+
+    const statusDisabled = await manageLocalShims({
+      action: "status",
+      repoPath: repoDir,
+      repoId,
+      graph,
+    });
+    assert.equal(statusDisabled.activeShimCount, 0);
+
+    // 2. Concurrent persisted runs serialize cleanly on the same (dbPath, pluginName) without SQLITE_BUSY or clobbering
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const dummyNode = graph.nodes.find((n) => n.name.includes("realHandler"))!;
+    registerChompPlugin({
+      name: "concurrent-test-plugin",
+      version: "1.0.0",
+      layer: "PLUGIN:concurrent-test",
+      description: "Test serialization and unknown entityId warning",
+      scanRepoFiles: false,
+      accepts: () => false,
+      extract: async () => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((r) => setTimeout(r, 20));
+        inFlight--;
+        return [
+          {
+            entityId: dummyNode.id,
+            layer: "PLUGIN:concurrent-test",
+            source: "concurrent-test-plugin",
+            payload: { ok: true },
+          },
+          {
+            entityId: "non-existent-node-id-999",
+            layer: "PLUGIN:concurrent-test",
+            source: "concurrent-test-plugin",
+            payload: { orphan: true },
+          },
+        ];
+      },
+    });
+    try {
+      const [r1, r2, r3] = await Promise.all([
+        runChompPlugin("concurrent-test-plugin", { repoPath: repoDir, repoId, dbPath, graph, persist: true }),
+        runChompPlugin("concurrent-test-plugin", { repoPath: repoDir, repoId, dbPath, graph, persist: true }),
+        runChompPlugin("concurrent-test-plugin", { repoPath: repoDir, repoId, dbPath, graph, persist: true }),
+      ]);
+      assert.equal(maxInFlight, 1, "Persisted plugin runs on same db/plugin must serialize strictly");
+      assert.ok(
+        r1.presentationWarnings.some((w) => w.includes("non-existent-node-id-999")),
+        "Unknown entityId must emit a presentationWarnings diagnostic"
+      );
+      assert.equal(r2.overlayCount, 2);
+      assert.equal(r3.overlayCount, 2);
+    } finally {
+      unregisterChompPlugin("concurrent-test-plugin");
+    }
+  });
+
+  it("supports priority enrichment queue with JSDoc/code context, validation, deferRefresh, semantic.json sidecar, and includeExportedTypes toggle", async () => {
+    const repoDir = join(SCRATCH, "enrich-queue-repo");
+    mkdirSync(join(repoDir, "src"), { recursive: true });
+    writeFileSync(
+      join(repoDir, "package.json"),
+      JSON.stringify({ name: "enrich-queue-repo", version: "1.0.0" }, null, 2),
+      "utf8"
+    );
+    writeFileSync(
+      join(repoDir, "src", "types.ts"),
+      `export interface OrderPayload {\n  id: string;\n  cents: number;\n}\n`,
+      "utf8"
+    );
+    writeFileSync(
+      join(repoDir, "src", "service.ts"),
+      [
+        "import type { OrderPayload } from './types.js';",
+        "/**",
+        " * Validates and persists an incoming order record.",
+        " * @param order - payload to save",
+        " */",
+        "export function saveOrder(order: OrderPayload): string {",
+        "  return `${order.id}:${order.cents}`;",
+        "}",
+        "export class OrderProcessor {",
+        "  run(order: OrderPayload) {",
+        "    return saveOrder(order);",
+        "  }",
+        "}",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const graph = analyzeTarget(repoDir);
+    const saveOrderNode = graph.nodes.find((n) => n.name === "Exported Function: saveOrder")!;
+    const processorClass = graph.nodes.find((n) => n.name === "Class: OrderProcessor")!;
+    const orderTypeNode = graph.nodes.find((n) => n.name.includes("OrderPayload"))!;
+    assert.ok(saveOrderNode && processorClass && orderTypeNode);
+
+    const dbPath = join(repoDir, ".chomp", "graph.db");
+    mkdirSync(join(repoDir, ".chomp"), { recursive: true });
+    const repoId = "enrich_queue_repo";
+    await withStorage(dbPath, (storage) =>
+      storage.saveRepresentationGraph({ id: repoId, name: "enrich-queue-repo", path: repoDir }, graph)
+    );
+
+    // 1. Priority queue surfaces CLASS before EXPORTED_TYPE, includes JSDoc & code context, and paginates
+    const initialOverlays = await withStorage(dbPath, (s) =>
+      s.getEntityOverlays(repoId, { layers: [SEMANTIC_OVERLAY_LAYER] })
+    );
+    const qPage1 = buildEnrichmentQueue({
+      graph,
+      existingOverlays: initialOverlays,
+      repoPath: repoDir,
+      limit: 2,
+      cursor: 0,
+    });
+    assert.equal(qPage1.returnedCount, 2);
+    assert.ok(qPage1.totalMatching >= 3);
+    assert.equal(qPage1.nextCursor, 2);
+    assert.equal(qPage1.items[0]!.entityType, "CLASS", "CLASS priority=1 must precede EXPORTED_TYPE");
+    const saveOrderQueue = buildEnrichmentQueue({
+      graph,
+      existingOverlays: initialOverlays,
+      repoPath: repoDir,
+      limit: 20,
+    });
+    const saveItem = saveOrderQueue.items.find((i) => i.nodeId === saveOrderNode.id)!;
+    assert.equal(saveItem.jsdocSummary, "Validates and persists an incoming order record.");
+    assert.match(saveItem.codeContext ?? "", /export function saveOrder/);
+
+    const noTypesQueue = buildEnrichmentQueue({
+      graph,
+      existingOverlays: initialOverlays,
+      repoPath: repoDir,
+      includeTypes: false,
+    });
+    assert.equal(
+      noTypesQueue.items.some((i) => i.entityType === "EXPORTED_TYPE"),
+      false,
+      "includeTypes: false excludes EXPORTED_TYPE nodes"
+    );
+
+    // 2. Invoke `chomp_enrich_nodes` handler directly: unknownNodeIds rejected, deferRefresh defers presentation refresh, sidecar synced
+    const tool = enrichNodesPluginModule.mcpTools!.find((t) => t.name === "chomp_enrich_nodes")!;
+    const makeCtx = () => ({
+      repoPath: repoDir,
+      repoName: "enrich-queue-repo",
+      repoId,
+      dbPath,
+      settings: loadPluginSettings(repoDir, ENRICH_NODES_PLUGIN_NAME),
+      resolveSecret: () => undefined,
+      loadRawGraph: () => withStorage(dbPath, (s) => s.getRepresentationGraph(repoId)),
+      loadProjectedGraph: () => withStorage(dbPath, (s) => s.getRepresentationGraph(repoId)),
+      withStorage: <T>(fn: (s: any) => Promise<T>) => withStorage(dbPath, fn),
+      invalidateCache: () => undefined,
+      runSelf: (opts?: any) =>
+        runChompPlugin(enrichNodesPluginModule, {
+          repoPath: repoDir,
+          repoId,
+          repoName: "enrich-queue-repo",
+          dbPath,
+          persist: true,
+          ...opts,
+        }),
+      setActiveView: () => null,
+    });
+
+    const batchRes = (await tool.handler(
+      {
+        defer_refresh: true,
+        nodes: [
+          {
+            nodeId: saveOrderNode.id,
+            domain: "Orders · Core",
+            humanLabel: "Save Order",
+            summary: "Validates and persists an order payload.",
+          },
+          {
+            nodeId: "fake-nonexistent-id",
+            domain: "Orders · Core",
+            humanLabel: "Ghost Node",
+            summary: "Should be rejected cleanly.",
+          },
+        ],
+      },
+      makeCtx()
+    )) as any;
+
+    assert.equal(batchRes.action, "upsert");
+    assert.equal(batchRes.writtenByLayer.L1_SEMANTIC, 1);
+    assert.deepEqual(batchRes.unknownNodeIds, ["fake-nonexistent-id"]);
+    assert.equal(batchRes.deferredRefresh, true);
+    assert.equal(batchRes.sidecarSynced, true);
+    assert.ok(existsSync(join(repoDir, SEMANTIC_SIDECAR_FILE_REL)));
+
+    // Verify fake ID was NOT inserted as an orphan overlay row, and presentation refresh hasn't written DU row yet
+    const overlaysAfterDefer = await withStorage(dbPath, (s) =>
+      s.getEntityOverlays(repoId, { layers: [SEMANTIC_OVERLAY_LAYER] })
+    );
+    assert.equal(
+      overlaysAfterDefer.some((o) => o.entityId === "fake-nonexistent-id"),
+      false
+    );
+    assert.equal(
+      overlaysAfterDefer.some((o) => o.source === ENRICH_NODES_PLUGIN_NAME),
+      false,
+      "defer_refresh: true must skip running enrich-nodes presentation until explicit refresh"
+    );
+
+    // 3. New domain advisory when introducing a domain different from existing taxonomy
+    const newDomainRes = (await tool.handler(
+      {
+        defer_refresh: true,
+        nodes: [
+          {
+            nodeId: processorClass.id,
+            domain: "Orders · Adhoc",
+            humanLabel: "Order Processor",
+            summary: "Processes incoming orders using saveOrder.",
+          },
+        ],
+      },
+      makeCtx()
+    )) as any;
+    assert.deepEqual(newDomainRes.newDomains, ["Orders · Adhoc"]);
+
+    // 4. Explicit refresh computes presentation overlays cleanly
+    const refreshRes = (await tool.handler({ action: "refresh" }, makeCtx())) as any;
+    assert.equal(refreshRes.action, "refresh");
+    assert.equal(refreshRes.enrichedContracts, 2);
+
+    // 5. Status & queue(status='all') reflect domain histogram and remaining nodes
+    const statusRes = (await tool.handler({ action: "status" }, makeCtx())) as any;
+    assert.equal(statusRes.enrichedContracts, 2);
+    assert.equal(statusRes.sidecarExists, true);
+    assert.ok(statusRes.domains.some((d: any) => d.domain === "Orders · Core"));
+
+    // 6. Export + DB wipe/rebuild -> runChompPlugin auto-hydrates from semantic.json without pruning existing rows!
+    const exportRes = (await tool.handler({ action: "export" }, makeCtx())) as any;
+    assert.equal(exportRes.action, "export");
+    assert.equal(exportRes.exportedCount, 2);
+
+    rmSync(dbPath, { force: true });
+    await withStorage(dbPath, (storage) =>
+      storage.saveRepresentationGraph({ id: repoId, name: "enrich-queue-repo", path: repoDir }, graph)
+    );
+    const hydratedRun = await runChompPlugin(enrichNodesPluginModule, {
+      repoPath: repoDir,
+      repoId,
+      dbPath,
+      graph,
+      persist: true,
+    });
+    assert.equal(
+      hydratedRun.summary.enrichedContracts,
+      2,
+      "runChompPlugin must auto-hydrate semantic.json overlays after DB rebuild"
+    );
+    const hydratedOverlays = await withStorage(dbPath, (s) =>
+      s.getEntityOverlays(repoId, { layers: [SEMANTIC_OVERLAY_LAYER] })
+    );
+    assert.equal(
+      hydratedOverlays.filter((o) => o.source === "chomp_enrich_nodes").length,
+      2
+    );
+
+    // 7. includeExportedTypes: false setting drops EXPORTED_TYPE from enrichment targets
+    savePluginSettings(repoDir, ENRICH_NODES_PLUGIN_NAME, { includeExportedTypes: false });
+    const statusNoTypes = buildEnrichmentStatus({
+      graph,
+      existingOverlays: hydratedOverlays,
+      repoPath: repoDir,
+      settings: loadPluginSettings(repoDir, ENRICH_NODES_PLUGIN_NAME),
+    });
+    assert.equal(
+      statusNoTypes.unenrichedContracts,
+      statusNoTypes.totalContracts - 2
+    );
+    assert.equal(
+      statusNoTypes.totalContracts < qPage1.totalMatching,
+      true,
+      "includeExportedTypes: false reduces target count by excluding EXPORTED_TYPE nodes"
+    );
   });
 });
 

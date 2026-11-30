@@ -1,7 +1,7 @@
 {
   "name": "@getchomp/mcp",
   "version": "0.2.47",
-  "description": "Chomp MCP server — codebase map, blast-radius, health, and design-system tools for AI coding agents.",
+  "description": "Chomp MCP server — live codebase map, blast-radius, unified post-edit diff gate, Guided flows, and design-system tools for AI coding agents.",
   "license": "MIT",
   "homepage": "https://getchomp.dev",
   "type": "module",

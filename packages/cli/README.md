@@ -27,14 +27,17 @@ npx @getchomp/cli init && npx @getchomp/cli ui
 ## Core Commands
 
 - `chomp init [--stealth]` — Analyze your repo, wire MCP & Map-First rules into Cursor, Claude Code, Kiro, Windsurf, or Antigravity, and configure background Git sync hooks.
-- `chomp ui [--port 5555]` — Start the local `127.0.0.1` loopback bridge and open Chomp Map (`https://app.getchomp.dev`).
+- `chomp ui [--port 5555]` — Start the local `127.0.0.1` loopback bridge and open Chomp Map (`https://app.getchomp.dev`), automatically loading any Guided flows in `chomp.stories.json`.
 - `chomp analyze [path]` — Refresh `.chomp/graph.db` and seed branch comparison caches.
+- `chomp diff [path]` — Compare uncommitted changes against `HEAD` for added, modified, and removed nodes and connections.
 - `chomp connect [target]` — Switch the active repository for global MCP and Chomp Map.
 - `chomp health [path]` — Run structural completeness and connectivity diagnostics.
 - `chomp plugin run <name>` — Run built-in or workspace plugins (`design-system`, `local-shims`, `enrich-nodes`).
-- `chomp export [path]` — Export a self-contained static map snapshot.
+- `chomp export [path]` — Export a self-contained static map snapshot with Guided flows (`chomp.stories.json`) bundled automatically.
 - `chomp uninstall [path]` — Cleanly remove `.chomp/`, agent harness blocks, MCP entries, and Git hooks with zero residue.
 
-## Documentation
+## Links
 
-See [https://getchomp.dev/docs](https://getchomp.dev/docs).
+- **Docs & Quickstart:** [getchomp.dev/docs](https://getchomp.dev/docs)
+- **Interactive Live Map (this repo):** [app.getchomp.dev/?demo=chomp-cli&flow=layer-0-ast-extraction](https://app.getchomp.dev/?demo=chomp-cli&flow=layer-0-ast-extraction)
+- **Source:** [github.com/getchomp/chomp-cli](https://github.com/getchomp/chomp-cli)

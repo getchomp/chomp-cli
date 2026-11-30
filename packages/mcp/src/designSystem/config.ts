@@ -14,7 +14,7 @@
  *   - `auto`: `adhere` if the config declares a system, else `extract`.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
 export type DesignSystemMode = "auto" | "extract" | "adhere";
@@ -677,5 +677,208 @@ export function detectFrontendScope(
     packages,
     includedDirs: [...includedSet].sort(),
     includeFile: (relPath: string) => includedSet.has(owningDir(relPath)),
+  };
+}
+
+const FAST_SCAN_IGNORED_DIRS = new Set([
+  ".git",
+  ".chomp",
+  "node_modules",
+  "dist",
+  "build",
+  "out",
+  ".next",
+  ".nuxt",
+  ".output",
+  ".svelte-kit",
+  ".astro",
+  ".turbo",
+  "storybook-static",
+  "coverage",
+  "vendor",
+  "migrations",
+  "upgrades",
+]);
+
+const DEFAULT_EXCLUDED_WORKSPACES = [
+  "fixtures/cloned-repos",
+  "fixtures/test-repos",
+  "fixtures/research",
+];
+
+const UI_SOURCE_FILE_RE = /\.(?:tsx|jsx|vue|svelte|astro|mdx|css|scss|sass|less)$/i;
+
+export interface RepoFrontendDetectionResult {
+  frontendPackages: string[];
+  packages: DetectedPackageScope[];
+  configPath: string | null;
+}
+
+/**
+ * Fast, repository-level frontend package detection aligned with `detectFrontendScope`.
+ * Inspects `package.json` manifests (and bare UI files only when no `package.json` exists)
+ * while honoring `chomp.config.json` `excludeWorkspaces` and `designSystem.scope`.
+ */
+export function detectFrontendPackagesInRepo(
+  repoPath: string,
+  configOverrides?: Partial<DesignSystemConfig> | Record<string, unknown>,
+): RepoFrontendDetectionResult {
+  const absRoot = resolve(repoPath);
+  const resolved = resolveDesignSystemConfig(absRoot, configOverrides);
+  const config = resolved.config;
+
+  let excludeWorkspaces = [...DEFAULT_EXCLUDED_WORKSPACES];
+  const rootCfgPath = resolve(absRoot, "chomp.config.json");
+  if (existsSync(rootCfgPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(rootCfgPath, "utf8")) as Record<string, unknown>;
+      const ex = parsed.excludeWorkspaces ?? parsed.exclude_workspaces;
+      if (Array.isArray(ex)) {
+        excludeWorkspaces = ex.map((s) =>
+          String(s).trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, ""),
+        );
+      }
+    } catch {
+      // keep default workspace exclusions
+    }
+  }
+  const isExcludedWorkspace = (relDir: string): boolean => {
+    if (!relDir || relDir === ".") return false;
+    return excludeWorkspaces.some(
+      (ex) => ex && (relDir === ex || relDir.startsWith(`${ex}/`)),
+    );
+  };
+
+  const excludeFileRes = compileRegexes(config.scope.excludeFiles);
+  const pkgDirs: string[] = [];
+  let hasBareUiFile = false;
+  const maxDepth = 4;
+
+  const walk = (absDir: string, relDir: string, depth: number) => {
+    let entries;
+    try {
+      entries = readdirSync(absDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    let hasPkgJson = false;
+    for (const entry of entries) {
+      if (entry.isFile()) {
+        if (entry.name === "package.json") {
+          hasPkgJson = true;
+        } else if (!hasBareUiFile && UI_SOURCE_FILE_RE.test(entry.name)) {
+          const relFile = relDir === "." ? entry.name : `${relDir}/${entry.name}`;
+          if (!excludeFileRes.some((re) => re.test(relFile))) {
+            hasBareUiFile = true;
+          }
+        }
+      }
+    }
+    if (hasPkgJson) {
+      pkgDirs.push(relDir);
+    }
+
+    if (depth >= maxDepth) return;
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (FAST_SCAN_IGNORED_DIRS.has(entry.name)) continue;
+      if (entry.name.startsWith(".") && entry.name !== ".storybook") continue;
+      const childRel = relDir === "." ? entry.name : `${relDir}/${entry.name}`;
+      if (isExcludedWorkspace(childRel)) continue;
+      walk(resolve(absDir, entry.name), childRel, depth + 1);
+    }
+  };
+
+  if (existsSync(absRoot)) {
+    walk(absRoot, ".", 0);
+  }
+
+  const explicit = config.scope.packages === "auto" ? null : config.scope.packages;
+  const explicitRes = explicit?.map((p) => ({ raw: p, re: globToRegExp(p) })) ?? null;
+  const excludeRes = config.scope.exclude.map((p) => ({ raw: p, re: globToRegExp(p) }));
+  const frontendDeps = new Set(config.scope.frontendDependencies);
+
+  const packages: DetectedPackageScope[] = [];
+
+  if (pkgDirs.length === 0) {
+    if (explicitRes) {
+      const hit = explicitRes.find((e) => e.re.test("."));
+      packages.push(
+        hit
+          ? { dir: ".", frontend: true, reason: `listed in scope.packages (${hit.raw})` }
+          : { dir: ".", frontend: false, reason: "not listed in scope.packages" },
+      );
+    } else if (hasBareUiFile) {
+      packages.push({
+        dir: ".",
+        frontend: true,
+        reason: "no package.json; contains UI source files (tsx/jsx/css/…)",
+      });
+    }
+  } else {
+    for (const dir of pkgDirs) {
+      let pkg: PackageJsonLike | null = null;
+      try {
+        const raw = readFileSync(
+          dir === "." ? resolve(absRoot, "package.json") : resolve(absRoot, dir, "package.json"),
+          "utf8",
+        );
+        pkg = JSON.parse(raw) as PackageJsonLike;
+      } catch {
+        pkg = null;
+      }
+      const name = pkg?.name;
+      const matchesRef = (re: RegExp, raw: string): boolean =>
+        re.test(dir) || (name !== undefined && (name === raw || re.test(name)));
+
+      const excluded = excludeRes.find((e) => matchesRef(e.re, e.raw));
+      if (excluded) {
+        packages.push({
+          dir,
+          name,
+          frontend: false,
+          reason: `excluded by scope.exclude (${excluded.raw})`,
+        });
+        continue;
+      }
+      if (explicitRes) {
+        const hit = explicitRes.find((e) => matchesRef(e.re, e.raw));
+        packages.push(
+          hit
+            ? { dir, name, frontend: true, reason: `listed in scope.packages (${hit.raw})` }
+            : { dir, name, frontend: false, reason: "not listed in scope.packages" },
+        );
+        continue;
+      }
+
+      const deps = {
+        ...(pkg?.dependencies ?? {}),
+        ...(pkg?.devDependencies ?? {}),
+        ...(pkg?.peerDependencies ?? {}),
+      };
+      const matchedDep = Object.keys(deps).find((d) => frontendDeps.has(d));
+      if (matchedDep) {
+        packages.push({ dir, name, frontend: true, reason: `depends on ${matchedDep}` });
+      } else {
+        packages.push({
+          dir,
+          name,
+          frontend: false,
+          reason: "no UI framework dependency (backend / library package)",
+        });
+      }
+    }
+  }
+
+  packages.sort((a, b) => a.dir.localeCompare(b.dir));
+  const frontendPackages = packages
+    .filter((p) => p.frontend)
+    .map((p) => p.name || p.dir);
+
+  return {
+    frontendPackages,
+    packages,
+    configPath: resolved.configPath,
   };
 }

@@ -219,4 +219,20 @@ describe("Plugin presentation contract v1", () => {
       assert.equal(block.items[0]?.emptyText, "No duplicates");
     }
   });
+
+  it("sanitizes summary.headerIndicator to 'count' or 'status' and drops unknown values", () => {
+    const valid = sanitizePluginPresentation({
+      version: PLUGIN_PRESENTATION_VERSION,
+      summary: { status: "ok", headerIndicator: "status" },
+      sections: [],
+    });
+    assert.equal(valid.presentation?.summary?.headerIndicator, "status");
+
+    const invalid = sanitizePluginPresentation({
+      version: PLUGIN_PRESENTATION_VERSION,
+      summary: { status: "ok", headerIndicator: "banner" },
+      sections: [],
+    });
+    assert.equal(invalid.presentation?.summary?.headerIndicator, undefined);
+  });
 });

@@ -43,6 +43,9 @@ export interface PluginMeta {
   order?: number;
   layer?: string;
   defaultEnabled?: boolean;
+  applicable?: boolean;
+  inapplicableReason?: string;
+  inapplicableHudStatus?: string;
   inspectorScopes?: PluginInspectorScope[];
   stateDir?: string;
   settingsSchema?: PluginSettingField[];
@@ -186,6 +189,8 @@ export function computePluginFingerprint(
             .map((m) => [
               m.name,
               m.order ?? null,
+              m.applicable ?? true,
+              m.inapplicableReason ?? "",
               m.settings ?? {},
               m.envStatus ?? {},
               m.lastRun?.finishedAt ?? "",
@@ -382,6 +387,19 @@ export function buildPluginsOverview(params: {
       .sort()
       .pop();
     const runId = overlays.find((o) => o.runId)?.runId ?? null;
+    const isInapplicable = meta?.applicable === false;
+    const effectiveSummary: PluginPresentationSummary | undefined =
+      isInapplicable && packages.length === 0
+        ? {
+            status: "n/a",
+            headerIndicator: "status",
+            headline: meta?.inapplicableHudStatus ?? "Not applicable",
+            ...(meta?.inapplicableReason || meta?.description
+              ? { description: meta?.inapplicableReason ?? meta?.description }
+              : {}),
+            hideInHud: true,
+          }
+        : summary;
     entries.push({
       source,
       layer,
@@ -390,6 +408,14 @@ export function buildPluginsOverview(params: {
       ...(meta?.version ? { version: meta.version } : {}),
       ...(meta?.order !== undefined ? { order: meta.order } : {}),
       ...(meta?.defaultEnabled !== undefined ? { defaultEnabled: meta.defaultEnabled } : {}),
+      ...(isInapplicable
+        ? {
+            applicable: false,
+            ...(meta?.inapplicableReason
+              ? { inapplicableReason: meta.inapplicableReason }
+              : {}),
+          }
+        : {}),
       ...(meta?.stateDir ? { stateDir: meta.stateDir } : {}),
       ...(meta?.settingsSchema ? { settingsSchema: meta.settingsSchema } : {}),
       ...(meta?.settings ? { settings: meta.settings } : {}),
@@ -400,16 +426,18 @@ export function buildPluginsOverview(params: {
       ...(updatedAt ? { updatedAt } : {}),
       overlayCount: overlays.length,
       issueCount,
-      ...(summary ? { summary } : {}),
+      ...(effectiveSummary ? { summary: effectiveSummary } : {}),
       packages,
       run: runs[source] ?? { state: "idle" },
       ...(meta?.lastRun ? ({ lastRun: meta.lastRun } as Record<string, unknown>) : {}),
     });
   }
 
-  // Registered plugins that have not produced presentation data yet still get a card (so they can be run).
+  // Registered plugins that have not produced presentation data yet still get a card (so they can be run),
+  // unless they explicitly declare themselves inapplicable to this repository (e.g. 0 frontend packages).
   for (const meta of registry) {
     if (entries.some((e) => e.source === meta.name)) continue;
+    const isInapplicable = meta.applicable === false;
     entries.push({
       source: meta.name,
       layer: meta.layer ?? meta.name,
@@ -418,6 +446,14 @@ export function buildPluginsOverview(params: {
       ...(meta.version ? { version: meta.version } : {}),
       ...(meta.order !== undefined ? { order: meta.order } : {}),
       ...(meta.defaultEnabled !== undefined ? { defaultEnabled: meta.defaultEnabled } : {}),
+      ...(isInapplicable
+        ? {
+            applicable: false,
+            ...(meta.inapplicableReason
+              ? { inapplicableReason: meta.inapplicableReason }
+              : {}),
+          }
+        : {}),
       ...(meta.stateDir ? { stateDir: meta.stateDir } : {}),
       ...(meta.settingsSchema ? { settingsSchema: meta.settingsSchema } : {}),
       ...(meta.settings ? { settings: meta.settings } : {}),
@@ -427,15 +463,27 @@ export function buildPluginsOverview(params: {
       runId: null,
       overlayCount: 0,
       issueCount: 0,
-      ...(meta.description
+      ...(isInapplicable
         ? {
             summary: {
-              status: "unknown",
-              headline: "Not analyzed yet",
-              description: meta.description,
+              status: "n/a" as const,
+              headerIndicator: "status" as const,
+              headline: meta.inapplicableHudStatus ?? "Not applicable",
+              ...(meta.inapplicableReason || meta.description
+                ? { description: meta.inapplicableReason ?? meta.description }
+                : {}),
+              hideInHud: true,
             },
           }
-        : {}),
+        : meta.description
+          ? {
+              summary: {
+                status: "unknown" as const,
+                headline: "Not analyzed yet",
+                description: meta.description,
+              },
+            }
+          : {}),
       packages: [],
       run: runs[meta.name] ?? { state: "idle" },
       ...(meta.lastRun ? ({ lastRun: meta.lastRun } as Record<string, unknown>) : {}),

@@ -77,11 +77,13 @@ import {
 } from "./designSystem/color.js";
 import {
   compileRegexes,
+  detectFrontendPackagesInRepo,
   detectFrontendScope,
   globToRegExp,
   resolveDesignSystemConfig,
   type AtomDefinition,
   type DesignSystemConfig,
+  type RepoFrontendDetectionResult,
   type ResolvedDesignSystemConfig,
 } from "./designSystem/config.js";
 import {
@@ -213,6 +215,10 @@ import type {
 } from "./designSystem/types.js";
 
 export * from "./designSystem/types.js";
+export {
+  detectFrontendPackagesInRepo,
+  type RepoFrontendDetectionResult,
+} from "./designSystem/config.js";
 export {
   classifyTokenTier,
   parseCssStylesheet,
@@ -4828,6 +4834,17 @@ export function createDesignSystemPlugin(
     legacySources: ["design-audit"],
     description:
       "Audits design tokens, color contrast, styling conventions, and shared components.",
+    checkApplicability: (repoPath: string) => {
+      const { frontendPackages } = detectFrontendPackagesInRepo(repoPath, configOverrides);
+      if (frontendPackages.length === 0) {
+        return {
+          applicable: false,
+          reason: "Not applicable — no frontend packages detected",
+          hudStatus: "No frontend packages found",
+        };
+      }
+      return { applicable: true };
+    },
     accepts: (filePath: string) =>
       isSupportedStylesheetFile(filePath) ||
       isPreprocessedUiComponentFile(filePath) ||

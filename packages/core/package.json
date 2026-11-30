@@ -12,7 +12,7 @@
     "build": "tsc -p tsconfig.build.json",
     "prepack": "pnpm run build",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/boundaryRules.test.ts src/extractor.test.ts src/fixture.test.ts src/ledgerParity.test.ts src/differ/index.test.ts src/diagnostics/signalClusters.test.ts src/diagnostics/shapeResolution.test.ts src/diagnostics/healthMetrics.test.ts src/diagnostics/frameworkCoverage.test.ts src/diagnostics/scoutSanity.test.ts src/extractor/conventions/conventions.test.ts src/types/pluginPresentation.test.ts src/shims/applyShimOverlays.test.ts src/layout/layout.test.ts"
+    "test": "tsx --test src/boundaryRules.test.ts src/extractor.test.ts src/fixture.test.ts src/ledgerParity.test.ts src/differ/index.test.ts src/diagnostics/signalClusters.test.ts src/diagnostics/shapeResolution.test.ts src/diagnostics/healthMetrics.test.ts src/diagnostics/frameworkCoverage.test.ts src/diagnostics/scoutSanity.test.ts src/extractor/conventions/conventions.test.ts src/types/pluginPresentation.test.ts src/shims/applyShimOverlays.test.ts src/layout/layout.test.ts src/layout/staticBriefing.test.ts"
   },
   "main": "./src/index.ts",
   "types": "./src/index.ts",
@@ -56,6 +56,10 @@
     "./layout/stories": {
       "types": "./src/layout/stories.ts",
       "default": "./src/layout/stories.ts"
+    },
+    "./layout/staticBriefing": {
+      "types": "./src/layout/staticBriefing.ts",
+      "default": "./src/layout/staticBriefing.ts"
     },
     "./layout/entityVocabulary": {
       "types": "./src/layout/entityVocabulary.ts",
@@ -118,6 +122,10 @@
       "./layout/stories": {
         "types": "./dist/layout/stories.d.ts",
         "default": "./dist/layout/stories.js"
+      },
+      "./layout/staticBriefing": {
+        "types": "./dist/layout/staticBriefing.d.ts",
+        "default": "./dist/layout/staticBriefing.js"
       },
       "./layout/entityVocabulary": {
         "types": "./dist/layout/entityVocabulary.d.ts",

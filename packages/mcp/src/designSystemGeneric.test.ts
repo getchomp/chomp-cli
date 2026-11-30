@@ -9,7 +9,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { analyzeTarget, readPresentationFromPayload, sanitizePluginPresentation } from "@chomp/core";
+import { analyzeTarget, readPresentationFromPayload, sanitizePluginPresentation } from "@getchomp/core";
 import {
   auditDesignSystem,
   createDesignSystemPlugin,
@@ -21,7 +21,11 @@ import {
 } from "./designSystemPlugin.js";
 import { checkWorkingTreeClean, diffFindings, findingKey, type FindingRecord } from "./designSystem/baseline.js";
 import { oklabDistance, toOklab } from "./designSystem/color.js";
-import { detectFrontendScope, DEFAULT_DESIGN_SYSTEM_CONFIG } from "./designSystem/config.js";
+import {
+  detectFrontendPackagesInRepo,
+  detectFrontendScope,
+  DEFAULT_DESIGN_SYSTEM_CONFIG,
+} from "./designSystem/config.js";
 import { clusterLiteralValues, type LiteralValueOccurrence } from "./designSystem/valueClusters.js";
 import { enforcePresentationContract, runChompPlugin } from "./pluginRunner.js";
 import { designSystemPluginModule } from "./plugins/design-system/index.js";
@@ -318,6 +322,45 @@ describe("Closed-loop gate: pinned baseline", () => {
     const unknown = await auditDesignSystem({ repoPath: FIXTURE, repoName: "fixture", graph, persistOverlays: false, baselinePath: join(SCRATCH, "unknown.json"), workingTreeCheck: () => ({ clean: null, dirtyFiles: [] }) });
     assert.equal(unknown.baseline.written, true);
     assert.match(unknown.baseline.note ?? "", /could not be verified/);
+
+    // `autoPinCleanBaseline: false` skips automatic pinning on clean trees while explicit setBaseline still pins
+    const noAutoPath = join(SCRATCH, "no-auto-baseline.json");
+    const skipped = await auditDesignSystem({
+      repoPath: FIXTURE,
+      repoName: "fixture",
+      graph,
+      persistOverlays: false,
+      baselinePath: noAutoPath,
+      autoPinCleanBaseline: false,
+      workingTreeCheck: CLEAN,
+    });
+    assert.equal(skipped.baseline.exists, false);
+    assert.equal(skipped.baseline.written, false);
+    assert.match(skipped.baseline.note ?? "", /disabled/);
+
+    const explicitPin = await auditDesignSystem({
+      repoPath: FIXTURE,
+      repoName: "fixture",
+      graph,
+      persistOverlays: false,
+      baselinePath: noAutoPath,
+      autoPinCleanBaseline: false,
+      setBaseline: true,
+      workingTreeCheck: CLEAN,
+    });
+    assert.equal(explicitPin.baseline.exists, true);
+    assert.equal(explicitPin.baseline.written, true);
+
+    // Strict packageName filtering does not match mid-word path substrings
+    const mismatchPkg = await auditDesignSystem({
+      repoPath: FIXTURE,
+      repoName: "fixture",
+      graph,
+      persistOverlays: false,
+      baselinePath: noAutoPath,
+      packageName: "ui",
+    });
+    assert.equal(mismatchPkg.components.length, 0);
   });
 
   it("checkWorkingTreeClean only looks at the given in-scope directories (real git repo)", () => {
@@ -603,6 +646,38 @@ describe("Contrast discovery across @theme bridges, -contrast/-surface/-on-*, an
     assert.match(
       contrastLine!,
       /7 of 8 candidate pairs audited \(6\/7 PASS, 1 fail, 1 unresolved\)/,
+    );
+  });
+
+  it("reports inapplicable ('Not applicable — no frontend packages detected') on backend-only repositories ([PAT-VIS-36])", () => {
+    const expressFixture = resolve(REPO_ROOT, "fixtures/test-repos/express-app");
+    const backendDetected = detectFrontendPackagesInRepo(expressFixture);
+    assert.deepEqual(backendDetected.frontendPackages, []);
+
+    const backendCheck = designSystemPluginModule.checkApplicability!(expressFixture);
+    assert.equal(backendCheck.applicable, false);
+    assert.equal(
+      backendCheck.reason,
+      "Not applicable — no frontend packages detected",
+    );
+    assert.equal(backendCheck.hudStatus, "No frontend packages found");
+
+    const frontendDetected = detectFrontendPackagesInRepo(FIXTURE);
+    assert.ok(frontendDetected.frontendPackages.length > 0);
+    assert.equal(
+      designSystemPluginModule.checkApplicability!(FIXTURE).applicable,
+      true,
+    );
+
+    const explicitlyEmptyPlugin = createDesignSystemPlugin({
+      scope: {
+        ...DEFAULT_DESIGN_SYSTEM_CONFIG.scope,
+        packages: [],
+      },
+    });
+    assert.equal(
+      explicitlyEmptyPlugin.checkApplicability!(FIXTURE).applicable,
+      false,
     );
   });
 });

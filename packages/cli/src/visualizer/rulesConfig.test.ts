@@ -3,9 +3,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
-import type { RepresentationGraph } from "@chomp/core";
+import {
+  computeGraphHealthMetrics,
+  type RepresentationGraph,
+} from "@getchomp/core";
+import { createSQLiteStorage } from "@getchomp/db";
 import { getGitInfo, resolveRepoName } from "../utils/git.js";
 import {
+  getCanonicalChompMasterRoot,
   getChompMasterRoot,
   listKnownTargetRepos,
   resolveDefaultCliTarget,
@@ -18,7 +23,6 @@ import {
   normalizeRulesConfig,
 } from "./rulesConfig.js";
 import { loadLocalMasterLayoutEngine } from "./localEngineBridge.js";
-import { computeGraphHealthMetrics } from "./healthMetrics.js";
 
 const {
   runStoryTracer,
@@ -390,7 +394,7 @@ describe("matchesCustomRule and runStoryTracer plugin overlay acceptance", () =>
 
     const chompRes = resolveDefaultCliTarget("chomp", masterRoot, true);
     assert.equal(chompRes.explicit, true);
-    assert.equal(chompRes.targetPath, masterRoot);
+    assert.equal(chompRes.targetPath, getCanonicalChompMasterRoot(masterRoot));
   });
 
   it("folds pure leaf UI primitives (e.g. Button, Tabs) and Next.js sub-route layout guards into foldedMasterNodes while preserving full route labels ([PAT-VIS-05], [PAT-VIS-06], [PAT-VIS-13])", () => {
@@ -661,14 +665,14 @@ describe("matchesCustomRule and runStoryTracer plugin overlay acceptance", () =>
       nodes: [
         {
           id: "du-core",
-          name: "Deployment Unit: @chomp/core",
+          name: "Deployment Unit: @getchomp/core",
           type: "BOUNDARY",
           entityType: "DEPLOYMENT_UNIT",
           scope: "USER",
         },
         {
           id: "du-cli",
-          name: "Deployment Unit: @chomp/cli",
+          name: "Deployment Unit: @getchomp/cli",
           type: "BOUNDARY",
           entityType: "DEPLOYMENT_UNIT",
           scope: "USER",
@@ -1884,6 +1888,22 @@ describe("matchesCustomRule and runStoryTracer plugin overlay acceptance", () =>
       assert.equal(snapshotJson.layout.repoName, "express-app");
       assert.ok(Array.isArray(snapshotJson.graph.nodes));
       assert.ok(snapshotJson.rules);
+      assert.equal(typeof snapshotJson.agentSummary, "string");
+      assert.match(
+        snapshotJson.agentSummary,
+        /^# express-app — Chomp Codebase Summary/,
+      );
+      assert.match(snapshotJson.agentSummary, /## Unresolved calls/);
+      const exportedDs = snapshotJson.plugins?.plugins?.find(
+        (p: any) => p.source === "design-system",
+      );
+      assert.ok(exportedDs, "built-in design-system plugin should be present in export metadata");
+      assert.equal(exportedDs.applicable, false);
+      assert.equal(
+        exportedDs.inapplicableReason,
+        "Not applicable — no frontend packages detected",
+      );
+      assert.equal(exportedDs.summary?.hideInHud, true);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -2562,5 +2582,183 @@ describe("matchesCustomRule and runStoryTracer plugin overlay acceptance", () =>
       !Object.values(packageHealthByPkg).some((h) => h.rawName?.includes("@chomp/")),
       "packageHealthByPkg must never fabricate @chomp/ scope",
     );
+  });
+});
+
+describe("SQLite evidence ordering & multi-file INIT_BLOCK diff toggle parity", () => {
+  it("preserves syntax-call evidence ahead of alphabetically earlier target-signature files so diff toggle never shows/hides Init stations", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "chomp-init-diff-parity-"));
+    try {
+      const dbPath = join(tmp, "graph.db");
+      const liveGraph: RepresentationGraph = {
+        extractorVersion: "1.1.0",
+        analyzedAt: new Date().toISOString(),
+        nodes: [
+          {
+            id: "du-web",
+            name: "Package: @chomp/web",
+            type: "BOUNDARY",
+            entityType: "DEPLOYMENT_UNIT",
+            patternId: "boundary.deployment-unit",
+            scope: "USER",
+            evidence: { filePath: "apps/web/package.json", lineNumber: 1 },
+          },
+          {
+            id: "init-web",
+            name: "Init: @chomp/web",
+            type: "BOUNDARY",
+            entityType: "INIT_BLOCK",
+            patternId: "boundary.init-block",
+            parentBoundaryId: "du-web",
+            scope: "USER",
+            evidence: { filePath: "apps/web/src/index.tsx", lineNumber: 1 },
+          },
+          {
+            id: "atom-metric",
+            name: "Exported Function: MetricGrid",
+            type: "CONTRACT",
+            entityType: "EXPORTED_FUNCTION",
+            patternId: "contract.exported-function",
+            parentBoundaryId: "du-web",
+            scope: "USER",
+            evidence: { filePath: "apps/web/src/components/ui/Atoms.tsx", lineNumber: 10 },
+          },
+          {
+            id: "svc-boot",
+            name: "Exported Function: bootTelemetryService",
+            type: "CONTRACT",
+            entityType: "EXPORTED_FUNCTION",
+            patternId: "contract.exported-function",
+            parentBoundaryId: "du-web",
+            scope: "USER",
+            evidence: { filePath: "apps/web/src/services/boot.ts", lineNumber: 5 },
+          },
+        ],
+        edges: [
+          {
+            id: "edge-overlay-metric",
+            name: "Renders: <MetricGrid />",
+            type: "RELATIONSHIP",
+            entityType: "RENDERS",
+            patternId: "relationship.jsx-element",
+            sourceId: "init-web",
+            targetId: "atom-metric",
+            status: "DETERMINISTIC",
+            confidence: "HIGH",
+            scope: "USER",
+            // Note: `ui/Atoms.tsx` sorts alphabetically BEFORE `visualizer/overlaySections.tsx`!
+            evidence: [
+              {
+                filePath: "apps/web/src/components/visualizer/overlaySections.tsx",
+                lineNumber: 409,
+                evidenceRole: "syntax-call",
+              },
+              {
+                filePath: "apps/web/src/components/visualizer/overlaySections.tsx",
+                lineNumber: 12,
+                evidenceRole: "import-match",
+              },
+              {
+                filePath: "apps/web/src/components/ui/Atoms.tsx",
+                lineNumber: 10,
+                evidenceRole: "target-signature",
+              },
+            ],
+          },
+          {
+            id: "edge-shared-init-call",
+            name: "Call: bootTelemetryService()",
+            type: "RELATIONSHIP",
+            entityType: "CALL",
+            patternId: "relationship.function-call",
+            sourceId: "init-web",
+            targetId: "svc-boot",
+            status: "DETERMINISTIC",
+            confidence: "HIGH",
+            scope: "USER",
+            evidence: [
+              {
+                filePath: "apps/web/src/styleguide/StyleguideContext.tsx",
+                lineNumber: 20,
+                evidenceRole: "syntax-call",
+              },
+              {
+                filePath: "apps/web/src/services/boot.ts",
+                lineNumber: 5,
+                evidenceRole: "target-signature",
+              },
+            ],
+          },
+          {
+            id: "edge-shared-init-call",
+            name: "Call: bootTelemetryService()",
+            type: "RELATIONSHIP",
+            entityType: "CALL",
+            patternId: "relationship.function-call",
+            sourceId: "init-web",
+            targetId: "svc-boot",
+            status: "DETERMINISTIC",
+            confidence: "HIGH",
+            scope: "USER",
+            evidence: [
+              {
+                filePath: "apps/web/src/app/bootstrap.ts",
+                lineNumber: 8,
+                evidenceRole: "syntax-call",
+              },
+              {
+                filePath: "apps/web/src/services/boot.ts",
+                lineNumber: 5,
+                evidenceRole: "target-signature",
+              },
+            ],
+          },
+        ],
+      };
+
+      const storage = createSQLiteStorage(dbPath);
+      await storage.saveRepresentationGraph(
+        { id: "web", name: "web", path: tmp },
+        liveGraph,
+      );
+      const dbGraph = (await storage.getRepresentationGraph("web"))!;
+      await storage.close();
+
+      const dbStory = runStoryTracer(dbGraph);
+      const liveStory = runStoryTracer(liveGraph);
+
+      const dbInitLabels = new Set(
+        dbStory.stories.flatMap((s) =>
+          s.nodes
+            .filter((sn) => sn.node.entityType === "INIT_BLOCK")
+            .map((sn) => sn.node.label),
+        ),
+      );
+      const liveInitLabels = new Set(
+        liveStory.stories.flatMap((s) =>
+          s.nodes
+            .filter((sn) => sn.node.entityType === "INIT_BLOCK")
+            .map((sn) => sn.node.label),
+        ),
+      );
+
+      assert.deepEqual(
+        [...dbInitLabels].sort(),
+        [...liveInitLabels].sort(),
+        "SQLite-persisted graph and live AST graph must produce identical Init stations",
+      );
+      assert.equal(
+        dbInitLabels.has("Init: ui/Atoms.tsx"),
+        false,
+        "Callee target-signature file must never fabricate a fake Init station",
+      );
+      assert.equal(
+        dbInitLabels.has("Init: visualizer/overlaySections.tsx"),
+        true,
+        "Caller syntax-call file must remain consistent across normal and diff modes",
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

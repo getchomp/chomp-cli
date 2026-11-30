@@ -2,14 +2,32 @@ import assert from 'node:assert';
 import path from 'node:path';
 import { test } from 'node:test';
 import Database from 'better-sqlite3';
-import type { RepresentationGraph } from '@chomp/core';
+import type { RepresentationGraph } from '@getchomp/core';
 import {
   applyMigrations,
   createSQLiteStorage,
   CURRENT_SCHEMA_VERSION,
   getSchemaVersion,
+  initDatabase,
 } from './index.js';
 import { RepositoryInfo } from '../../interface.js';
+
+test('initDatabase configures WAL journal_mode and busy_timeout >= 5000', async () => {
+  const os = await import('node:os');
+  const fs = await import('node:fs');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chomp-db-pragma-'));
+  const dbFile = path.join(tmpDir, 'test.db');
+  try {
+    const db = initDatabase(dbFile);
+    const journalMode = db.pragma('journal_mode', { simple: true });
+    const busyTimeout = Number(db.pragma('busy_timeout', { simple: true }));
+    db.close();
+    assert.strictEqual(String(journalMode).toLowerCase(), 'wal');
+    assert.ok(busyTimeout >= 5000, `Expected busy_timeout >= 5000, got ${busyTimeout}`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
 
 test('createSQLiteStorage defaults to :memory: and creates tables', async () => {
   const storage = createSQLiteStorage(':memory:');

@@ -94,9 +94,16 @@ export const designSystemPluginModule = defineChompPlugin({
       score === null ? ansi.dim : score >= 80 ? ansi.green : score >= 65 ? ansi.cyan : ansi.yellow;
     const m = dsReport.agentExtendability.measures;
     const pct = (v: number | null) => (v === null ? "n/a" : `${v}%`);
+    const frontendCount = dsReport.system.packages.filter((p) => p.frontend).length;
     lines.push(
-      `${ansi.dim("System:")}        ${ansi.bold(dsReport.system.mode)} mode  ·  ${dsReport.system.packages.filter((p) => p.frontend).length} frontend package(s) in scope  ·  ${ansi.dim(dsReport.system.modeReason)}`
+      `${ansi.dim("System:")}        ${ansi.bold(dsReport.system.mode)} mode  ·  ${frontendCount} frontend package(s) in scope  ·  ${ansi.dim(dsReport.system.modeReason)}`
     );
+    if (frontendCount === 0) {
+      lines.push(
+        `${ansi.dim("Status:")}        ${ansi.dim("Not applicable — no frontend packages detected (set designSystem.scope.packages in chomp.config.json to opt packages in).")}`
+      );
+      return lines;
+    }
     lines.push(
       `${ansi.dim("Extendability:")} ${extColor(score === null ? "N/A (insufficient evidence)" : `${score}/100 (${s.agentExtendabilityGrade})`)}  ·  ${ansi.dim("token adherence")} ${pct(m.tokenAdherence)}  ·  ${ansi.dim("atom adoption")} ${pct(m.atomAdoption)}  ·  ${ansi.dim("dryness")} ${pct(m.dryness)}  ·  ${ansi.dim("encapsulation")} ${pct(m.encapsulation)}`
     );
