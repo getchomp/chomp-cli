@@ -18,7 +18,7 @@ import {
   runChompPlugin,
   snapshotDesignSystemBaseline,
   type RunChompPluginResult,
-} from "@chomp/mcp";
+} from "@getchomp/mcp";
 import { ansi, loadExcludeWorkspaces } from "../utils/branding.js";
 import { resolveDefaultCliTarget, resolveRepoName } from "../utils/masterContext.js";
 import { runAnalyze } from "./analyze.js";
@@ -43,7 +43,7 @@ export function registerPluginCommand(program: Command): void {
   const pluginCmd = program
     .command("plugin")
     .description(
-      "Manage and run Chomp modular overlay plugins (e.g., design-system, local-shims, enrich-nodes)"
+      "Manage and run Chomp map plugins (design-system, bridges / local-shims, summaries / enrich-nodes)"
     );
 
   pluginCmd

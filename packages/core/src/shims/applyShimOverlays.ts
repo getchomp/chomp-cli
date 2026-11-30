@@ -35,6 +35,8 @@ export interface ShimmedEdgeOverlayEntry {
   entityType: string;
   /** Optional IDs of Layer 0 unresolved edges (`!edge.targetId`) resolved by this shim. */
   resolvedEdgeIds?: string[];
+  /** Optional short adapter label displayed in the station header strip (`[PAT-VIS-37]`). */
+  shimLabel?: string;
   /** Optional human/agent rationale explaining why this dynamic or bespoke link holds. */
   rationale?: string;
   /** Source-level evidence record(s) anchoring the shimmed relationship. */
@@ -108,6 +110,8 @@ function parseShimmedEdgeEntry(raw: unknown, fallbackSourceId: string): ShimmedE
   const resolvedEdgeIds = Array.isArray(raw.resolvedEdgeIds)
     ? raw.resolvedEdgeIds.filter((id): id is string => typeof id === "string" && id.length > 0)
     : undefined;
+  const shimLabel =
+    typeof raw.shimLabel === "string" && raw.shimLabel.trim() ? raw.shimLabel.trim() : undefined;
   const rationale =
     typeof raw.rationale === "string" && raw.rationale.trim() ? raw.rationale.trim() : undefined;
   return {
@@ -117,6 +121,7 @@ function parseShimmedEdgeEntry(raw: unknown, fallbackSourceId: string): ShimmedE
     name,
     entityType,
     ...(resolvedEdgeIds && resolvedEdgeIds.length > 0 ? { resolvedEdgeIds } : {}),
+    ...(shimLabel ? { shimLabel } : {}),
     ...(rationale ? { rationale } : {}),
     evidence: raw.evidence,
   };
@@ -216,6 +221,7 @@ export function applyShimOverlaysToGraph(
               source: "USER_SHIM",
               shimId: entry.shimId,
               shimmedFromUnresolved: true,
+              ...(entry.shimLabel ? { shimLabel: entry.shimLabel } : {}),
               ...(entry.rationale ? { shimRationale: entry.rationale } : {}),
             },
           };
@@ -248,6 +254,7 @@ export function applyShimOverlaysToGraph(
         metadata: {
           source: "USER_SHIM",
           shimId: entry.shimId,
+          ...(entry.shimLabel ? { shimLabel: entry.shimLabel } : {}),
           ...(entry.rationale ? { shimRationale: entry.rationale } : {}),
         },
       });

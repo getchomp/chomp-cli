@@ -1,12 +1,18 @@
 {
-  "name": "@chomp/core",
-  "version": "0.2.42",
-  "private": true,
+  "name": "@getchomp/core",
+  "version": "0.2.47",
+  "description": "Deterministic single-pass TypeScript and JavaScript AST extraction engine for Chomp.",
+  "license": "MIT",
+  "homepage": "https://getchomp.dev",
   "type": "module",
+  "engines": {
+    "node": ">=18.18.0"
+  },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "pnpm run build",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/boundaryRules.test.ts src/extractor.test.ts src/fixture.test.ts src/ledgerParity.test.ts src/differ/index.test.ts src/diagnostics/signalClusters.test.ts src/diagnostics/shapeResolution.test.ts src/diagnostics/healthMetrics.test.ts src/diagnostics/frameworkCoverage.test.ts src/diagnostics/scoutSanity.test.ts src/extractor/conventions/conventions.test.ts src/types/pluginPresentation.test.ts src/shims/applyShimOverlays.test.ts"
+    "test": "tsx --test src/boundaryRules.test.ts src/extractor.test.ts src/fixture.test.ts src/ledgerParity.test.ts src/differ/index.test.ts src/diagnostics/signalClusters.test.ts src/diagnostics/shapeResolution.test.ts src/diagnostics/healthMetrics.test.ts src/diagnostics/frameworkCoverage.test.ts src/diagnostics/scoutSanity.test.ts src/extractor/conventions/conventions.test.ts src/types/pluginPresentation.test.ts src/shims/applyShimOverlays.test.ts src/layout/layout.test.ts"
   },
   "main": "./src/index.ts",
   "types": "./src/index.ts",
@@ -15,17 +21,126 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
-    "./diagnostics/unresolvedClassifier": {
-      "types": "./src/diagnostics/unresolvedClassifier.ts",
-      "default": "./src/diagnostics/unresolvedClassifier.ts"
+    "./types": {
+      "types": "./src/types/index.ts",
+      "default": "./src/types/index.ts"
     },
     "./types/ports": {
       "types": "./src/types/ports.ts",
       "default": "./src/types/ports.ts"
+    },
+    "./utils/entityHash": {
+      "types": "./src/utils/entityHash.ts",
+      "default": "./src/utils/entityHash.ts"
+    },
+    "./diagnostics/healthMetrics": {
+      "types": "./src/diagnostics/healthMetrics.ts",
+      "default": "./src/diagnostics/healthMetrics.ts"
+    },
+    "./diagnostics/receptorClassifier": {
+      "types": "./src/diagnostics/receptorClassifier.ts",
+      "default": "./src/diagnostics/receptorClassifier.ts"
+    },
+    "./diagnostics/unresolvedClassifier": {
+      "types": "./src/diagnostics/unresolvedClassifier.ts",
+      "default": "./src/diagnostics/unresolvedClassifier.ts"
+    },
+    "./layout": {
+      "types": "./src/layout/index.ts",
+      "default": "./src/layout/index.ts"
+    },
+    "./layout/types": {
+      "types": "./src/layout/types.ts",
+      "default": "./src/layout/types.ts"
+    },
+    "./layout/stories": {
+      "types": "./src/layout/stories.ts",
+      "default": "./src/layout/stories.ts"
+    },
+    "./layout/entityVocabulary": {
+      "types": "./src/layout/entityVocabulary.ts",
+      "default": "./src/layout/entityVocabulary.ts"
+    },
+    "./layout/ruleMatcher": {
+      "types": "./src/layout/ruleMatcher.ts",
+      "default": "./src/layout/ruleMatcher.ts"
+    },
+    "./layout/healthMetrics": {
+      "types": "./src/layout/healthMetrics.ts",
+      "default": "./src/layout/healthMetrics.ts"
+    },
+    "./layout/visualLinter": {
+      "types": "./src/layout/visualLinter.ts",
+      "default": "./src/layout/visualLinter.ts"
+    }
+  },
+  "publishConfig": {
+    "access": "public",
+    "main": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "./types": {
+        "types": "./dist/types/index.d.ts",
+        "default": "./dist/types/index.js"
+      },
+      "./types/ports": {
+        "types": "./dist/types/ports.d.ts",
+        "default": "./dist/types/ports.js"
+      },
+      "./utils/entityHash": {
+        "types": "./dist/utils/entityHash.d.ts",
+        "default": "./dist/utils/entityHash.js"
+      },
+      "./diagnostics/healthMetrics": {
+        "types": "./dist/diagnostics/healthMetrics.d.ts",
+        "default": "./dist/diagnostics/healthMetrics.js"
+      },
+      "./diagnostics/receptorClassifier": {
+        "types": "./dist/diagnostics/receptorClassifier.d.ts",
+        "default": "./dist/diagnostics/receptorClassifier.js"
+      },
+      "./diagnostics/unresolvedClassifier": {
+        "types": "./dist/diagnostics/unresolvedClassifier.d.ts",
+        "default": "./dist/diagnostics/unresolvedClassifier.js"
+      },
+      "./layout": {
+        "types": "./dist/layout/index.d.ts",
+        "default": "./dist/layout/index.js"
+      },
+      "./layout/types": {
+        "types": "./dist/layout/types.d.ts",
+        "default": "./dist/layout/types.js"
+      },
+      "./layout/stories": {
+        "types": "./dist/layout/stories.d.ts",
+        "default": "./dist/layout/stories.js"
+      },
+      "./layout/entityVocabulary": {
+        "types": "./dist/layout/entityVocabulary.d.ts",
+        "default": "./dist/layout/entityVocabulary.js"
+      },
+      "./layout/ruleMatcher": {
+        "types": "./dist/layout/ruleMatcher.d.ts",
+        "default": "./dist/layout/ruleMatcher.js"
+      },
+      "./layout/healthMetrics": {
+        "types": "./dist/layout/healthMetrics.d.ts",
+        "default": "./dist/layout/healthMetrics.js"
+      },
+      "./layout/visualLinter": {
+        "types": "./dist/layout/visualLinter.d.ts",
+        "default": "./dist/layout/visualLinter.js"
+      }
     }
   },
   "files": [
-    "src"
+    "dist",
+    "README.md",
+    "LICENSE"
   ],
   "dependencies": {
     "fast-glob": "^3.3.3",

@@ -6,21 +6,23 @@
  * persists the resulting Representation Graph into an SQLite database, and prints
  * a concise structural Bite Report (or a full evidence table when `--verbose` is passed).
  *
- * @module @chomp/cli/commands/analyze
+ * @module @getchomp/cli/commands/analyze
  */
 
 import { existsSync, statSync, mkdirSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { basename, dirname, resolve } from "node:path";
 import { Command } from "commander";
-import { CORE_EXTRACTOR_VERSION, analyzeTarget, type RepresentationGraph } from "@chomp/core";
-import { createSQLiteStorage } from "@chomp/db";
-import { runAllChompPlugins } from "@chomp/mcp";
+import { CORE_EXTRACTOR_VERSION, analyzeTarget, type RepresentationGraph } from "@getchomp/core";
+import { createSQLiteStorage } from "@getchomp/db";
+import { runAllChompPlugins } from "@getchomp/mcp";
 
 import { getGitInfo, resolveRepoName } from "../utils/git.js";
 import { hydrateRepositoryPortValves } from "../ports/portHydrator.js";
+import { seedRefGraphDiskCache } from "../server/graphLayoutState.js";
 import {
   ansi,
+  countAnalyzableFiles,
   loadExcludeWorkspaces,
   runChompExtractionWithAnimation,
 } from "../utils/branding.js";
@@ -79,7 +81,7 @@ export async function runAnalyze(
   const repoName = resolveRepoName(repoPath);
   const repoId = repoName.toLowerCase().replace(/[^a-z0-9_-]/g, "_");
 
-  const { commitSha, branchName } = getGitInfo(repoPath);
+  const { commitSha, branchName, commitMessage } = getGitInfo(repoPath);
   const excludeWorkspaces = loadExcludeWorkspaces(repoPath);
 
   const defaultDbDir = resolve(repoPath, ".chomp");
@@ -131,7 +133,13 @@ export async function runAnalyze(
     }
   };
 
-  const executeExtractionAndSave = async () => {
+  const preFlightFileCount = !options.quiet
+    ? countAnalyzableFiles(targetPath, excludeWorkspaces)
+    : undefined;
+
+  const executeExtractionAndSave = async (
+    onProgress?: (statusText: string) => void,
+  ) => {
     const t0 = Date.now();
     const graph = analyzeTarget(
       targetPath,
@@ -139,6 +147,13 @@ export async function runAnalyze(
       commitSha,
       excludeWorkspaces,
     );
+
+    if (onProgress) {
+      onProgress(
+        `Saving ${graph.nodes.length.toLocaleString()} nodes & ${graph.edges.length.toLocaleString()} connections to SQLite...`,
+      );
+      await new Promise<void>((r) => setImmediate(r));
+    }
 
     const storage = createSQLiteStorage(dbPath);
     const repoInfo = {
@@ -171,6 +186,16 @@ export async function runAnalyze(
           ) + "\n",
           "utf8",
         );
+        if (isDir && !treeState.workingTreeDirty && commitSha) {
+          seedRefGraphDiskCache({
+            repoPath,
+            dbPath,
+            fullCommitSha: commitSha,
+            branchName,
+            commitMessage,
+            graph: savedGraph,
+          });
+        }
       } catch {
         // Non-fatal if snapshot metadata cannot be written
       }
@@ -180,6 +205,10 @@ export async function runAnalyze(
     const pluginFailures: PluginRunFailureSummary[] = [];
     const pluginWarnings: PluginRunWarningSummary[] = [];
     if (options.plugins !== false && !options.noPlugins) {
+      if (onProgress) {
+        onProgress("Running analysis-time overlay plugins...");
+        await new Promise<void>((r) => setImmediate(r));
+      }
       try {
         const pluginResults = await runAllChompPlugins({
           repoPath,
@@ -220,6 +249,10 @@ export async function runAnalyze(
     let portHydratedCount = 0;
     let portDiagnosticCount = 0;
     if (options.verifyPorts) {
+      if (onProgress) {
+        onProgress("Verifying TypeScript port schemas...");
+        await new Promise<void>((r) => setImmediate(r));
+      }
       try {
         const portRes = await hydrateRepositoryPortValves({
           repoPath,
@@ -259,6 +292,8 @@ export async function runAnalyze(
     const res = await runChompExtractionWithAnimation({
       repoName,
       repoPath,
+      targetPath,
+      preFlightFileCount,
       dbPath,
       excludeWorkspaces,
       commitSha,
@@ -267,11 +302,11 @@ export async function runAnalyze(
     });
     savedGraph = res.graph;
     durationMs = res.durationMs;
-    pluginOverlayCount = (res as any).pluginOverlayCount ?? 0;
-    pluginFailures = (res as any).pluginFailures ?? [];
-    pluginWarnings = (res as any).pluginWarnings ?? [];
-    portHydratedCount = (res as any).portHydratedCount ?? 0;
-    portDiagnosticCount = (res as any).portDiagnosticCount ?? 0;
+    pluginOverlayCount = res.pluginOverlayCount ?? 0;
+    pluginFailures = res.pluginFailures ?? [];
+    pluginWarnings = res.pluginWarnings ?? [];
+    portHydratedCount = res.portHydratedCount ?? 0;
+    portDiagnosticCount = res.portDiagnosticCount ?? 0;
 
     for (const pf of pluginFailures) {
       console.warn(
@@ -353,7 +388,7 @@ export function registerAnalyzeCommand(program: Command): void {
     .option("--no-plugins", "Skip running analysis-time overlay plugins")
     .option(
       "--verify-ports",
-      "Run Speed 2 TypeScript TypeChecker verification on Contract Port Valves",
+      "Run TypeScript type-checker verification on function parameter and return types",
       false,
     )
     .action(async (inputPath: string | undefined, options: RunAnalyzeOptions) => {

@@ -126,7 +126,7 @@ export function applyMigrations(db: Database.Database): void {
   if (currentVersion > CURRENT_SCHEMA_VERSION) {
     throw new Error(
       `Chomp SQLite schema version mismatch: database is at user_version=${currentVersion}, ` +
-        `but this version of @chomp/db only supports up to user_version=${CURRENT_SCHEMA_VERSION}. ` +
+        `but this version of @getchomp/db only supports up to user_version=${CURRENT_SCHEMA_VERSION}. ` +
         `Please upgrade Chomp or re-run 'chomp analyze' to rebuild the graph database.`
     );
   }

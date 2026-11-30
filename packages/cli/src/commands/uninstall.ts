@@ -12,9 +12,7 @@ import {
 import { resolve } from "node:path";
 import { ansi } from "../utils/branding.js";
 import {
-  getChompMasterRoot,
-  readMasterContext,
-  setActiveChompTarget,
+  clearRemovedChompTarget,
 } from "../utils/masterContext.js";
 
 const HOOK_FILES = [
@@ -38,6 +36,7 @@ const RULE_FILES = [
 const MCP_FILES = [
   ".cursor/mcp.json",
   ".mcp.json",
+  ".agents/mcp_config.json",
   ".kiro/settings/mcp.json",
 ];
 
@@ -231,21 +230,35 @@ export function runUninstall(
     ".kiro/powers",
     ".kiro",
     ".cursor",
+    ".agents",
   ]) {
     pruneEmptyDir(resolve(cwd, relDir));
   }
 
   // 5. Clean up Chomp block in .gitignore and .git/info/exclude
+  const exactTrailingBlockRegex =
+    /\r?\n# --- BEGIN CHOMP IGNORE ---\r?\n[\s\S]*?# --- END CHOMP IGNORE ---\r?\n?$/;
   const ignoreRegex =
     /\n?# --- BEGIN CHOMP IGNORE ---\r?\n[\s\S]*?# --- END CHOMP IGNORE ---\r?\n?/g;
   const gitignorePath = resolve(cwd, ".gitignore");
   if (existsSync(gitignorePath)) {
     const gitignoreContent = readFileSync(gitignorePath, "utf8");
     if (gitignoreContent.includes("# --- BEGIN CHOMP IGNORE ---")) {
-      const cleaned = gitignoreContent.replace(ignoreRegex, "\n").trimEnd();
-      writeFileSync(gitignorePath, cleaned ? cleaned + "\n" : "", "utf8");
-      updated.push(".gitignore");
-      log(`  ${ansi.green("✓")} Cleaned up ${ansi.cyan(".gitignore")}`);
+      const cleaned = exactTrailingBlockRegex.test(gitignoreContent)
+        ? gitignoreContent.replace(exactTrailingBlockRegex, "")
+        : gitignoreContent.replace(ignoreRegex, "\n").trimEnd();
+      if (cleaned.trim().length === 0) {
+        unlinkSync(gitignorePath);
+        removed.push(".gitignore");
+        log(`  ${ansi.green("✓")} Removed empty ${ansi.cyan(".gitignore")}`);
+      } else {
+        const out = exactTrailingBlockRegex.test(gitignoreContent)
+          ? cleaned
+          : cleaned + "\n";
+        writeFileSync(gitignorePath, out, "utf8");
+        updated.push(".gitignore");
+        log(`  ${ansi.green("✓")} Cleaned up ${ansi.cyan(".gitignore")}`);
+      }
     }
   }
 
@@ -261,16 +274,16 @@ export function runUninstall(
     }
   }
 
-  // 6. If this repo was the active Master Tether, reset tether back to Chomp master
-  const ctx = readMasterContext();
-  if (ctx?.activeRepoPath && resolve(ctx.activeRepoPath) === resolve(cwd)) {
-    const masterRoot = getChompMasterRoot();
-    if (resolve(masterRoot) !== resolve(cwd)) {
-      setActiveChompTarget(masterRoot);
-      log(
-        `  ${ansi.green("✓")} Switched Master Tether back to ${ansi.cyan(masterRoot)}`,
-      );
-    }
+  // 6. Update or clear active repo tether cleanly (never writing _npx/.../node_modules)
+  const tetherUpdate = clearRemovedChompTarget(cwd);
+  if (tetherUpdate.switchedTo) {
+    log(
+      `  ${ansi.green("✓")} Switched active repo back to ${ansi.cyan(tetherUpdate.switchedTo)}`,
+    );
+  } else if (tetherUpdate.cleared) {
+    log(
+      `  ${ansi.green("✓")} Cleared active repo from global Chomp context`,
+    );
   }
 
   log(

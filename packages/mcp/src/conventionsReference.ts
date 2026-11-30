@@ -22,7 +22,7 @@ import {
   validateConventionSet,
   type ConventionCatalogRow,
   type ConventionSchemaReference,
-} from "@chomp/core";
+} from "@getchomp/core";
 
 export type ConventionSignalKind =
   | "UNRESOLVED_CALL"
@@ -117,7 +117,7 @@ const SIGNAL_PLAYBOOK: readonly SignalRemediationPlaybookEntry[] = [
   {
     signalKind: "UNRESOLVED_CALL",
     meaning:
-      "A non-builtin call inside a contract or INIT_BLOCK has no resolved targetId (`▲ N unresolved`), leaving downstream side effects invisible on the map.",
+      "A non-builtin call inside a contract or INIT_BLOCK has no resolved targetId (`? N unresolved`), leaving downstream side effects invisible on the map.",
     pavedRoadAdvice:
       "Prefer direct imports or known client receivers for external calls. If your repo uses a consistent custom broker/SDK/HTTP wrapper (e.g. `eventBus.publish('topic')`, `rpcClient.invoke(...)`), add a `callToMember` or `callToIdentifier` -> `OPEN_CONNECTOR` rule in `chomp.config.json#conventions`.",
     recommendedNodeMatchers: [

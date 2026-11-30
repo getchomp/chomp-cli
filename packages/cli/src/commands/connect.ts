@@ -1,24 +1,27 @@
 /**
  * @fileoverview Master Tether (`chomp connect`) command for switching the active Chomp target
- * repository across the machine without installing `@chomp/cli` into external `package.json` files.
+ * repository across the machine without installing `@getchomp/cli` into external `package.json` files.
  *
  * Updates `~/.chomp/context.json` so both the global MCP server (`chomp-server`) and the
  * running Visualizer (`chomp ui`) immediately switch to the connected repository.
  * Also ensures the global `~/.local/bin/chomp` and `~/.local/bin/chomp-research` shims are installed.
  *
- * @module @chomp/cli/commands/connect
+ * @module @getchomp/cli/commands/connect
  */
 
 import { execSync } from "node:child_process";
 import { existsSync, mkdirSync } from "node:fs";
 import { basename, resolve } from "node:path";
-import { Command } from "commander";
+import { Command, Option } from "commander";
 import { ansi, printChompBanner, scaffoldDesignSystemConfig } from "../utils/branding.js";
 import {
   ensureGitExcludeHasChomp,
+  getCanonicalChompMasterRoot,
   getChompMasterRoot,
   getGlobalContextPath,
+  hasPrivateResearchLedger,
   installGlobalChompShims,
+  isLinkedGitWorktree,
   listKnownTargetRepos,
   readMasterContext,
   resolveGitRepoRoot,
@@ -68,7 +71,7 @@ function resolveConnectTarget(
   const trimmed = inputTarget.trim();
 
   if (trimmed === "chomp" || trimmed === "master") {
-    return { repoPath: masterRoot, freshlyCloned: false };
+    return { repoPath: getCanonicalChompMasterRoot(masterRoot), freshlyCloned: false };
   }
 
   // 1. Direct local path relative to caller's working directory
@@ -139,7 +142,9 @@ function resolveConnectTarget(
   }
 
   throw new Error(
-    `Could not resolve target '${inputTarget}'. Pass a local path, a repo name in fixtures/cloned-repos/, 'chomp', or a Git URL / owner/repo slug.`,
+    hasPrivateResearchLedger()
+      ? `Could not resolve target '${inputTarget}'. Pass a local path, a repo name in fixtures/cloned-repos/, 'chomp', or a Git URL / owner/repo slug.`
+      : `Could not resolve target '${inputTarget}'. Pass a local path, a connected repo name, or a Git URL / owner/repo slug.`,
   );
 }
 
@@ -149,26 +154,26 @@ function printMasterStatus(): void {
   const known = listKnownTargetRepos();
 
   console.log(
-    `\n  ${ansi.yellowBold("⚡")} ${ansi.bold("Chomp Master Tether & Global CLI")}`,
+    `\n  ${ansi.yellowBold("⚡")} ${ansi.bold("Chomp Connected Repos & Global CLI")}`,
   );
   console.log(
-    `  ${ansi.dim("Global CLI Shims:")} ${ansi.cyan(shims.chompBin)}  ${ansi.dim("·")}  ${ansi.cyan(shims.researchBin)}`,
+    `  ${ansi.dim("Global CLI:")}      ${ansi.cyan(shims.chompBin)}`,
   );
   console.log(
-    `  ${ansi.dim("Tether State:")}     ${ansi.cyan(getGlobalContextPath())}`,
+    `  ${ansi.dim("Context State:")}   ${ansi.cyan(getGlobalContextPath())}`,
   );
 
   if (ctx?.activeRepoPath) {
     console.log(
-      `  ${ansi.green("●")} ${ansi.bold("Active Target:")}    ${ansi.yellowBold(ctx.activeRepoName)} ${ansi.dim(`(${ctx.activeRepoId})`)} → ${ansi.cyan(ctx.activeRepoPath)}`,
+      `  ${ansi.green("●")} ${ansi.bold("Active Repo:")}     ${ansi.yellowBold(ctx.activeRepoName)} ${ansi.dim(`(${ctx.activeRepoId})`)} → ${ansi.cyan(ctx.activeRepoPath)}`,
     );
   } else {
     console.log(
-      `  ${ansi.yellow("○")} ${ansi.bold("Active Target:")}    ${ansi.dim("None set (defaults to Chomp master repo)")}`,
+      `  ${ansi.yellow("○")} ${ansi.bold("Active Repo:")}     ${ansi.dim("None set (defaults to current workspace)")}`,
     );
   }
 
-  console.log(`\n  ${ansi.bold("Known & Cloned Target Repositories:")}`);
+  console.log(`\n  ${ansi.bold("Known & Connected Repositories:")}`);
   for (const repo of known) {
     const activeBadge = repo.isActive
       ? `${ansi.green("● ACTIVE")} `
@@ -178,19 +183,18 @@ function printMasterStatus(): void {
       : ansi.dim("[not analyzed]");
     const sourceBadge =
       repo.source === "master"
-        ? ansi.yellow("[master]")
+        ? ansi.yellow("[workspace]")
         : repo.source === "cloned-fixture"
-          ? ansi.cyan("[fixtures/cloned-repos]")
-          : ansi.dim("[external]");
+          ? ansi.cyan("[cloned]")
+          : ansi.dim("[local]");
     console.log(
       `  ${activeBadge}${ansi.bold(repo.name.padEnd(20))} ${sourceBadge.padEnd(32)} ${dbBadge}  ${ansi.dim(repo.path)}`,
     );
   }
 
   console.log(`\n  ${ansi.dim("Quick Commands (work from any directory on your machine):")}`);
-  console.log(`    ${ansi.cyan("chomp connect .")}                  ${ansi.dim("Tether current directory to MCP & Visualizer (stealth mode)")}`);
-  console.log(`    ${ansi.cyan("chomp connect <name|path|url>")}    ${ansi.dim("Clone/connect repo & hot-switch MCP + Visualizer")}`);
-  console.log(`    ${ansi.cyan("chomp connect chomp")}              ${ansi.dim("Switch tether back to the Chomp master repository")}`);
+  console.log(`    ${ansi.cyan("chomp connect .")}                  ${ansi.dim("Connect current directory to MCP & Chomp Map (stealth mode)")}`);
+  console.log(`    ${ansi.cyan("chomp connect <name|path|url>")}    ${ansi.dim("Clone/connect repo & hot-switch MCP + Chomp Map")}`);
   console.log(`    ${ansi.cyan("chomp init")}                       ${ansi.dim("Run the full 60s interactive setup wizard in any repo")}\n`);
 }
 
@@ -198,9 +202,9 @@ export function registerConnectCommand(program: Command): void {
   program
     .command("connect [target]")
     .description(
-      "Tether the global Chomp MCP server & Visualizer to any local or cloned repository (or install global CLI shims)",
+      "Connect the global Chomp MCP server & Chomp Map to any local or cloned repository",
     )
-    .option("-l, --list", "List active Master Tether status and known target repositories", false)
+    .option("-l, --list", "List active repo connection and known repositories", false)
     .option(
       "--init",
       "Run the full interactive 'chomp init' setup wizard on the target repository",
@@ -225,10 +229,13 @@ export function registerConnectCommand(program: Command): void {
       "Run the 4-metric Chomp structural health check after connecting",
       false,
     )
-    .option(
-      "-m, --measure",
-      "Run 'chomp-research ledger pattern measure' against the connected repository",
-      false,
+    .addOption(
+      new Option(
+        "-m, --measure",
+        "Run 'chomp-research ledger pattern measure' against the connected repository",
+      )
+        .default(false)
+        .hideHelp(!hasPrivateResearchLedger()),
     )
     .option("-y, --yes", "Accept recommended defaults when combined with --init", false)
     .action(
@@ -291,7 +298,7 @@ export function registerConnectCommand(program: Command): void {
         }
 
         printChompBanner(
-          `Connecting Master Tether → ${repoName} (${repoPath})`,
+          `Connecting repo → ${repoName} (${repoPath})`,
           "open",
         );
 
@@ -342,16 +349,22 @@ export function registerConnectCommand(program: Command): void {
           );
         }
 
-        // 4. Lock Master Tether in ~/.chomp/context.json
-        const updatedCtx = setActiveChompTarget(repoPath);
+        // 4. Lock Active Repo in ~/.chomp/context.json
+        const connectingWorktree = isLinkedGitWorktree(repoPath);
+        const updatedCtx = setActiveChompTarget(repoPath, { allowWorktree: true });
         console.log(
-          `\n  ${ansi.green("⚡")} ${ansi.bold("Master Tether Locked:")} ${ansi.yellowBold(updatedCtx.activeRepoName)} ${ansi.dim(`(${updatedCtx.activeRepoId})`)}`,
+          `\n  ${ansi.green("⚡")} ${ansi.bold("Active Repo Connected:")} ${ansi.yellowBold(updatedCtx.activeRepoName)} ${ansi.dim(`(${updatedCtx.activeRepoId})`)}`,
         );
+        if (connectingWorktree) {
+          console.log(
+            `    ${ansi.yellow("⚠")} ${ansi.dim("Note: connected to a linked Git worktree — running `chomp ui` from the primary checkout will still stay on the primary checkout.")}`,
+          );
+        }
         console.log(
           `    ${ansi.dim("•")} ${ansi.bold("MCP Server (chomp-server):")} Dynamically routed to ${ansi.cyan(dbPath)}`,
         );
         console.log(
-          `    ${ansi.dim("•")} ${ansi.bold("Visualizer (chomp ui):")}     Auto-switched to ${ansi.cyan(repoPath)}\n`,
+          `    ${ansi.dim("•")} ${ansi.bold("Chomp Map (chomp ui):")}      Auto-switched to ${ansi.cyan(repoPath)}\n`,
         );
 
         // 5. Optional health check or pattern ledger measurement

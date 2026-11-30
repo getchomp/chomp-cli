@@ -31,6 +31,9 @@ export type PresentationTone = "neutral" | "good" | "warn" | "bad" | "info" | "m
 /** Overall state of a plugin result for an entity. `unknown`/`n/a` are valid, honest states. */
 export type PresentationStatus = "ok" | "warn" | "error" | "unknown" | "n/a";
 
+/** Controls whether the compact HUD plugin accordion header displays a clickable count pill or a status dot. */
+export type PluginHeaderIndicator = "count" | "status";
+
 export interface PresentationEvidenceRef {
   filePath: string;
   lineNumber?: number;
@@ -199,6 +202,12 @@ export interface PluginPromptAction {
 
 export interface PluginPresentationSummary {
   status?: PresentationStatus;
+  /**
+   * Controls the right-side indicator on the compact HUD accordion header:
+   * - `"count"`: yellow count pill when clickable `views` are present (falls back to status dot when empty).
+   * - `"status"`: status dot only (green / amber / muted), reserving yellow pills for countable collections.
+   */
+  headerIndicator?: PluginHeaderIndicator;
   badge?: PresentationBadge;
   headline?: string;
   /** Optional repo-wide headline used when aggregating multiple packages in the HUD. */
@@ -776,6 +785,10 @@ export function sanitizePluginPresentation(input: unknown): SanitizedPluginPrese
     const s = input.summary;
     const status =
       typeof s.status === "string" && STATUSES.has(s.status) ? (s.status as PresentationStatus) : undefined;
+    const headerIndicator =
+      s.headerIndicator === "count" || s.headerIndicator === "status"
+        ? (s.headerIndicator as PluginHeaderIndicator)
+        : undefined;
     const b = badge(s.badge);
     const headline = str(s.headline, PLUGIN_PRESENTATION_LIMITS.detail);
     const repoHeadline = str(s.repoHeadline, PLUGIN_PRESENTATION_LIMITS.detail);
@@ -788,6 +801,7 @@ export function sanitizePluginPresentation(input: unknown): SanitizedPluginPrese
     const repoPrompt = sanitizePromptAction(s.repoPrompt);
     summary = {
       ...(status ? { status } : {}),
+      ...(headerIndicator ? { headerIndicator } : {}),
       ...(b ? { badge: b } : {}),
       ...(headline ? { headline } : {}),
       ...(repoHeadline ? { repoHeadline } : {}),

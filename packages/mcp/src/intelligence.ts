@@ -4,13 +4,14 @@
  * Architectural Intelligence, Pre-Edit Blast Radius & Pattern Alignment Engine
  * Enforces [PAT-MCP-08] and [PAT-MCP-09].
  *
- * Operates purely on the deterministic RepresentationGraph from @chomp/core
+ * Operates purely on the deterministic RepresentationGraph from @getchomp/core
  * with zero external runtime dependencies so every helper resolves cleanly
  * on the Layer 0 structural graph.
  */
 
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import ts from "typescript";
 import {
   clusterSignalInstances,
   computeActionableUnresolvedCallsByNode,
@@ -25,7 +26,7 @@ import {
   type SignalInstance,
   type StructuralEdge,
   type StructuralNode,
-} from "@chomp/core";
+} from "@getchomp/core";
 
 const CONTAINER_ENTITY_TYPES = new Set(["DEPLOYMENT_UNIT"]);
 const PACKAGE_CONNECTOR_ENTITY_TYPES = new Set([
@@ -324,17 +325,69 @@ function normalizePackageQuery(rawPkg: string): string {
     .replace(/\/+$/, "");
 }
 
-function packageMatchesFilter(
+/**
+ * Matches a node's resolved owning package (and optional path) against a user/agent
+ * `packageName` filter without leaking mid-word file-path substrings across packages
+ * (e.g., `"db"` must never match `apps/web/.../adapterSandbox.ts`).
+ */
+export function packageMatchesFilter(
   nodePkg: string,
   nodePath: string | undefined,
   rawFilter: string
 ): boolean {
+  const rawLower = rawFilter
+    .trim()
+    .toLowerCase()
+    .replace(/^deployment unit:\s*/i, "")
+    .replace(/\/+$/, "");
   const normFilter = normalizePackageQuery(rawFilter);
-  const rawLower = rawFilter.trim().toLowerCase();
   if (!normFilter && !rawLower) return true;
-  if (nodePkg && nodePkg.toLowerCase() === normFilter) return true;
-  if (nodePkg && nodePkg.toLowerCase().includes(normFilter)) return true;
-  if (nodePath && nodePath.toLowerCase().includes(rawLower)) return true;
+
+  const pkgClean = nodePkg
+    .trim()
+    .toLowerCase()
+    .replace(/^deployment unit:\s*/i, "");
+  const pkgShort = pkgClean.replace(/^@[^/]+\//, "");
+
+  if (pkgClean) {
+    if (rawLower.startsWith("@") && pkgClean.startsWith("@")) {
+      if (pkgClean === rawLower) return true;
+    } else if (
+      pkgClean === rawLower ||
+      pkgClean === normFilter ||
+      pkgShort === rawLower ||
+      pkgShort === normFilter
+    ) {
+      return true;
+    }
+  }
+
+  const posixPath = (nodePath ?? "")
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .replace(/\/+$/, "")
+    .toLowerCase();
+  if (!posixPath) return false;
+
+  if (rawLower.includes("/") && !rawLower.startsWith("@")) {
+    const pathQuery = rawLower.replace(/^\.\//, "");
+    if (
+      posixPath === pathQuery ||
+      posixPath.startsWith(`${pathQuery}/`) ||
+      posixPath.includes(`/${pathQuery}/`) ||
+      posixPath.endsWith(`/${pathQuery}`)
+    ) {
+      return true;
+    }
+  }
+
+  if (!pkgClean || pkgClean === "root") {
+    const segments = posixPath.split("/");
+    if (segments.includes(rawLower) || (Boolean(normFilter) && segments.includes(normFilter))) {
+      return true;
+    }
+  }
+
   return false;
 }
 
@@ -1587,9 +1640,9 @@ function detectInitBlockConnectorLeaks(
       `while ${deadEndRefs.length} HTTP_ENDPOINT/EXPORTED_MODULE contract(s) (${deadEndRefs.slice(0, 4).map((c) => c.label).join(", ")}) are dead-end ingress (resolvedOutDegree === 0). ` +
       `Scope ownership failed to propagate in: ${affectedFiles.join(", ") || pkg}.`;
     const guidance =
-      `INIT_BLOCK Gravity Leak ([PAT-MCP-08], [PAT-VIS-15]): In [${affectedFiles.join(", ") || pkg}], ` +
+      `Module-Scope Call Leak: In [${affectedFiles.join(", ") || pkg}], ` +
       `deferred calls to [${leakedConnectors.map((c) => c.label).join(", ")}] fell back to '${initSummary.label}' instead of binding to [${deadEndRefs.slice(0, 4).map((c) => c.label).join(", ")}]. ` +
-      `Ensure route/module handlers are registered in ownerByNode or bridged via propagateLocalHelperOwners / chomp.config.json conventions, then verify with chomp_get_diff.`;
+      `Connect route or module handlers via chomp.config.json conventions or chomp_local_shims bridges, then verify with chomp_get_diff.`;
 
     leaks.push({
       kind: "INIT_BLOCK_CONNECTOR_LEAK",
@@ -1699,8 +1752,8 @@ function detectShadowedDbReceptors(
         `Package '${pkg}' has ${inEdges.length} call edge(s) targeting '${node.name}' (EXTERNAL_PACKAGE micro-node) from [${shadowedCallers.map((c) => c.label).join(", ")}], ` +
         `but emitted 0 DB_QUERY/DB_OPERATION Open Connectors (${expectedReceptorLabel} receptor box is missing).`;
       const guidance =
-        `Shadowed DB Receptor ([PAT-MCP-08], [PAT-VIS-16]): Database calls in '${pkg}' collapsed into the '${node.name}' package micro-node instead of connecting to '${expectedReceptorLabel}'. ` +
-        `Ensure DB client aliases (destructured 'Pool'/'Client' imports, 'new Pool()', and awaited 'pool.connect()') propagate 'DB' bindings in openConnectorVisitor.ts, then verify with chomp_get_diff.`;
+        `Shadowed DB Receptor: Database calls in '${pkg}' collapsed into the '${node.name}' package micro-node instead of connecting to '${expectedReceptorLabel}'. ` +
+        `Bridge custom DB client wrappers via chomp.config.json conventions or chomp_local_shims, then verify with chomp_get_diff.`;
 
       diagnostics.push({
         kind: "SHADOWED_DB_RECEPTOR",
@@ -1722,8 +1775,8 @@ function detectShadowedDbReceptors(
 }
 
 /**
- * Filters nodes in `chomp_get_nodes` with support for `search_term` and `packageName`
- * fast-path resolution ([PAT-MCP-08]).
+ * Filters nodes in `chomp_get_nodes` with support for single or batched `search_term(s)`,
+ * `file_path(s)`, and `packageName` fast-path resolution ([PAT-MCP-08]).
  */
 export function filterNodesForMcp(
   graph: RepresentationGraph,
@@ -1733,15 +1786,35 @@ export function filterNodesForMcp(
     parentBoundaryId?: string;
     name?: string;
     filePath?: string;
+    filePaths?: string[];
     searchTerm?: string;
+    searchTerms?: string[];
     packageName?: string;
     overlaysByEntityId?: Map<string, Array<{ layer: string; payload?: Record<string, any> }>>;
   }
 ): StructuralNode[] {
   const index = buildGraphIndex(graph);
   const nameFilter = filters.name?.toLowerCase();
-  const filePathFilter = filters.filePath?.toLowerCase();
-  const searchTermFilter = filters.searchTerm?.toLowerCase();
+  const filePathFilters = Array.from(
+    new Set(
+      [
+        ...(filters.filePath ? [filters.filePath] : []),
+        ...(filters.filePaths ?? []),
+      ]
+        .map((p) => p.trim().toLowerCase())
+        .filter(Boolean)
+    )
+  );
+  const searchTermFilters = Array.from(
+    new Set(
+      [
+        ...(filters.searchTerm ? [filters.searchTerm] : []),
+        ...(filters.searchTerms ?? []),
+      ]
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean)
+    )
+  );
   const packageFilter = filters.packageName?.trim();
 
   let filteredNodes = graph.nodes;
@@ -1772,46 +1845,46 @@ export function filterNodesForMcp(
         typeof n.name === "string" && n.name.toLowerCase().includes(nameFilter)
     );
   }
-  if (filePathFilter) {
+  if (filePathFilters.length > 0) {
+    const allowPackageConnectors =
+      filters.type === "OPEN_CONNECTOR" ||
+      filters.entityType === "EXTERNAL_PACKAGE" ||
+      filters.entityType === "NODE_BUILTIN";
     filteredNodes = filteredNodes.filter((n) => {
+      if (!allowPackageConnectors && PACKAGE_CONNECTOR_ENTITY_TYPES.has(n.entityType)) {
+        return false;
+      }
       const ev = n.evidence;
       if (!ev) return false;
+      const matchesAnyPath = (fp: unknown): boolean =>
+        typeof fp === "string" &&
+        filePathFilters.some((q) => fp.toLowerCase().includes(q));
       if (Array.isArray(ev)) {
-        return ev.some(
-          (r) =>
-            typeof r?.filePath === "string" &&
-            r.filePath.toLowerCase().includes(filePathFilter)
-        );
+        return ev.some((r) => matchesAnyPath(r?.filePath));
       }
-      return (
-        typeof ev.filePath === "string" &&
-        ev.filePath.toLowerCase().includes(filePathFilter)
-      );
+      return matchesAnyPath(ev.filePath);
     });
   }
-  if (searchTermFilter) {
-    filteredNodes = filteredNodes.filter((n) => {
-      if (n.id.toLowerCase().includes(searchTermFilter)) return true;
-      if (n.name.toLowerCase().includes(searchTermFilter)) return true;
-      if (n.entityType.toLowerCase().includes(searchTermFilter)) return true;
+  if (searchTermFilters.length > 0) {
+    const allowPackageConnectorFileMatch =
+      filters.type === "OPEN_CONNECTOR" ||
+      filters.entityType === "EXTERNAL_PACKAGE" ||
+      filters.entityType === "NODE_BUILTIN";
+
+    const scoreNodeForTerm = (n: StructuralNode, term: string): number => {
+      const cleanLbl = cleanNodeLabel(n.name).toLowerCase();
+      if (cleanLbl === term || n.id.toLowerCase() === term) return 4;
+      if (cleanLbl.includes(term) || n.name.toLowerCase().includes(term)) return 3;
+      if (n.id.toLowerCase().includes(term) || n.entityType.toLowerCase().includes(term)) {
+        return 2;
+      }
       const meta = parseNodeMeta(n);
       if (
-        typeof meta.humanLabel === "string" &&
-        meta.humanLabel.toLowerCase().includes(searchTermFilter)
+        (typeof meta.humanLabel === "string" && meta.humanLabel.toLowerCase().includes(term)) ||
+        (typeof meta.domain === "string" && meta.domain.toLowerCase().includes(term)) ||
+        (typeof meta.summary === "string" && meta.summary.toLowerCase().includes(term))
       ) {
-        return true;
-      }
-      if (
-        typeof meta.domain === "string" &&
-        meta.domain.toLowerCase().includes(searchTermFilter)
-      ) {
-        return true;
-      }
-      if (
-        typeof meta.summary === "string" &&
-        meta.summary.toLowerCase().includes(searchTermFilter)
-      ) {
-        return true;
+        return 2;
       }
       const nodeOverlays = filters.overlaysByEntityId?.get(n.id);
       if (nodeOverlays) {
@@ -1819,38 +1892,52 @@ export function filterNodesForMcp(
           const p = ov.payload;
           if (!p || typeof p !== "object") continue;
           if (
-            typeof p.humanLabel === "string" &&
-            p.humanLabel.toLowerCase().includes(searchTermFilter)
+            (typeof p.humanLabel === "string" && p.humanLabel.toLowerCase().includes(term)) ||
+            (typeof p.domain === "string" && p.domain.toLowerCase().includes(term)) ||
+            (typeof p.summary === "string" && p.summary.toLowerCase().includes(term))
           ) {
-            return true;
-          }
-          if (
-            typeof p.domain === "string" &&
-            p.domain.toLowerCase().includes(searchTermFilter)
-          ) {
-            return true;
-          }
-          if (
-            typeof p.summary === "string" &&
-            p.summary.toLowerCase().includes(searchTermFilter)
-          ) {
-            return true;
+            return 2;
           }
         }
+      }
+      if (!allowPackageConnectorFileMatch && PACKAGE_CONNECTOR_ENTITY_TYPES.has(n.entityType)) {
+        return 0;
       }
       const ev = n.evidence;
       if (Array.isArray(ev)) {
         return ev.some(
-          (r) =>
-            typeof r?.filePath === "string" &&
-            r.filePath.toLowerCase().includes(searchTermFilter)
-        );
+          (r) => typeof r?.filePath === "string" && r.filePath.toLowerCase().includes(term)
+        )
+          ? 1
+          : 0;
       }
-      return (
-        typeof ev?.filePath === "string" &&
-        ev.filePath.toLowerCase().includes(searchTermFilter)
-      );
-    });
+      return typeof ev?.filePath === "string" && ev.filePath.toLowerCase().includes(term)
+        ? 1
+        : 0;
+    };
+
+    if (searchTermFilters.length === 1) {
+      const single = searchTermFilters[0];
+      filteredNodes = filteredNodes.filter((n) => scoreNodeForTerm(n, single) > 0);
+    } else {
+      const scored: Array<{ node: StructuralNode; score: number; idx: number }> = [];
+      filteredNodes.forEach((n, idx) => {
+        let matchedTerms = 0;
+        let bestScore = 0;
+        for (const term of searchTermFilters) {
+          const s = scoreNodeForTerm(n, term);
+          if (s > 0) {
+            matchedTerms++;
+            if (s > bestScore) bestScore = s;
+          }
+        }
+        if (matchedTerms > 0) {
+          scored.push({ node: n, score: matchedTerms * 10 + bestScore, idx });
+        }
+      });
+      scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
+      filteredNodes = scored.map((s) => s.node);
+    }
   }
 
   return filteredNodes;
@@ -2289,9 +2376,8 @@ export function auditGraphHealth(
         unresolvedCount: unresolved.length,
         unresolvedCalls: unresolved,
         agentReadinessOpportunity:
-          `Map Visibility Opportunity ([PAT-MCP-09]): '${summaryRef.label}' emits ${unresolved.length} unresolved call(s) (${sampleNames}). ` +
-          `This repository's dominant canonical wiring uses direct ES module imports ('relationship.function-call') and factory-returned class methods ('[PAT-EXT-16]'). ` +
-          `Replacing bespoke dynamic property lookups or untyped receiver wrappers with canonical named imports/methods will resolve these dangling wires—verify resolution with chomp_get_diff.`,
+          `Map Visibility Opportunity: '${summaryRef.label}' emits ${unresolved.length} unresolved call(s) (${sampleNames}). ` +
+          `Align custom dynamic indirection or untyped receiver wrappers to this repository's dominant direct import and method call patterns, or connect them via chomp_local_shims bridges—then verify with chomp_get_diff.`,
       });
     }
 
@@ -2676,6 +2762,188 @@ export function auditGraphHealth(
   };
 }
 
+function isTestSourcePath(filePath?: string): boolean {
+  if (!filePath) return false;
+  const norm = filePath.replace(/\\/g, "/");
+  return (
+    /\.(test|spec)\.[cm]?[jt]sx?$/i.test(norm) ||
+    /(^|\/)(__tests__|__mocks__)\//i.test(norm)
+  );
+}
+
+function unwrapPassThroughExpression(expr: ts.Expression): ts.Expression {
+  let curr = expr;
+  while (true) {
+    if (ts.isParenthesizedExpression(curr)) {
+      curr = curr.expression;
+    } else if (ts.isAwaitExpression(curr)) {
+      curr = curr.expression;
+    } else if (ts.isAsExpression(curr) || ts.isSatisfiesExpression(curr)) {
+      curr = curr.expression;
+    } else if (ts.isTypeAssertionExpression(curr)) {
+      curr = curr.expression;
+    } else if (ts.isNonNullExpression(curr)) {
+      curr = curr.expression;
+    } else {
+      return curr;
+    }
+  }
+}
+
+function areCallArgsPureForwardedIdentifiers(
+  callExpr: ts.CallExpression,
+  allowedParamNames?: Set<string> | null
+): boolean {
+  for (const arg of callExpr.arguments) {
+    if (ts.isIdentifier(arg)) {
+      if (arg.text === "undefined") return false;
+      if (allowedParamNames && !allowedParamNames.has(arg.text)) return false;
+      continue;
+    }
+    if (ts.isSpreadElement(arg) && ts.isIdentifier(arg.expression)) {
+      if (allowedParamNames && !allowedParamNames.has(arg.expression.text)) return false;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+function isCallSnippetSpecialized(
+  snippet: string,
+  allowedParamNames?: Set<string> | null,
+  declaredParamCount?: number | null
+): boolean {
+  const trimmed = snippet.trim();
+  if (!trimmed || !trimmed.includes("(")) return false;
+  try {
+    const sf = ts.createSourceFile(
+      "call_snippet.tsx",
+      trimmed,
+      ts.ScriptTarget.Latest,
+      true,
+      ts.ScriptKind.TSX
+    );
+    let foundCall: ts.CallExpression | null = null;
+    const visit = (n: ts.Node): void => {
+      if (foundCall) return;
+      if (ts.isCallExpression(n)) {
+        foundCall = n;
+        return;
+      }
+      ts.forEachChild(n, visit);
+    };
+    ts.forEachChild(sf, visit);
+    if (!foundCall) return false;
+    const call = foundCall as ts.CallExpression;
+    // Truncation-safe check restricted strictly to the CallExpression's own argument slice
+    const argSlice = trimmed.slice(call.arguments.pos, call.arguments.end);
+    if (
+      /[{[\]'"`?:+\-*/%=!&|<>]/.test(argSlice) ||
+      /(?:^|[,(\s])\d/.test(argSlice)
+    ) {
+      return true;
+    }
+    if (
+      typeof declaredParamCount === "number" &&
+      call.arguments.length > declaredParamCount
+    ) {
+      return true;
+    }
+    return !areCallArgsPureForwardedIdentifiers(call, allowedParamNames);
+  } catch {
+    return false;
+  }
+}
+
+function isNonTrivialBodyInSourceFile(
+  sf: ts.SourceFile,
+  targetLine1Based: number | undefined,
+  contractLabel: string
+): boolean {
+  type FnLike =
+    | ts.FunctionDeclaration
+    | ts.MethodDeclaration
+    | ts.ArrowFunction
+    | ts.FunctionExpression;
+
+  let matchedFn: FnLike | null = null;
+  const cleanName = contractLabel.split(".").pop() || contractLabel;
+
+  const lineOf = (n: ts.Node): number =>
+    sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
+
+  const visit = (n: ts.Node): void => {
+    if (matchedFn) return;
+    if (ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)) {
+      const fnName = n.name && ts.isIdentifier(n.name) ? n.name.text : "";
+      const l = lineOf(n);
+      if (
+        (targetLine1Based && Math.abs(l - targetLine1Based) <= 2) ||
+        (fnName && fnName === cleanName)
+      ) {
+        matchedFn = n;
+        return;
+      }
+    } else if (ts.isVariableDeclaration(n) && n.initializer) {
+      const init = unwrapPassThroughExpression(n.initializer);
+      if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+        const varName = ts.isIdentifier(n.name) ? n.name.text : "";
+        const stmtLine = n.parent?.parent ? lineOf(n.parent.parent) : lineOf(n);
+        if (
+          (targetLine1Based &&
+            (Math.abs(stmtLine - targetLine1Based) <= 2 ||
+              Math.abs(lineOf(n) - targetLine1Based) <= 2)) ||
+          (varName && varName === cleanName)
+        ) {
+          matchedFn = init;
+          return;
+        }
+      }
+    }
+    ts.forEachChild(n, visit);
+  };
+  ts.forEachChild(sf, visit);
+
+  if (!matchedFn) return false;
+  const fn = matchedFn as FnLike;
+  if (!fn.body) return false;
+
+  let simpleParamNames: Set<string> | null = new Set<string>();
+  for (const p of fn.parameters) {
+    if (p.initializer) {
+      // Default parameter logic injects default values — not a pure 1-to-1 relay
+      return true;
+    }
+    if (ts.isIdentifier(p.name)) {
+      simpleParamNames?.add(p.name.text);
+    } else {
+      simpleParamNames = null;
+    }
+  }
+
+  let returnedExpr: ts.Expression | null = null;
+  if (ts.isBlock(fn.body)) {
+    if (fn.body.statements.length !== 1) return true;
+    const onlyStmt = fn.body.statements[0];
+    if (ts.isReturnStatement(onlyStmt)) {
+      if (!onlyStmt.expression) return true;
+      returnedExpr = unwrapPassThroughExpression(onlyStmt.expression);
+    } else if (ts.isExpressionStatement(onlyStmt)) {
+      returnedExpr = unwrapPassThroughExpression(onlyStmt.expression);
+    } else {
+      return true;
+    }
+  } else {
+    returnedExpr = unwrapPassThroughExpression(fn.body);
+  }
+
+  if (!returnedExpr || !ts.isCallExpression(returnedExpr)) {
+    return true;
+  }
+  return !areCallArgsPureForwardedIdentifiers(returnedExpr, simpleParamNames);
+}
+
 /**
  * `chomp_find_redundancies` implementation ([PAT-MCP-08], [PAT-MCP-09]).
  *
@@ -2687,11 +2955,38 @@ export function findGraphRedundancies(
   options?: {
     packageName?: string;
     limit?: number;
+    repoPath?: string;
   }
 ) {
   const index = buildGraphIndex(graph);
   const maxItems = Math.max(1, Math.min(options?.limit ?? 25, 100));
   const pkgFilter = options?.packageName?.trim();
+  const repoRoot = options?.repoPath ? resolve(options.repoPath) : undefined;
+  const sourceFileCache = new Map<string, ts.SourceFile | null>();
+
+  const loadCachedSourceFile = (relPath?: string): ts.SourceFile | null => {
+    if (!repoRoot || !relPath) return null;
+    const abs = resolve(repoRoot, relPath);
+    if (sourceFileCache.has(abs)) return sourceFileCache.get(abs) ?? null;
+    if (!existsSync(abs)) {
+      sourceFileCache.set(abs, null);
+      return null;
+    }
+    try {
+      const text = readFileSync(abs, "utf8");
+      const kind = /\.tsx$/i.test(abs)
+        ? ts.ScriptKind.TSX
+        : /\.jsx$/i.test(abs)
+          ? ts.ScriptKind.JSX
+          : ts.ScriptKind.TS;
+      const sf = ts.createSourceFile(abs, text, ts.ScriptTarget.Latest, true, kind);
+      sourceFileCache.set(abs, sf);
+      return sf;
+    } catch {
+      sourceFileCache.set(abs, null);
+      return null;
+    }
+  };
 
   const matchesPkg = (nodeId: string): boolean => {
     if (!pkgFilter) return true;
@@ -2701,7 +2996,7 @@ export function findGraphRedundancies(
     return packageMatchesFilter(pkg, ev.filePath, pkgFilter);
   };
 
-  // 1. Pass-Through Middlemen (1-to-1 relay contracts with no side-effects)
+  // 1. Pass-Through Middlemen (true 1-to-1 identity relay contracts with no specialization, branching, or side-effects)
   const passThroughMiddlemen: Array<{
     middleman: NodeSummaryRef;
     callers: NodeSummaryRef[];
@@ -2715,8 +3010,11 @@ export function findGraphRedundancies(
     if (isHiddenNode(node)) continue;
     if (INGRESS_ENTITY_TYPES.has(node.entityType)) continue;
     if (NON_EXECUTABLE_CONTRACT_ENTITY_TYPES.has(node.entityType)) continue;
-    if (node.entityType === "EXPORTED_MODULE") continue;
+    if (node.entityType === "EXPORTED_MODULE" || node.entityType === "REACT_COMPONENT") continue;
     if (!matchesPkg(node.id)) continue;
+
+    const nodeEv = getPrimaryEvidence(node);
+    if (isTestSourcePath(nodeEv.filePath)) continue;
 
     const callers = index.flowInSourcesByTarget.get(node.id) ?? [];
     const targets = index.flowOutTargetsBySource.get(node.id) ?? [];
@@ -2741,6 +3039,61 @@ export function findGraphRedundancies(
         (e) => e.targetId === targetNode.id && e.entityType === "RENDERS"
       );
       if (hasOpenConnectorCall || isRenderRelay) continue;
+
+      // Exclude functions that call the target at multiple call-sites (e.g. formatRange(fmt(a), fmt(b)))
+      const targetCallEdges = rawOutEdges.filter((e) => e.targetId === targetNode.id);
+      if (targetCallEdges.length > 1) continue;
+      const singleTargetEdge = targetCallEdges[0];
+      if (
+        singleTargetEdge &&
+        Array.isArray(singleTargetEdge.evidence) &&
+        new Set(
+          singleTargetEdge.evidence
+            .filter((r) => !r?.evidenceRole || r.evidenceRole === "syntax-call")
+            .map((r) => (typeof r?.lineNumber === "number" ? r.lineNumber : null))
+            .filter((n): n is number => n !== null)
+        ).size > 1
+      ) {
+        continue;
+      }
+
+      // Exclude argument-specializing / default-injecting / transforming calls
+      const nodeMeta = parseNodeMeta(node);
+      const pvInputs = Array.isArray(nodeMeta.portValves?.inputs)
+        ? nodeMeta.portValves.inputs
+        : null;
+      let allowedParams: Set<string> | null = null;
+      let declaredParamCount: number | null = null;
+      if (pvInputs) {
+        const hasRest = pvInputs.some(
+          (inp: any) => typeof inp?.name === "string" && inp.name.startsWith("...")
+        );
+        if (!hasRest) {
+          declaredParamCount = pvInputs.length;
+        }
+        const names = pvInputs
+          .map((inp: any) => String(inp?.name ?? "").replace(/^\.\.\./, "").trim())
+          .filter(Boolean);
+        if (names.length === pvInputs.length && names.every((nm: string) => /^[A-Za-z_$][\w$]*$/.test(nm))) {
+          allowedParams = new Set(names);
+        }
+      }
+
+      const callEv = singleTargetEdge ? getPrimaryEvidence(singleTargetEdge) : {};
+      if (
+        callEv.snippet &&
+        isCallSnippetSpecialized(callEv.snippet, allowedParams, declaredParamCount)
+      ) {
+        continue;
+      }
+
+      const sf = loadCachedSourceFile(nodeEv.filePath);
+      if (
+        sf &&
+        isNonTrivialBodyInSourceFile(sf, nodeEv.lineNumber, cleanNodeLabel(node.name))
+      ) {
+        continue;
+      }
 
       const nodeRef = toNodeSummaryRef(node, index.resolveNodePkg);
       const targetRef = toNodeSummaryRef(targetNode, index.resolveNodePkg);
@@ -2767,6 +3120,7 @@ export function findGraphRedundancies(
   for (const node of index.nodeById.values()) {
     if (isHiddenNode(node)) continue;
     if (node.entityType === INIT_BLOCK_ENTITY_TYPE) continue;
+    if (isTestSourcePath(getPrimaryEvidence(node).filePath)) continue;
     const targets = index.flowOutTargetsBySource.get(node.id) ?? [];
     if (targets.length < 2) continue;
     const sortedTargets = [...targets].sort();
@@ -2838,6 +3192,7 @@ export function findGraphRedundancies(
     if (node.type !== "CONTRACT") continue;
     if (isHiddenNode(node)) continue;
     if (NON_EXECUTABLE_CONTRACT_ENTITY_TYPES.has(node.entityType)) continue;
+    if (isTestSourcePath(getPrimaryEvidence(node).filePath)) continue;
     if (
       node.entityType === "PUBLIC_METHOD" ||
       node.entityType === "NEXTJS_PAGE" ||
@@ -2885,7 +3240,7 @@ export function findGraphRedundancies(
       instances: refs,
       consolidationGuidance:
         distinctPkgs.size > 1
-          ? `Symbol '${symbolName}' is defined in ${refs.length} places across packages (${[...distinctPkgs].join(", ")}). Consider centralizing shared domain logic into '@chomp/core' or a shared utility module.`
+          ? `Symbol '${symbolName}' is defined in ${refs.length} places across packages (${[...distinctPkgs].join(", ")}). Consider centralizing shared domain logic into a shared core or utility package.`
           : `Symbol '${symbolName}' is duplicated across ${refs.length} files within '${[...distinctPkgs][0]}'. Consider consolidating into a single shared module export.`,
     });
   }
@@ -2987,6 +3342,15 @@ export function findGraphRedundancies(
   };
 }
 
+export interface CrossPkgEdgeDetail {
+  sourceNode: NodeSummaryRef;
+  targetNode: NodeSummaryRef;
+  edgeName: string;
+  edgeType: string;
+  filePath?: string;
+  lineNumber?: number;
+}
+
 /**
  * `chomp_check_boundaries` implementation ([PAT-MCP-08], [PAT-MCP-09]).
  *
@@ -3006,15 +3370,6 @@ export function checkGraphBoundaries(
   const pkgFilter = options?.packageName?.trim();
 
   // 1. Build cross-package dependency matrix
-  interface CrossPkgEdgeDetail {
-    sourceNode: NodeSummaryRef;
-    targetNode: NodeSummaryRef;
-    edgeName: string;
-    edgeType: string;
-    filePath?: string;
-    lineNumber?: number;
-  }
-
   const pairDetails = new Map<string, CrossPkgEdgeDetail[]>();
   const outPkgsByPkg = new Map<string, Set<string>>();
   const inPkgsByPkg = new Map<string, Set<string>>();
@@ -3058,7 +3413,23 @@ export function checkGraphBoundaries(
     });
   }
 
-  // 2. Assign topological architectural tiers to packages
+  // 2. Assign topological architectural tiers to packages (combining call topology with structural package roles)
+  const serverRoleEntityTypes = new Set([
+    "HTTP_ENDPOINT",
+    "API_ENDPOINT",
+    "MIDDLEWARE",
+    "NEXTJS_MIDDLEWARE",
+  ]);
+  const hasServerRoleByPkg = new Map<string, boolean>();
+  for (const node of index.nodeById.values()) {
+    if (isHiddenNode(node)) continue;
+    if (!serverRoleEntityTypes.has(node.entityType)) continue;
+    const ownerPkg = index.resolveNodePkg(node.id);
+    if (ownerPkg) {
+      hasServerRoleByPkg.set(ownerPkg, true);
+    }
+  }
+
   const packageLayers: Array<{
     packageName: string;
     boundaryId: string;
@@ -3079,11 +3450,23 @@ export function checkGraphBoundaries(
   for (const [pkg, duNode] of index.deploymentUnitsByPkg.entries()) {
     const outs = [...(outPkgsByPkg.get(pkg) ?? [])].sort();
     const ins = [...(inPkgsByPkg.get(pkg) ?? [])].sort();
+    const pkgPathNorm = (index.pathPrefixByPkg.get(pkg) ?? "").replace(/\\/g, "/");
+    const pkgShort = pkg.toLowerCase().replace(/^@[^/]+\//, "");
+    const isAppsDirPkg = /^apps\//i.test(pkgPathNorm);
+    const hasServerRole = Boolean(hasServerRoleByPkg.get(pkg));
+    const isSharedUiPkg =
+      !isAppsDirPkg &&
+      !hasServerRole &&
+      (pkgShort === "ui" ||
+        pkgShort.endsWith("-ui") ||
+        pkgShort.endsWith("_ui") ||
+        pkgShort === "design-system" ||
+        pkgShort.endsWith("-design-system"));
     const isAdapterPkg =
-      pkg === "db" ||
-      pkg.endsWith("-db") ||
-      pkg.endsWith("_db") ||
-      pkg.includes("adapter");
+      pkgShort === "db" ||
+      pkgShort.endsWith("-db") ||
+      pkgShort.endsWith("_db") ||
+      pkgShort.includes("adapter");
 
     let architecturalTier:
       | "ENTRY_APPLICATION"
@@ -3096,12 +3479,27 @@ export function checkGraphBoundaries(
     if (outs.length === 0 && ins.length === 0) {
       architecturalTier = "ISOLATED_PACKAGE";
       tierRank = 0;
+    } else if (isAppsDirPkg) {
+      // Deployable apps under `apps/*` always sit at the top entry tier (tierRank 0) so
+      // shared `packages/*` libraries cannot import upward from application shells.
+      architecturalTier = "ENTRY_APPLICATION";
+      tierRank = 0;
+    } else if (hasServerRole) {
+      // Backend packages owning HTTP/API endpoints or middleware are application/service
+      // boundaries (tierRank 0..1), never FOUNDATION_CORE even when outs.length === 0.
+      architecturalTier = ins.length === 0 ? "ENTRY_APPLICATION" : "SERVICE_ORCHESTRATOR";
+      tierRank = ins.length === 0 ? 0 : 1;
     } else if (outs.length === 0 && isAdapterPkg && ins.length > 0) {
       architecturalTier = "INFRASTRUCTURE_ADAPTER";
       tierRank = 2;
     } else if (outs.length === 0) {
       architecturalTier = "FOUNDATION_CORE";
       tierRank = 3;
+    } else if (isSharedUiPkg) {
+      // Shared UI / design-system component libraries sit below application/API orchestrators
+      // (tierRank 2), allowing imports from foundation/utils (3) while flagging upward imports into API/apps (0..1).
+      architecturalTier = "INFRASTRUCTURE_ADAPTER";
+      tierRank = 2;
     } else if (ins.length === 0) {
       architecturalTier = "ENTRY_APPLICATION";
       tierRank = 0;
@@ -3271,17 +3669,17 @@ export function checkGraphBoundaries(
     const srcRank = tierRankByPkg.get(srcPkg) ?? 0;
     const tgtRank = tierRankByPkg.get(tgtPkg) ?? 0;
 
-    // Rule 1: Core DB Isolation (AGENTS.md §9.1: @chomp/core must have ZERO database imports)
+    // Rule 1: Core DB Isolation (AGENTS.md §9.1: @getchomp/core must have ZERO database imports)
     if (srcPkg === "core" && tgtPkg === "db") {
       boundaryViolations.push({
         ruleId: "BOUNDARY-CORE-DB-ISOLATION",
         severity: "VIOLATION",
         sourcePackage: srcPkg,
         targetPackage: tgtPkg,
-        description: `'@chomp/core' has ${details.length} direct structural dependency edge(s) into '@chomp/db'. Core must remain 100% persistence-agnostic.`,
+        description: `'@getchomp/core' has ${details.length} direct structural dependency edge(s) into '@getchomp/db'. Core must remain 100% persistence-agnostic.`,
         evidence: details.slice(0, 5),
         agentReadinessGuidance:
-          "Move database persistence calls out of '@chomp/core' into '@chomp/db' or the calling orchestrator ('@chomp/cli' / '@chomp/mcp').",
+          "Move database persistence calls out of '@getchomp/core' into '@getchomp/db' or the calling orchestrator ('@getchomp/cli' / '@getchomp/mcp').",
       });
     } else if (srcRank > tgtRank) {
       // Lower/foundational layer calling upward into a higher application/service layer
@@ -3533,6 +3931,16 @@ export function checkGraphBoundaries(
   };
 }
 
+export interface ImpactHop {
+  depth: number;
+  node: NodeSummaryRef;
+  viaEdgeName: string;
+  viaEdgeType: string;
+  fromOrToNodeId: string;
+  crossesPackageBoundary: boolean;
+  isIngressEntry: boolean;
+}
+
 /**
  * `chomp_get_blast_radius` implementation ([PAT-MCP-08], [PAT-MCP-09]).
  *
@@ -3662,16 +4070,6 @@ export function computeBlastRadius(
   }
 
   // 2. Upstream BFS (Who calls/depends on the target?)
-  interface ImpactHop {
-    depth: number;
-    node: NodeSummaryRef;
-    viaEdgeName: string;
-    viaEdgeType: string;
-    fromOrToNodeId: string;
-    crossesPackageBoundary: boolean;
-    isIngressEntry: boolean;
-  }
-
   const upstreamCallers: ImpactHop[] = [];
   const upstreamVisited = new Set<string>(seedIdSet);
   const upstreamQueue: Array<{ id: string; depth: number }> = seedNodes.map(
@@ -3862,7 +4260,7 @@ export function computeBlastRadius(
   }
 
   const preEditGuidance: string[] = [
-    `1. Active View Highlight: Pass 'highlightNodeIds' (${highlightNodeIds.length} nodes) to 'chomp_create_view' (or pass create_view: true) so the user's visualizer illuminates this blast radius immediately.`,
+    `1. Spotlight (Questions Only): When answering a user question or walkthrough request, pass 'highlightNodeIds' (${highlightNodeIds.length} nodes) to 'chomp_create_view' (or pass create_view: true) to highlight this blast radius on the map; leave create_view: false during routine code edits.`,
     directCallers.length > 0
       ? `2. Signature Compatibility: ${directCallers.length} direct caller(s) (${directCallers.map((c) => `${c.node.packageName}:${c.node.label}`).slice(0, 5).join(", ")}) invoke the target directly. Preserve parameter/return types (${portValves.map((v) => `${v.label}: (${v.inputs?.map((p) => `${p.name}${p.optional ? "?" : ""}: ${p.type}`).join(", ") ?? (v.inputTypes ?? []).join(", ")}) => ${v.output?.type ?? v.outputType ?? "void"}`).join("; ") || "check caller call-sites"}) or update all callers in lockstep.`
       : `2. Leaf / Entry Target: Target has 0 direct callers in the graph; signature changes will not break upstream contracts.`,
@@ -3870,7 +4268,7 @@ export function computeBlastRadius(
   ];
   if (portDiagnosticsSummary.length > 0) {
     preEditGuidance.push(
-      `4. Port Valve Mismatches (${portDiagnosticsSummary.length}): ${portDiagnosticsSummary
+      `4. Type Mismatches (${portDiagnosticsSummary.length}): ${portDiagnosticsSummary
         .slice(0, 4)
         .map(
           (m) =>

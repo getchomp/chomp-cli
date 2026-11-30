@@ -1,9 +1,5 @@
-import {
-  computeStructuralHealthMetrics,
-  type RepresentationGraph,
-  type StructuralEdge,
-  type StructuralNode,
-} from "@chomp/core";
+import { computeStructuralHealthMetrics } from "../diagnostics/healthMetrics.js";
+import type { RepresentationGraph, StructuralNode } from "../types/ontology.js";
 import { deploymentUnitLabel } from "./entityVocabulary.js";
 import type {
   EntityOverlayItem,

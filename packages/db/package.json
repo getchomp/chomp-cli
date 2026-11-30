@@ -1,9 +1,16 @@
 {
-  "name": "@chomp/db",
-  "version": "0.2.17",
-  "private": true,
+  "name": "@getchomp/db",
+  "version": "0.2.47",
+  "description": "SQLite storage adapter and overlay persistence for Chomp codebase maps.",
+  "license": "MIT",
+  "homepage": "https://getchomp.dev",
   "type": "module",
+  "engines": {
+    "node": ">=18.18.0"
+  },
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "pnpm run build",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test src/adapters/sqlite/database.test.ts"
   },
@@ -15,15 +22,28 @@
       "default": "./src/index.ts"
     }
   },
+  "publishConfig": {
+    "access": "public",
+    "main": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    }
+  },
   "files": [
-    "src"
+    "dist",
+    "README.md",
+    "LICENSE"
   ],
   "dependencies": {
-    "@chomp/core": "workspace:*",
+    "@getchomp/core": "workspace:*",
+    "@types/better-sqlite3": "^7.6.11",
     "better-sqlite3": "^11.0.0"
   },
   "devDependencies": {
-    "@types/better-sqlite3": "^7.6.11",
     "tsx": "^4.19.0",
     "typescript": "^5.3.0"
   }

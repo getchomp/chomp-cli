@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createSQLiteStorage } from "@chomp/db";
+import { createSQLiteStorage } from "@getchomp/db";
 import {
   applyActivePluginProjections,
   discoverPluginsInDir,
@@ -26,8 +26,12 @@ import {
   isRegisteredStructuralPluginOverlay,
   listChompPlugins,
   loadPluginSettings,
-} from "@chomp/mcp";
-import type { EntityPluginPresentation } from "@chomp/core";
+} from "@getchomp/mcp";
+import type {
+  EntityOverlayItem,
+  EntityPluginPresentation,
+  LayoutData,
+} from "@getchomp/core";
 
 import { stripEvidenceSnippetsFromGraph } from "../visualizer/cloudLayoutClient.js";
 import { computeWorkingTreeFingerprint } from "../visualizer/layoutCache.js";
@@ -47,15 +51,19 @@ import {
   loadRulesConfig,
   type ChompRulesConfig,
 } from "../visualizer/rulesConfig.js";
-import type { EntityOverlayItem, LayoutData } from "../visualizer/types.js";
 import { ansi, loadExcludeWorkspaces } from "../utils/branding.js";
-import { getGitInfo, resolveRepoName } from "../utils/git.js";
+import {
+  getGitInfo,
+  normalizeGitRemoteWebUrl,
+  resolveRepoName,
+} from "../utils/git.js";
+import { loadStoriesManifestFromRepo } from "../server/routes/storiesRoutes.js";
 import {
   getChompMasterRoot,
   resolveDefaultCliTarget,
 } from "../utils/masterContext.js";
 import { runAnalyze } from "./analyze.js";
-import { buildLayout } from "./ui.js";
+import { buildLayout } from "../server/graphLayoutState.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -428,6 +436,20 @@ export async function runExport(
     }
   }
 
+  const storiesManifest = loadStoriesManifestFromRepo(repoPath, resolvedRemoteUrl);
+  const resolvedRepositoryUrl =
+    storiesManifest?.repositoryUrl ??
+    normalizeGitRemoteWebUrl(resolvedRemoteUrl);
+  const storiesPayload = {
+    schemaVersion: 1 as const,
+    ...(resolvedRepositoryUrl ? { repositoryUrl: resolvedRepositoryUrl } : {}),
+    ...(storiesManifest?.featuredFlowId
+      ? { featuredFlowId: storiesManifest.featuredFlowId }
+      : {}),
+    ...(resolvedBranchName ? { activeBranch: resolvedBranchName } : {}),
+    flows: storiesManifest?.flows ?? [],
+  };
+
   // 2. Write static /api/* endpoints for static hosts & fetch compatibility
   writeJsonArtifact(join(outDir, "api", "layout.json"), normalLayout);
   writeJsonArtifact(join(outDir, "api", "layout", "index.json"), normalLayout);
@@ -438,6 +460,8 @@ export async function runExport(
   writeJsonArtifact(join(outDir, "api", "graph.json"), graphPayload);
   writeJsonArtifact(join(outDir, "api", "view"), activeViewPayload);
   writeJsonArtifact(join(outDir, "api", "view.json"), activeViewPayload);
+  writeJsonArtifact(join(outDir, "api", "stories"), storiesPayload);
+  writeJsonArtifact(join(outDir, "api", "stories.json"), storiesPayload);
   writeJsonArtifact(join(outDir, "api", "rules"), rulesConfig);
   writeJsonArtifact(join(outDir, "api", "rules.json"), rulesConfig);
   writeJsonArtifact(join(outDir, "api", "overlays"), overlays);
@@ -449,11 +473,13 @@ export async function runExport(
   const snapshotPayload = {
     version: 1,
     exportedAt: new Date().toISOString(),
+    ...(resolvedRepositoryUrl ? { repositoryUrl: resolvedRepositoryUrl } : {}),
     layout: normalLayout,
     diffLayout,
     fingerprint: fingerprintPayload,
     graph: graphPayload,
     view: activeViewPayload,
+    stories: storiesManifest,
     rules: rulesConfig,
     overlays,
     plugins: pluginsOverview,
@@ -479,7 +505,7 @@ export async function runExport(
       `\n  ${ansi.green("✓")} ${ansi.bold("Chomp static bundle exported")} to ${ansi.yellowBold(outDir)}`,
     );
     console.log(
-      `  ${ansi.dim("Repository:")} ${resolvedRepoName}  ${ansi.dim("·")}  ${ansi.dim("Stations:")} ${normalLayout.nodes.length}  ${ansi.dim("·")}  ${ansi.dim("UI Shell:")} ${copiedStaticApp ? "bundled" : "data-only (build @chomp/web to include HTML shell)"}\n`,
+      `  ${ansi.dim("Repository:")} ${resolvedRepoName}  ${ansi.dim("·")}  ${ansi.dim("Nodes:")} ${normalLayout.nodes.length}  ${ansi.dim("·")}  ${ansi.dim("UI Shell:")} ${copiedStaticApp ? "bundled" : "data-only (build @chomp/web to include HTML shell)"}\n`,
     );
   }
 

@@ -223,9 +223,21 @@ export const DEFAULT_ATOM_CATALOG: readonly AtomDefinition[] = [
     sharedComponentNames: ["DescriptionList", "KeyValueList", "KeyValue", "DefinitionList"],
   },
   {
+    name: "Tabs",
+    description: "Accessible tabbed navigation (`role=\"tablist\"` or stateful tab group).",
+    matchers: [{ role: "tablist" }],
+    sharedComponentNames: ["Tabs", "TabList", "SharedTabs"],
+  },
+  {
+    name: "SegmentedControl",
+    description: "Exclusive segmented mode toggle (`role=\"radiogroup\"` or track toggle group).",
+    matchers: [{ role: "radiogroup" }],
+    sharedComponentNames: ["SegmentedControl", "ToggleGroup", "SharedSegmentedControl"],
+  },
+  {
     name: "Button",
-    description: "Interactive action (`<button>`).",
-    matchers: [{ tag: "button" }],
+    description: "Interactive action (`<button>`, `role=\"button\"`).",
+    matchers: [{ tag: "button" }, { role: "button" }],
     sharedComponentNames: ["Button", "Btn", "SharedButton"],
   },
 ];

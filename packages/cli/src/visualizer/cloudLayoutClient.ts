@@ -16,57 +16,39 @@
 
 import { createHash } from "node:crypto";
 import {
+  CANONICAL_PACKAGE_ORDER,
+  LABEL_PREFIX_RE,
+  classifyExternalReceptorSpec,
+  computeGraphHealthMetrics,
+  deploymentUnitLabel,
   inferDatabaseDialectFromGraph,
+  matchesCustomRule,
   mergeContractPortValves,
+  type ChompRulesConfig,
   type ContractPortValves,
+  type CustomClassificationRule,
+  type EntityOverlayItem,
   type GraphDelta,
+  type LayoutData,
+  type LayoutEdge,
+  type LayoutNode,
+  type MacroPackageEdge,
+  type NodeEvidenceItem,
+  type PackageBounds,
   type RepresentationGraph,
+  type StatelessLayoutRequest,
+  type StatelessLayoutResponse,
   type StructuralEdge,
   type StructuralNode,
-} from "@chomp/core";
+} from "@getchomp/core";
 import { resolveActiveBearerToken } from "../utils/credentials.js";
-import {
-  CANONICAL_PACKAGE_ORDER,
-  deploymentUnitLabel,
-  LABEL_PREFIX_RE,
-} from "./entityVocabulary.js";
-import { computeGraphHealthMetrics } from "./healthMetrics.js";
 import {
   DEFAULT_CLOUD_API_URL,
   hasLocalMasterLayoutEngine,
   loadLocalMasterLayoutEngine,
 } from "./localEngineBridge.js";
-import {
-  matchesCustomRule,
-  type ChompRulesConfig,
-  type CustomClassificationRule,
-} from "./rulesConfig.js";
-import type {
-  EntityOverlayItem,
-  LayoutData,
-  LayoutEdge,
-  LayoutNode,
-  MacroPackageEdge,
-  NodeEvidenceItem,
-  PackageBounds,
-} from "./types.js";
 
-// ---------------------------------------------------------------------------
-// Wire Protocol Types
-// ---------------------------------------------------------------------------
-
-export interface StatelessLayoutRequest {
-  schemaVersion: "1.0";
-  graph: RepresentationGraph;
-  diffDelta?: GraphDelta;
-  rulesConfig?: ChompRulesConfig;
-  overlays?: EntityOverlayItem[];
-}
-
-export interface StatelessLayoutResponse {
-  schemaVersion: "1.0";
-  layout: LayoutData;
-}
+export type { StatelessLayoutRequest, StatelessLayoutResponse };
 
 export interface OriginalNodeHydrationEntry {
   id: string;
@@ -81,11 +63,16 @@ export interface OriginalNodeHydrationEntry {
   portValves?: ContractPortValves;
   portMismatchCount?: number;
   overlays?: EntityOverlayItem[];
+  isShimmed?: boolean;
+  shimLabel?: string;
+  shimmedBadgeTargets?: string[];
 }
 
 export interface SkeletonHydrationMap {
   /** Maps original node ID -> original human-readable labels, evidence, and overlays. */
   nodesById: Map<string, OriginalNodeHydrationEntry>;
+  /** Maps real external receptor ID -> adapter shimLabel when shimmed. */
+  receptorShimLabelByRealId?: Map<string, string>;
   /** Maps pseudonymized package label -> real package label. */
   realPkgByPseudoPkg: Map<string, string>;
   /** Maps real package label -> pseudonymized package label. */
@@ -96,6 +83,8 @@ export interface SkeletonHydrationMap {
   realBadgeByPseudoBadge: Map<string, string>;
   /** Maps pseudonymized receptor ID -> real receptor ID. */
   realReceptorIdByPseudoId: Map<string, string>;
+  /** Maps `${sourceId}::${targetId}` -> original resolved edge name. */
+  realEdgeNameByPair?: Map<string, string>;
   /** Maps `${sourceId}::${lineNumber}::${pseudoCallName}` -> real unresolved call metadata. */
   realUnresolvedByKey: Map<
     string,
@@ -417,6 +406,7 @@ export function anonymizeGraphForCloudLayout(
   const realDisplayNameByRealPkg = new Map<string, string>();
   const realBadgeByPseudoBadge = new Map<string, string>();
   const realReceptorIdByPseudoId = new Map<string, string>();
+  const realEdgeNameByPair = new Map<string, string>();
   const realUnresolvedByKey = new Map<
     string,
     {
@@ -543,6 +533,115 @@ export function anonymizeGraphForCloudLayout(
   // 3. Infer database dialect locally so open connectors don't need raw file paths/snippets
   const dialectInfo = inferDatabaseDialectFromGraph(rawGraph);
 
+  const shimmedNodeIds = new Set<string>();
+  const shimLabelByNodeId = new Map<string, string>();
+  const shimLabelByEdgePair = new Map<string, string>();
+  const shimEdgePairs = new Set<string>();
+  const deterministicEdgePairs = new Set<string>();
+  for (const n of rawGraph.nodes) {
+    const meta =
+      typeof n.metadata === "object" && n.metadata !== null
+        ? (n.metadata as Record<string, unknown>)
+        : undefined;
+    if (meta?.source === "USER_SHIM") {
+      shimmedNodeIds.add(n.id);
+      if (typeof meta.shimLabel === "string" && meta.shimLabel.trim()) {
+        shimLabelByNodeId.set(n.id, meta.shimLabel.trim());
+      }
+    }
+  }
+  for (const edge of rawGraph.edges) {
+    if (!edge.targetId || edge.sourceId === edge.targetId) continue;
+    const pairKey = `${edge.sourceId}::${edge.targetId}`;
+    const edgeMeta =
+      typeof edge.metadata === "object" && edge.metadata !== null
+        ? (edge.metadata as Record<string, unknown>)
+        : undefined;
+    if (edgeMeta?.source === "USER_SHIM") {
+      shimEdgePairs.add(pairKey);
+      if (!shimLabelByEdgePair.has(pairKey)) {
+        const explicit =
+          typeof edgeMeta.shimLabel === "string" ? edgeMeta.shimLabel.trim() : "";
+        let derived = explicit;
+        if (!derived && edge.name) {
+          const rawCall = edge.name.replace(/^Call:\s*/i, "").trim();
+          const dotIdx = rawCall.indexOf(".");
+          if (dotIdx > 0) {
+            const recv = rawCall.slice(0, dotIdx).replace(/[^A-Za-z0-9_$]/g, "");
+            if (recv && recv !== "this" && recv !== "self") derived = recv;
+          }
+        }
+        shimLabelByEdgePair.set(pairKey, derived || "Custom adapter");
+      }
+    } else {
+      deterministicEdgePairs.add(pairKey);
+    }
+  }
+  for (const pk of deterministicEdgePairs) {
+    shimEdgePairs.delete(pk);
+  }
+  const shimmedBadgeTargetsBySourceId = new Map<string, string[]>();
+  for (const pk of shimEdgePairs) {
+    const [srcId, tgtId] = pk.split("::");
+    if (!srcId || !tgtId) continue;
+    shimmedNodeIds.add(tgtId);
+    if (!shimLabelByNodeId.has(tgtId)) {
+      shimLabelByNodeId.set(tgtId, shimLabelByEdgePair.get(pk) ?? "Custom adapter");
+    }
+    const tgtNode = nodeById.get(tgtId);
+    if (tgtNode) {
+      const tgtClean = cleanNodeName(tgtNode.name).body;
+      const pkgSpec = tgtNode.name.replace(/^Package:\s*/i, "").trim();
+      const candidates = [
+        `Component: ${tgtClean}`,
+        `Middleware: ${tgtClean}`,
+        ...(pkgSpec ? [`Dependency: pkg:${pkgSpec}`] : []),
+      ];
+      let list = shimmedBadgeTargetsBySourceId.get(srcId);
+      if (!list) {
+        list = [];
+        shimmedBadgeTargetsBySourceId.set(srcId, list);
+      }
+      for (const cand of candidates) {
+        if (!list.includes(cand)) list.push(cand);
+      }
+    }
+  }
+  const receptorShimLabelByRealId = new Map<string, string>();
+  const nonShimmedReceptorIds = new Set<string>();
+  for (const n of rawGraph.nodes) {
+    if (n.type !== "OPEN_CONNECTOR") continue;
+    const { body } = cleanNodeName(n.name);
+    const realPkg = packageOf(n.id);
+    const fallbackDialect =
+      (realPkg && dialectInfo.dialectByPackage?.[realPkg]) ||
+      dialectInfo.defaultDialect;
+    const rec = classifyExternalReceptorSpec(
+      {
+        name: n.name,
+        label: body,
+        rawLabel: body,
+        entityType: n.entityType,
+        patternId: n.patternId,
+        metadata: n.metadata,
+        evidence: n.evidence,
+      },
+      fallbackDialect,
+    );
+    if (!rec) continue;
+    if (shimmedNodeIds.has(n.id)) {
+      if (!nonShimmedReceptorIds.has(rec.receptorId) && !receptorShimLabelByRealId.has(rec.receptorId)) {
+        receptorShimLabelByRealId.set(
+          rec.receptorId,
+          shimLabelByNodeId.get(n.id) ?? "Custom adapter",
+        );
+      }
+    } else {
+      nonShimmedReceptorIds.add(rec.receptorId);
+      receptorShimLabelByRealId.delete(rec.receptorId);
+    }
+  }
+
   // 4. Anonymize nodes and build `hydrationMap`
   const anonymizedNodes: StructuralNode[] = rawGraph.nodes.map((n) => {
     const { prefix, body } = cleanNodeName(n.name);
@@ -656,6 +755,15 @@ export function anonymizeGraphForCloudLayout(
       ...(mergedPortValves ? { portValves: mergedPortValves } : {}),
       ...(portMismatchCount > 0 ? { portMismatchCount } : {}),
       ...(nodeOvs ? { overlays: nodeOvs } : {}),
+      ...(shimmedNodeIds.has(n.id)
+        ? {
+            isShimmed: true,
+            shimLabel: shimLabelByNodeId.get(n.id) ?? "Custom adapter",
+          }
+        : {}),
+      ...(shimmedBadgeTargetsBySourceId.has(n.id)
+        ? { shimmedBadgeTargets: shimmedBadgeTargetsBySourceId.get(n.id) }
+        : {}),
     });
 
     // Anonymize evidence filePaths (preserving framework folder tokens & extensions) and strip snippets
@@ -687,6 +795,7 @@ export function anonymizeGraphForCloudLayout(
     const anonMetadata: Record<string, any> = {};
     if (n.metadata) {
       if (n.metadata.flowRole) anonMetadata.flowRole = n.metadata.flowRole;
+      if (n.metadata.source === "USER_SHIM") anonMetadata.source = "USER_SHIM";
       if (typeof n.metadata.isImportedInRepo === "boolean") {
         anonMetadata.isImportedInRepo = n.metadata.isImportedInRepo;
       }
@@ -724,21 +833,27 @@ export function anonymizeGraphForCloudLayout(
       }
     }
 
+    const { evidence: _rawNodeEv, metadata: _rawNodeMeta, ...nodeRest } = n;
     return {
-      ...n,
+      ...nodeRest,
       name: pseudoName,
-      ...(anonEvidence ? { evidence: anonEvidence } : {}),
+      evidence: anonEvidence ?? { filePath: "f_anon.ts" },
       ...(Object.keys(anonMetadata).length > 0 ? { metadata: anonMetadata } : {}),
     };
   });
 
-  // 5. Anonymize edges (including unresolved call edge names & evidence)
+  // 5. Anonymize edges (including resolved/unresolved call edge names, helper tags & evidence)
   const anonymizedEdges: StructuralEdge[] = rawGraph.edges.map((e) => {
     const ev = Array.isArray(e.evidence) ? e.evidence[0] : e.evidence;
     const lineNumber = typeof ev?.lineNumber === "number" ? ev.lineNumber : undefined;
-    let anonEdgeName = e.name;
+    let anonEdgeName = e.entityType ? `Edge: ${e.entityType}` : "call";
 
-    if (!e.targetId && e.name) {
+    if (e.targetId && e.name) {
+      const pairKey = `${e.sourceId}::${e.targetId}`;
+      if (!realEdgeNameByPair.has(pairKey)) {
+        realEdgeNameByPair.set(pairKey, e.name);
+      }
+    } else if (!e.targetId && e.name) {
       const rawCall = e.name.replace(/^Call:\s*/i, "").trim();
       const pseudoCall = `call_${shortHash(`unres:${e.sourceId}:${rawCall}`).slice(0, 8)}`;
       anonEdgeName = `Call: ${pseudoCall}`;
@@ -766,8 +881,11 @@ export function anonymizeGraphForCloudLayout(
 
     const anonEdgeMeta: Record<string, any> = {};
     if (e.metadata) {
+      if (e.metadata.source === "USER_SHIM") anonEdgeMeta.source = "USER_SHIM";
       if (e.metadata.shapeKey) anonEdgeMeta.shapeKey = e.metadata.shapeKey;
-      if (e.metadata.viaHelper) anonEdgeMeta.viaHelper = e.metadata.viaHelper;
+      if (typeof e.metadata.viaHelper === "string" && e.metadata.viaHelper.trim()) {
+        anonEdgeMeta.viaHelper = `call_${shortHash(`unres:${e.sourceId}:${e.metadata.viaHelper.trim()}`).slice(0, 8)}`;
+      }
       if (e.metadata.unresolvedReason) {
         anonEdgeMeta.unresolvedReason = e.metadata.unresolvedReason;
       }
@@ -896,11 +1014,13 @@ export function anonymizeGraphForCloudLayout(
     request: {
       schemaVersion: "1.0",
       graph: {
-        ...rawGraph,
+        extractorVersion: rawGraph.extractorVersion ?? "1.0",
+        analyzedAt: rawGraph.analyzedAt ?? "1970-01-01T00:00:00.000Z",
+        ...((rawGraph as any).version ? { version: (rawGraph as any).version } : {}),
         repoId: `repo_${shortHash((rawGraph as any).repoId || "local").slice(0, 8)}`,
         nodes: anonymizedNodes,
         edges: anonymizedEdges,
-      } as RepresentationGraph,
+      } as unknown as RepresentationGraph,
       ...(anonymizedDiffDelta ? { diffDelta: anonymizedDiffDelta } : {}),
       ...(anonymizedRulesConfig ? { rulesConfig: anonymizedRulesConfig } : {}),
       ...(anonymizedOverlays && anonymizedOverlays.length > 0
@@ -909,11 +1029,13 @@ export function anonymizeGraphForCloudLayout(
     },
     hydrationMap: {
       nodesById,
+      receptorShimLabelByRealId,
       realPkgByPseudoPkg,
       pseudoPkgByRealPkg,
       realDisplayNameByRealPkg,
       realBadgeByPseudoBadge,
       realReceptorIdByPseudoId,
+      realEdgeNameByPair,
       realUnresolvedByKey,
     },
   };
@@ -1000,12 +1122,11 @@ export function rehydrateCloudLayout(
     let realRawLabel = node.rawLabel;
     if (node.entityType === "EXTERNAL_SYSTEM") {
       realLabel = realPkg ?? node.label;
+      realRawLabel = realLabel;
     } else if (entry) {
       const baseDisplay = entry.humanLabel ?? entry.cleanLabel;
       realLabel = `${baseDisplay}${realToSuffix}`;
-      if (entry.humanLabel) {
-        realRawLabel = entry.cleanLabel;
-      }
+      realRawLabel = entry.cleanLabel;
     }
 
     const rehydratedMicroNodes = node.microNodes?.map((m) => {
@@ -1020,8 +1141,9 @@ export function rehydrateCloudLayout(
             ? `${mRealPkg}::${m.originalId}::${mParsed.rowSuffix}`
             : m.id,
         label: mEntry ? (mEntry.humanLabel ?? mEntry.cleanLabel) : m.label,
-        ...(mEntry?.humanLabel ? { rawLabel: mEntry.cleanLabel } : {}),
+        ...(mEntry ? { rawLabel: mEntry.cleanLabel } : {}),
         ...(mEntry?.parentLabel ? { parentLabel: mEntry.parentLabel } : {}),
+        ...(mEntry?.isShimmed ? { isShimmed: true } : {}),
       };
     });
 
@@ -1035,8 +1157,9 @@ export function rehydrateCloudLayout(
       return {
         ...fn,
         label: fEntry ? (fEntry.humanLabel ?? fEntry.cleanLabel) : fn.label,
-        ...(fEntry?.humanLabel ? { rawLabel: fEntry.cleanLabel } : {}),
+        ...(fEntry ? { rawLabel: fEntry.cleanLabel } : {}),
         ...(fEntry?.parentLabel ? { parentLabel: fEntry.parentLabel } : {}),
+        ...(fEntry?.isShimmed ? { isShimmed: true } : {}),
         ...(fEv?.filePath ? { filePath: fEv.filePath } : {}),
         ...(typeof fEv?.lineNumber === "number"
           ? { lineNumber: fEv.lineNumber }
@@ -1070,6 +1193,27 @@ export function rehydrateCloudLayout(
       };
     });
 
+    const rehydratedBadges = (node.badges ?? []).map((b) =>
+      rehydrateBadgeString(b, hydrationMap),
+    );
+    const rehydratedShimmedBadges = entry?.shimmedBadgeTargets
+      ? rehydratedBadges.filter((rb) => {
+          const baseRb = rb.replace(/\s+(?:\+ADDED|~MOD|-REM)$/, "");
+          return entry.shimmedBadgeTargets!.includes(baseRb);
+        })
+      : node.shimmedBadges;
+
+    const realReceptorId =
+      hydrationMap.realReceptorIdByPseudoId.get(parsed.originalId) ??
+      parsed.originalId;
+    const isNodeShimmed = Boolean(entry?.isShimmed || node.isShimmed);
+    const rehydratedShimLabel = isNodeShimmed
+      ? entry?.shimLabel ??
+        hydrationMap.receptorShimLabelByRealId?.get(realReceptorId) ??
+        node.shimLabel ??
+        "Custom adapter"
+      : undefined;
+
     return {
       ...node,
       id: mapLayoutNodeId(node.id),
@@ -1085,9 +1229,16 @@ export function rehydrateCloudLayout(
         ? { portMismatchCount: entry.portMismatchCount }
         : {}),
       ...(entry?.overlays ? { overlays: entry.overlays } : {}),
-      badges: (node.badges ?? []).map((b) =>
-        rehydrateBadgeString(b, hydrationMap),
-      ),
+      ...(isNodeShimmed
+        ? {
+            isShimmed: true,
+            ...(rehydratedShimLabel ? { shimLabel: rehydratedShimLabel } : {}),
+          }
+        : {}),
+      ...(rehydratedShimmedBadges && rehydratedShimmedBadges.length > 0
+        ? { shimmedBadges: rehydratedShimmedBadges }
+        : {}),
+      badges: rehydratedBadges,
       ...(rehydratedMicroNodes ? { microNodes: rehydratedMicroNodes } : {}),
       ...(rehydratedFolded ? { foldedFunctions: rehydratedFolded } : {}),
       ...(rehydratedUnresolved ? { unresolvedCalls: rehydratedUnresolved } : {}),
@@ -1103,11 +1254,16 @@ export function rehydrateCloudLayout(
   const rehydratedEdges: LayoutEdge[] = layout.edges.map((e) => {
     const sourceId = mapLayoutNodeId(e.sourceId);
     const targetId = mapLayoutNodeId(e.targetId);
+    const srcOrig = extractBaseOriginalIdFromLayoutNodeId(e.sourceId).originalId.split("@")[0];
+    const tgtOrig = extractBaseOriginalIdFromLayoutNodeId(e.targetId).originalId.split("@")[0];
+    const realEdgeName =
+      hydrationMap.realEdgeNameByPair?.get(`${srcOrig}::${tgtOrig}`) ?? e.name;
     return {
       ...e,
       id: `${sourceId}→${targetId}`,
       sourceId,
       targetId,
+      ...(realEdgeName ? { name: realEdgeName } : {}),
     };
   });
 
@@ -1223,8 +1379,27 @@ export interface RequestCloudLayoutOptions {
   apiKey?: string;
   /** Force calling the remote Cloud Layout Worker even inside the master monorepo (`--remote`). */
   remote?: boolean;
-  /** Request timeout in milliseconds (default: 15000ms). */
+  /** Request timeout in milliseconds (defaults to dynamic 30s–90s scaling by graph size). */
   timeoutMs?: number;
+}
+
+/**
+ * Computes the dynamic Cloud Layout Worker timeout (`30s`–`90s`) when an explicit
+ * `timeoutMs` is not supplied, preventing premature `15s` aborts on 2,000–3,000+ node monorepos.
+ */
+export function computeCloudLayoutTimeoutMs(
+  nodeCount: number,
+  explicitTimeoutMs?: number,
+): number {
+  if (
+    typeof explicitTimeoutMs === "number" &&
+    Number.isFinite(explicitTimeoutMs) &&
+    explicitTimeoutMs > 0
+  ) {
+    return explicitTimeoutMs;
+  }
+  const safeNodeCount = Math.max(0, nodeCount);
+  return Math.max(30_000, Math.min(90_000, 20_000 + safeNodeCount * 15));
 }
 
 export async function requestStatelessCloudLayout(
@@ -1270,11 +1445,12 @@ export async function requestStatelessCloudLayout(
   }
 
   const baseUrl = explicitUrl || DEFAULT_CLOUD_API_URL;
-  const controller = new AbortController();
-  const timeout = setTimeout(
-    () => controller.abort(),
-    options.timeoutMs ?? 15_000,
+  const effectiveTimeoutMs = computeCloudLayoutTimeoutMs(
+    rawGraph.nodes.length,
+    options.timeoutMs,
   );
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), effectiveTimeoutMs);
 
   try {
     const headers: Record<string, string> = {
@@ -1310,7 +1486,12 @@ export async function requestStatelessCloudLayout(
           code === "UND_ERR_SOCKET" ||
           /ECONNRESET|socket|fetch failed/i.test(String(err?.message ?? ""));
         if (!isTransientSocketReset || attempt === 2 || controller.signal.aborted) {
-          throw err;
+          const wrapped = new Error(
+            `Unable to reach cloud layout worker (${baseUrl}): ${err?.message || "network error"}`,
+          ) as Error & { code?: string; upstreamUrl?: string };
+          wrapped.code = "CLOUD_UNREACHABLE";
+          wrapped.upstreamUrl = baseUrl;
+          throw wrapped;
         }
         await new Promise((r) => setTimeout(r, 60 * (attempt + 1)));
       }
@@ -1321,9 +1502,22 @@ export async function requestStatelessCloudLayout(
 
     if (!res.ok) {
       const errText = await res.text().catch(() => "");
-      throw new Error(
-        `Cloud layout worker returned HTTP ${res.status}: ${errText || res.statusText}`,
-      );
+      const rayId = res.headers.get("cf-ray")?.trim() || undefined;
+      const isCf1102 = /\b1102\b/.test(errText);
+      const raySuffix = rayId ? ` (cf-ray: ${rayId})` : "";
+      const err = new Error(
+        `Cloud layout worker returned HTTP ${res.status}: ${errText || res.statusText}${raySuffix}`,
+      ) as Error & {
+        code?: string;
+        upstreamStatus?: number;
+        rayId?: string;
+        upstreamUrl?: string;
+      };
+      err.code = isCf1102 ? "CLOUD_WORKER_1102" : "CLOUD_WORKER_ERROR";
+      err.upstreamStatus = res.status;
+      err.rayId = rayId;
+      err.upstreamUrl = baseUrl;
+      throw err;
     }
 
     const response = (await res.json()) as StatelessLayoutResponse;

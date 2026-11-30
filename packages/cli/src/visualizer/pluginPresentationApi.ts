@@ -32,8 +32,8 @@ import {
   type PluginToolDescriptorSummary,
   type PluginsOverview,
   type PresentationStatus,
-} from "@chomp/core";
-import type { EntityOverlayItem } from "./types.js";
+  type EntityOverlayItem,
+} from "@getchomp/core";
 
 export interface PluginMeta {
   name: string;
@@ -132,11 +132,16 @@ export function overlaysForStructureFingerprint(
 ): EntityOverlayItem[] {
   if (rulesUseOverlays) return split.layout;
   const pluginKeys = new Set(split.plugin.map((o) => `${o.entityId}\u0000${o.layer}\u0000${o.source}\u0000${o.environment}`));
-  return split.layout.filter(
-    (o) =>
+  return split.layout.filter((o) => {
+    if (o.layer === "L1_PORTS") {
+      const diags = (o.payload as any)?.diagnostics;
+      return Array.isArray(diags) && diags.length > 0;
+    }
+    return (
       isStructuralOverlay(o) ||
       !pluginKeys.has(`${o.entityId}\u0000${o.layer}\u0000${o.source}\u0000${o.environment}`)
-  );
+    );
+  });
 }
 
 function sha(parts: unknown[]): string {
@@ -345,12 +350,20 @@ export function buildPluginsOverview(params: {
         (issueCount > 0
           ? `${issueCount} open finding(s) across ${packages.length} package(s)`
           : allUnknown
-            ? (summaries[0]?.headline ?? `Un-enriched across ${packages.length} package(s)`)
+            ? (summaries[0]?.headline ?? `Needs run across ${packages.length} package(s)`)
             : mergedViews.length > 0
-              ? `${mergedViews.length} lens(es) across ${packages.length} package(s)`
+              ? `${mergedViews.length} view(s) across ${packages.length} package(s)`
               : `Active across ${packages.length} package(s)`);
+      const headerIndicator: PluginPresentationSummary["headerIndicator"] =
+        summaries.some((s) => s.headerIndicator === "count")
+          ? "count"
+          : summaries.some((s) => s.headerIndicator === "status") &&
+              summaries.every((s) => !s.headerIndicator || s.headerIndicator === "status")
+            ? "status"
+            : undefined;
       summary = {
         ...(status ? { status } : {}),
+        ...(headerIndicator ? { headerIndicator } : {}),
         badge,
         issueCount,
         headline,

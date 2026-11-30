@@ -1,5 +1,6 @@
 import { Command } from "commander";
-import { CORE_EXTRACTOR_VERSION, analyzeTarget } from "@chomp/core";
+import { CORE_EXTRACTOR_VERSION, analyzeTarget } from "@getchomp/core";
+import { execSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -30,6 +31,8 @@ import {
   ensureGitExcludeHasChomp,
   getChompMasterRoot,
   installGlobalChompShims,
+  isChompMasterMonorepo,
+  resolveGlobalChompBinary,
   setActiveChompTarget,
 } from "../utils/masterContext.js";
 import { runAnalyze } from "./analyze.js";
@@ -38,11 +41,11 @@ import { startUiServer } from "./ui.js";
 export const HARNESS_TEXT =
   `
 # --- BEGIN CHOMP HARNESS ---
-You are operating in a Chomp-enabled workspace. DO NOT use grep, find, or blind file-reading to understand the system architecture. You must use Map-First Navigation and Query-Scoped Active Views:
-1. Resolve target node IDs with chomp_get_nodes (using search_term / packageName) BEFORE reading source files. When the user is asking an architectural question, querying how a flow works, or requesting a visual walkthrough, IMMEDIATELY call chomp_create_view (passing viewLevel: "system" | "package") to highlight the active subsystem in the UI and share the returned one-click viewUrl markdown link in your response. Do NOT call chomp_create_view on routine coding or implementation prompts.
-2. Use chomp_get_blast_radius (with create_view: false during coding tasks, or create_view: true when answering impact questions) BEFORE editing any contract or class to inspect upstream callers, downstream dependencies, and Port Valve schemas, and use chomp_get_edges to trace execution paths.
-3. Use chomp_audit_health, chomp_find_redundancies, and chomp_check_boundaries to diagnose unresolved call hotspots, pass-through middlemen, duplicate sequences, and boundary violations. Use chomp_get_conventions to align code or chomp.config.json#conventions to paved-road AST conventions, and chomp_local_shims for runtime/DI L1_SHIMS bridges.
-4. Use chomp_get_diff to verify the architectural blast radius of your code changes BEFORE you finish your task. Code is ephemeral; the Graph is the truth. Read the graph first.
+You are working in a Chomp-enabled workspace. Use the live codebase map first instead of guessing structure with grep or blind file scans:
+1. Resolve target node IDs BEFORE reading source files by batching terms into a single chomp_get_nodes call using search_terms: [...] (or file_paths: [...] / packageName) instead of firing many single-term lookups. For frontend CSS, Tailwind, or React UI edits, call chomp_audit_design_system in parallel during initial discovery. Only call chomp_create_view (viewLevel: "system" | "package") when the user asks an architectural question or queries how a flow works—do NOT call chomp_create_view on coding prompts. Use chomp_manage_stories when asked to create or update curated Guided Flow playlists (chomp.stories.json).
+2. Call chomp_get_blast_radius (create_view: false) BEFORE modifying a function, class, or route to check upstream callers, downstream dependencies, and input/output types, and use chomp_get_edges to trace call paths.
+3. Align new code with canonical workspace boundaries and shared packages (use chomp_get_conventions when unsure, and chomp_local_shims to add Bridges for dynamic or dependency-injected calls).
+4. After finishing edits, call chomp_get_diff ONCE as your unified post-edit gate (it evaluates both architecturalGate—new pass-through middlemen, duplicate flows/symbols, upward boundary violations, and cycles—and designSystemGate when a design-system baseline exists). If gateStatus is "PASS", STOP IMMEDIATELY—do NOT call chomp_check_boundaries, chomp_find_redundancies, or chomp_diff_design_system separately. Only call those drill-down tools (with only_new: true) when chomp_get_diff reports "WARN" and you need details to fix a newly introduced regression; never chase pre-existing advisories.
 # --- END CHOMP HARNESS ---
 `.trim() + "\n";
 
@@ -57,7 +60,7 @@ elif command -v chomp >/dev/null 2>&1; then
 elif command -v pnpm >/dev/null 2>&1 && grep -q '"chomp":' package.json 2>/dev/null; then
   pnpm chomp analyze . --quiet >/dev/null 2>&1 || true
 else
-  npx --no-install chomp analyze . --quiet >/dev/null 2>&1 || true
+  npx --no-install @getchomp/cli analyze . --quiet >/dev/null 2>&1 || true
 fi
 # --- END CHOMP HOOK ---
 `.trim() + "\n";
@@ -189,11 +192,14 @@ export const KIRO_AUTO_APPROVE_TOOLS = [
   "chomp_get_edges",
   "chomp_get_diff",
   "chomp_create_view",
-  "chomp_visualizer_audit",
+  "chomp_manage_stories",
   "chomp_audit_health",
   "chomp_find_redundancies",
   "chomp_check_boundaries",
   "chomp_get_blast_radius",
+  "chomp_get_conventions",
+  "chomp_audit_design_system",
+  "chomp_diff_design_system",
 ] as const;
 
 export const KIRO_STEALTH_EXCLUDE_ENTRIES = [
@@ -223,18 +229,17 @@ export function detectAgentIntegrations(
   const agentsMd = resolve(repoRoot, "AGENTS.md");
   const windsurfRules = resolve(repoRoot, ".windsurfrules");
   const kiroDir = resolve(repoRoot, ".kiro");
-  const agyMcpConfig = resolve(
-    homedir(),
-    ".gemini",
-    "antigravity",
-    "mcp_config.json",
-  );
+  const agyWorkspaceDir = resolve(repoRoot, ".agents");
+  const agyWorkspaceMcp = resolve(agyWorkspaceDir, "mcp_config.json");
 
   const cursorDetected = existsSync(cursorDir) || existsSync(cursorRules);
   const claudeDetected = existsSync(claudeMd) || existsSync(claudeMcp);
   const agyDetected =
     existsSync(agentsMd) ||
-    existsSync(resolve(homedir(), ".gemini", "antigravity"));
+    existsSync(agyWorkspaceDir) ||
+    existsSync(resolve(homedir(), ".gemini", "antigravity")) ||
+    existsSync(resolve(homedir(), ".gemini", "antigravity-cli")) ||
+    existsSync(resolve(homedir(), ".gemini", "config"));
   const windsurfDetected = existsSync(windsurfRules);
   const kiroDetected =
     existsSync(kiroDir) ||
@@ -275,13 +280,11 @@ export function detectAgentIntegrations(
     },
     {
       id: "antigravity",
-      label: "Antigravity / AGENTS.md",
-      hint: "AGENTS.md + mcp_config.json",
+      label: "Antigravity (`agy` CLI & IDE)",
+      hint: ".agents/mcp_config.json + AGENTS.md",
       detected: agyDetected || !anyDetected,
       ruleFile: "AGENTS.md",
-      mcpConfigPath: existsSync(dirname(agyMcpConfig))
-        ? agyMcpConfig
-        : undefined,
+      mcpConfigPath: agyWorkspaceMcp,
     },
     {
       id: "windsurf",
@@ -297,24 +300,23 @@ function buildChompMcpServerEntry(
   repoRoot: string,
   options?: { kiro?: boolean },
 ): Record<string, unknown> {
-  const localMcpDist = resolve(repoRoot, "packages/mcp/dist/index.js");
-  const globalChompBin = resolve(homedir(), ".local", "bin", "chomp");
   const masterRoot = getChompMasterRoot();
-  const masterTsx = resolve(masterRoot, "packages/db/node_modules/.bin/tsx");
+  const inMasterMonorepo = isChompMasterMonorepo(masterRoot);
+  const globalChompBin = resolveGlobalChompBinary();
+  const masterTsx = [
+    resolve(masterRoot, "packages/db/node_modules/.bin/tsx"),
+    resolve(masterRoot, "packages/cli/node_modules/.bin/tsx"),
+    resolve(masterRoot, "node_modules/.bin/tsx"),
+  ].find((p) => existsSync(p));
   const masterCliEntry = resolve(masterRoot, "packages/cli/src/index.ts");
 
   let baseEntry: { command: string; args: string[] };
-  if (existsSync(localMcpDist)) {
-    baseEntry = {
-      command: "node",
-      args: [localMcpDist, repoRoot],
-    };
-  } else if (existsSync(globalChompBin)) {
+  if (globalChompBin) {
     baseEntry = {
       command: globalChompBin,
       args: ["mcp", repoRoot],
     };
-  } else if (existsSync(masterTsx) && existsSync(masterCliEntry)) {
+  } else if (inMasterMonorepo && masterTsx && existsSync(masterCliEntry)) {
     baseEntry = {
       command: masterTsx,
       args: [masterCliEntry, "mcp", repoRoot],
@@ -322,7 +324,7 @@ function buildChompMcpServerEntry(
   } else {
     baseEntry = {
       command: "npx",
-      args: ["-y", "@chomp/cli", "mcp", repoRoot],
+      args: ["-y", "@getchomp/cli", "mcp", repoRoot],
     };
   }
 
@@ -458,22 +460,22 @@ export function installKiroIntegration(
     [
       "---",
       'name: "chomp"',
-      'displayName: "Chomp Software Representation"',
-      'description: "Deterministic AST structural graph, blast-radius analysis, active walkthrough views, and architectural health intelligence for AI coding agents."',
-      'keywords: ["architecture", "ast", "blast-radius", "graph", "mcp", "representation"]',
+      'displayName: "Chomp Codebase Map"',
+      'description: "The live map of your codebase — blast-radius impact, Spotlight views, design system checks, and architectural health tools for AI coding agents."',
+      'keywords: ["architecture", "codebase-map", "blast-radius", "design-system", "mcp"]',
       "---",
       "",
-      "# Chomp Software Representation Power",
+      "# Chomp Codebase Map Power",
       "",
-      "Provides deterministic structural representation tools (`chomp-server`) for Map-First Navigation, Pre-Edit Blast Radius checks, Query-Scoped Active Views, and Post-Edit Verification.",
+      "Provides deterministic codebase map tools (`chomp-server`) for map-first navigation, pre-edit blast radius checks, Spotlight views, design system audits, and post-edit verification.",
       "",
       "## Core Workflow",
       "",
-      "1. **Map-First Navigation:** Call `chomp_get_nodes` (`search_term` / `packageName`) and `chomp_get_edges` before reading files.",
-      "2. **Pre-Edit Blast Radius:** Call `chomp_get_blast_radius` (`create_view: false` during coding tasks) before modifying contracts or classes.",
-      "3. **Query-Scoped Active Views:** Call `chomp_create_view` only when answering architectural questions or walkthrough requests.",
-      "4. **Health & Boundaries:** Call `chomp_audit_health`, `chomp_find_redundancies`, and `chomp_check_boundaries` to surface structural hotspots.",
-      "5. **Post-Edit Verification:** Call `chomp_get_diff` before completing code changes to verify structural blast radius.",
+      "1. **Map-First Navigation:** Batch lookups into a single `chomp_get_nodes` call (`search_terms: [...]` / `file_paths: [...]` / `packageName`) and trace flows with `chomp_get_edges` before reading files.",
+      "2. **Pre-Edit Impact:** Call `chomp_get_blast_radius` (`create_view: false` during coding tasks) before modifying functions, classes, or routes.",
+      "3. **Spotlight Views & Guided Flows:** Call `chomp_create_view` only when answering architectural questions, and `chomp_manage_stories` when curating or updating Guided Flow playlists (`chomp.stories.json`).",
+      "4. **Health, Boundaries & Design System:** Call `chomp_audit_design_system` upfront for frontend work, and `chomp_get_conventions` / `chomp_local_shims` when aligning dynamic patterns.",
+      "5. **Unified Post-Edit Gate:** Call `chomp_get_diff` ONCE after edits. If `gateStatus` is `'PASS'`, stop immediately—only call `chomp_check_boundaries`, `chomp_find_redundancies`, or `chomp_diff_design_system` (`only_new: true`) when `chomp_get_diff` reports `'WARN'`.",
     ].join("\n") + "\n";
   writeFileSync(powerMdPath, powerMd, "utf8");
   writeFileSync(
@@ -723,6 +725,40 @@ export async function runInitWizard(
           }
         }
 
+        // 3b. Global CLI Installation (when invoked via `npx @getchomp/cli init` without global `chomp`)
+        if (!isChompMasterMonorepo() && !resolveGlobalChompBinary()) {
+          printStepDivider();
+          const shouldInstallGlobal = isInteractive
+            ? await confirmPrompt(
+                "Install 'chomp' CLI globally?",
+                true,
+                "Installs @getchomp/cli globally (npm install -g @getchomp/cli) so 'chomp ui', git hooks, and MCP start instantly in any repo while keeping project state inside .chomp/.",
+              )
+            : false;
+
+          if (shouldInstallGlobal) {
+            if (isDryRun) {
+              console.log(
+                `  ${ansi.cyan("○")} ${ansi.dim("[Sandbox]")} Would run ${ansi.cyan("npm install -g @getchomp/cli")} so ${ansi.bold("chomp")} is available globally`,
+              );
+            } else {
+              try {
+                console.log(
+                  `  ${ansi.cyan("⬇")} Installing ${ansi.bold("@getchomp/cli")} globally...`,
+                );
+                execSync("npm install -g @getchomp/cli", { stdio: "inherit" });
+                console.log(
+                  `  ${ansi.green("✓")} Installed ${ansi.bold("chomp")} globally (${ansi.cyan(resolveGlobalChompBinary() ?? "chomp")})`,
+                );
+              } catch {
+                console.log(
+                  `  ${ansi.yellow("⚠")} Global install skipped — falling back to ${ansi.cyan("npx -y @getchomp/cli")} for MCP and git hooks.`,
+                );
+              }
+            }
+          }
+        }
+
         // 4. AI Agent & MCP Server Configuration
         printStepDivider();
         const integrations = detectAgentIntegrations(targetPath);
@@ -781,6 +817,9 @@ export async function runInitWizard(
             );
           }
           if (agent.mcpConfigPath && (!isStealth || agent.id === "antigravity")) {
+            if (isStealth && agent.id === "antigravity") {
+              ensureGitExcludeHasChomp(targetPath, [".agents/mcp_config.json"]);
+            }
             if (upsertMcpServerConfig(agent.mcpConfigPath, targetPath)) {
               console.log(
                 `  ${ansi.green("✓")} Connected ${ansi.bold("chomp-server")} MCP in ${ansi.cyan(agent.mcpConfigPath)}`,
@@ -819,7 +858,7 @@ export async function runInitWizard(
           await runAnalyze(targetPath);
           const ctx = setActiveChompTarget(targetPath);
           console.log(
-            `  ${ansi.green("✓")} Master Tether active: ${ansi.bold(ctx.activeRepoId)} (${ansi.cyan(ctx.activeRepoPath)}) — MCP & Visualizer locked onto this repo`,
+            `  ${ansi.green("✓")} Active repo connected: ${ansi.bold(ctx.activeRepoId)} (${ansi.cyan(ctx.activeRepoPath)}) — MCP & Chomp Map set to this repo`,
           );
         }
 
@@ -829,18 +868,18 @@ export async function runInitWizard(
             : `  ${ansi.green("🎉")} ${ansi.bold("Chomp is ready!")} ${ansi.dim("Run 'chomp uninstall' anytime to remove Chomp files and hooks.")}`,
         );
 
-        // 6. Offer to Launch the Visualizer
+        // 6. Offer to Launch Chomp Map
         if (options.ui !== false && isInteractive) {
           printStepDivider();
           const launchNow = await confirmPrompt(
-            "Open the Visualizer now?",
+            "Open Chomp Map now?",
             true,
-            `Starts the local server at http://localhost:${options.port ?? "5555"} and opens your graph in the browser.`,
+            `Starts the local server at http://localhost:${options.port ?? "5555"} and opens your codebase map in the browser.`,
           );
           if (launchNow) {
             if (isDryRun) {
               console.log(
-                `  ${ansi.cyan("○")} ${ansi.dim("[Sandbox]")} Would open the Visualizer at ${ansi.cyan(`http://localhost:${options.port ?? "5555"}`)}`,
+                `  ${ansi.cyan("○")} ${ansi.dim("[Sandbox]")} Would open Chomp Map at ${ansi.cyan(`http://localhost:${options.port ?? "5555"}`)}`,
               );
             } else {
               await startUiServer(targetPath, {
@@ -857,11 +896,11 @@ export function registerInitCommand(program: Command) {
   program
     .command("init [path]")
     .description(
-      "Guided 60-second installer: configure packages, git hooks, AI agent MCP harness, and launch the Visualizer.",
+      "Guided 60-second installer: configure packages, git hooks, AI agent MCP harness, and launch Chomp Map.",
     )
     .option("-y, --yes", "Accept recommended defaults without interactive prompts", false)
-    .option("--no-ui", "Do not prompt or launch the Chomp Visualizer after setup")
-    .option("-p, --port <number>", "Port for the Chomp Visualizer server", "5555")
+    .option("--no-ui", "Do not prompt or launch Chomp Map after setup")
+    .option("-p, --port <number>", "Port for the local Chomp Map server", "5555")
     .option("--logo", "Preview the Chomp Unicode terminal banner and exit", false)
     .option(
       "--stealth",

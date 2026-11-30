@@ -156,6 +156,9 @@ export function lengthCategoryOfTokenName(name: string): LengthCategory | null {
   if (/font|text|type|leading|tracking|line-?height/.test(n)) return "type";
   if (/radius|round/.test(n)) return "radius";
   if (/shadow/.test(n)) return "shadow";
+  if (/(?:^|[-_])(?:geom|geometry|canvas|grid|col|row|node|edge|macro|station|board)(?:[-_]|$)/.test(n)) {
+    return null;
+  }
   if (/space|spacing|gap|size|width|height|pad|margin|inset|gutter/.test(n)) return "space";
   return null;
 }

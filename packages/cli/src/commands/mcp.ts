@@ -1,5 +1,5 @@
 import { Command } from "commander";
-import { runMcpServer } from "@chomp/mcp";
+import { runMcpServer } from "@getchomp/mcp";
 import { resolve } from "node:path";
 
 export function registerMcpCommand(program: Command): void {

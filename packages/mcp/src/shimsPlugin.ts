@@ -39,21 +39,23 @@ import {
   type RepresentationGraph,
   type ShimmedEdgeOverlayEntry,
   type StructuralNode,
-} from "@chomp/core";
+} from "@getchomp/core";
 import type {
   ChompStorage,
   EntityOverlayInput,
   OverlayInputDependency,
-} from "@chomp/db";
+} from "@getchomp/db";
 import {
   buildOverlayEvidence,
   computeFileOverlayHash,
+  getChompPlugin,
   loadPluginSettings,
   resolveRepoName,
   runChompPlugin,
   type ChompPlugin,
   type ChompPluginContext,
 } from "./pluginRunner.js";
+import { packageMatchesFilter } from "./intelligence.js";
 
 export const LOCAL_SHIMS_PLUGIN_NAME = "local-shims" as const;
 export const LOCAL_SHIMS_FILE_REL = ".chomp/plugins/local-shims/shims.json" as const;
@@ -91,6 +93,8 @@ export interface LocalGraphShimInput {
   entityType?: string;
   /** Optional custom relationship display name. */
   edgeName?: string;
+  /** Short adapter label shown in the station card header strip (`[PAT-VIS-37]`, e.g. `Billing OpenAPI`). */
+  label?: string;
   /** Human/agent rationale explaining why this runtime/dynamic link exists. */
   rationale?: string;
   /** Defaults to `true`. Set `false` to temporarily disable a shim without deleting it. */
@@ -227,6 +231,7 @@ function normalizeShimEntry(
       ? { entityType: raw.entityType.trim() }
       : {}),
     ...(typeof raw.edgeName === "string" && raw.edgeName.trim() ? { edgeName: raw.edgeName.trim() } : {}),
+    ...(typeof raw.label === "string" && raw.label.trim() ? { label: raw.label.trim() } : {}),
     ...(typeof raw.rationale === "string" && raw.rationale.trim()
       ? { rationale: raw.rationale.trim() }
       : {}),
@@ -500,6 +505,23 @@ export function evaluateShimsAgainstGraph(
       (targetNode.type === "OPEN_CONNECTOR"
         ? `Call: ${targetNode.name}`
         : `Call: ${stripNodePrefix(targetNode.name)}()`);
+    const rawCallForLabel = shim.callName
+      ? normalizeCallToken(shim.callName)
+      : matchedEdges[0]?.name
+        ? normalizeCallToken(matchedEdges[0].name)
+        : "";
+    const derivedShimLabel =
+      shim.label?.trim() ||
+      (rawCallForLabel.includes(".")
+        ? rawCallForLabel.slice(0, rawCallForLabel.lastIndexOf(".")).trim()
+        : "") ||
+      "Custom adapter";
+    if (syntheticConnector) {
+      syntheticConnector.metadata = {
+        ...(syntheticConnector.metadata ?? {}),
+        shimLabel: derivedShimLabel,
+      };
+    }
 
     const edgeEntry: ShimmedEdgeOverlayEntry = {
       shimId: shim.id,
@@ -508,6 +530,7 @@ export function evaluateShimsAgainstGraph(
       name: edgeName,
       entityType,
       ...(matchedEdges.length > 0 ? { resolvedEdgeIds: matchedEdges.map((e) => e.id) } : {}),
+      shimLabel: derivedShimLabel,
       ...(shim.rationale ? { rationale: shim.rationale } : {}),
       evidence: chosenEdgeEv,
     };
@@ -541,8 +564,9 @@ function computeActionableUnresolvedMap(
 }
 
 /**
- * Collects all unhandled call sites eligible for custom links (`KNOWABLE_GAP` + `DYNAMIC_BOUNDARY`),
- * matching `chomp_local_shims` (`action: "suggest"`).
+ * Collects unhandled patterns and unresolved external package/spec calls eligible for custom adapters.
+ * Deliberately excludes normal `DYNAMIC_BOUNDARY` parameter/local callbacks so custom adapters remain
+ * a rare escape hatch rather than flagging routine dynamic TypeScript code.
  */
 function computeShimmableUnresolvedMap(
   graph: RepresentationGraph,
@@ -567,8 +591,19 @@ function computeShimmableUnresolvedMap(
     if (edge.targetId || !edge.sourceId) continue;
     if ((edge.scope ?? "USER") !== "USER" || edge.metadata?.crossScopeFiltered) continue;
     if (!edge.entityType || !CONNECTIVITY_TARGET_TYPES.has(edge.entityType)) continue;
-    const cls = classifyCallEdgeResolution(edge);
-    if (cls === "PLATFORM_PRIMITIVE" || cls === "RESOLVED") continue;
+    const importSpec =
+      typeof edge.metadata?.importSpecifier === "string" ? edge.metadata.importSpecifier.trim() : "";
+    const isExternalImportSpec =
+      Boolean(importSpec) &&
+      !importSpec.startsWith(".") &&
+      !importSpec.startsWith("/") &&
+      !importSpec.startsWith("#") &&
+      !importSpec.startsWith("node:");
+    const isExternalUnhandled =
+      edge.metadata?.unresolvedReason === "external-package" ||
+      (isExternalImportSpec && classifyCallEdgeResolution(edge) === "KNOWABLE_GAP");
+    if (!isExternalUnhandled) continue;
+
     const clean = normalizeCallToken(edge.name);
     if (!clean) continue;
     const shapeKey = typeof edge.metadata?.shapeKey === "string" ? edge.metadata.shapeKey : undefined;
@@ -586,18 +621,18 @@ function computeShimmableUnresolvedMap(
   return combined;
 }
 
-const CUSTOM_LINKS_HUD_DESCRIPTION =
-  "Bridges runtime connections static code analysis can't prove—like DI containers, event buses, dynamic callbacks, and external APIs—and unlocks end-to-end flow tracing and full blast radius.";
+const CUSTOM_ADAPTERS_HUD_DESCRIPTION =
+  "Bridges unresolved calls and external APIs onto the map.";
 
 function humanizeUnhandledPattern(shapeKey?: string): string {
   const sk = shapeKey ?? "";
   if (sk.includes("ElementAccessExpression")) return "Dynamic key lookup";
-  if (sk.includes("/Param/")) return "Callback or injected param";
-  if (sk.includes("/Import/")) return "Imported registry / DI call";
-  if (sk.includes("/This/")) return "Dynamic class member call";
-  if (sk.includes("/CallResult/") || sk.includes("/AwaitResult/")) return "Factory or async return call";
-  if (sk.includes("/LocalVar/")) return "Runtime variable dispatch";
-  return "Dynamic runtime call";
+  if (sk.includes("/Param/")) return "Callback parameter";
+  if (sk.includes("/Import/")) return "Imported registry or package call";
+  if (sk.includes("/This/")) return "Class member call";
+  if (sk.includes("/CallResult/") || sk.includes("/AwaitResult/")) return "Factory return call";
+  if (sk.includes("/LocalVar/")) return "Variable dispatch";
+  return "Unresolved call pattern";
 }
 
 function summarizeUnhandledPatternItems(
@@ -616,53 +651,49 @@ function summarizeUnhandledPatternItems(
     .map(([label, count]) => ({ label, value: count }));
 }
 
-function formatCustomLinksHeadline(
+function formatCustomAdaptersHeadline(
   activeCount: number,
   unhandledCount: number,
   brokenCount: number,
 ): string {
   if (brokenCount > 0) {
-    return `${brokenCount} broken link${brokenCount === 1 ? "" : "s"}${
-      unhandledCount > 0 ? ` · ${unhandledCount} unhandled call${unhandledCount === 1 ? "" : "s"}` : ""
+    return `${brokenCount} broken bridge${brokenCount === 1 ? "" : "s"}${
+      unhandledCount > 0 ? ` · ${unhandledCount} unresolved` : ""
     }`;
   }
   if (activeCount > 0 && unhandledCount > 0) {
-    return `${activeCount} custom link${activeCount === 1 ? "" : "s"} active · ${unhandledCount} unhandled call${unhandledCount === 1 ? "" : "s"}`;
+    return `${activeCount} active · ${unhandledCount} unresolved`;
   }
   if (activeCount > 0) {
-    return `${activeCount} custom link${activeCount === 1 ? "" : "s"} active`;
+    return `${activeCount} bridge${activeCount === 1 ? "" : "s"} active`;
   }
   if (unhandledCount > 0) {
-    return `No custom links yet · ${unhandledCount} unhandled call${unhandledCount === 1 ? "" : "s"}`;
+    return `${unhandledCount} unresolved pattern${unhandledCount === 1 ? "" : "s"}`;
   }
-  return "No custom links configured";
+  return "No unresolved patterns";
 }
 
 function buildShimPromptAction(
   pkgLabel: string,
   unresolvedCount: number,
   brokenCount: number,
-): { label: string; text: string; hint: string } {
+): { label: string; text: string; hint: string } | undefined {
   const scopeClause = pkgLabel ? ` for package "${pkgLabel}"` : "";
   if (brokenCount > 0) {
     return {
       label: "Copy repair prompt",
-      text: `Use \`chomp_local_shims\` (action: "status")${scopeClause} to inspect the ${brokenCount} unmatched link(s) in \`${LOCAL_SHIMS_FILE_REL}\`, update stale source/target IDs via \`chomp_get_nodes\`, and verify with \`chomp_get_diff\`.`,
-      hint: "Ask your agent to fix stale source or target IDs in shims.json.",
+      text: `Use \`chomp_local_shims\` (action: "status")${scopeClause} to inspect the ${brokenCount} broken bridge(s) in \`${LOCAL_SHIMS_FILE_REL}\`, update stale source/target IDs via \`chomp_get_nodes\`, and verify with \`chomp_get_diff\`.`,
+      hint: "Fix broken source or target IDs in shims.json.",
     };
   }
   if (unresolvedCount > 0) {
     return {
       label: "Copy agent prompt",
-      text: `Use \`chomp_local_shims\` (action: "suggest"${pkgLabel ? `, packageName: "${pkgLabel}"` : ""}) to inspect ${unresolvedCount} unhandled call(s)${scopeClause}, add \`chomp.config.json#conventions\` rules for repeatable syntax or upsert custom links via \`chomp_local_shims\` (action: "upsert"), and verify with \`chomp_get_diff\`.`,
-      hint: "Prompt your agent to connect these unhandled calls and unlock complete flows.",
+      text: `Use \`chomp_local_shims\` (action: "suggest"${pkgLabel ? `, packageName: "${pkgLabel}"` : ""}) to inspect ${unresolvedCount} unresolved pattern(s)${scopeClause}, add \`chomp.config.json#conventions\` rules for repeatable syntax or upsert bridges via \`chomp_local_shims\` (action: "upsert"), and verify with \`chomp_get_diff\`.`,
+      hint: "Bridge unresolved patterns or external APIs.",
     };
   }
-  return {
-    label: "Copy agent prompt",
-    text: `Use \`chomp_local_shims\` (action: "suggest"${pkgLabel ? `, packageName: "${pkgLabel}"` : ""}) to check for unlinked runtime, event-bus, or DI calls${scopeClause}, or use \`chomp_local_shims\` (action: "upsert") to declare custom links in \`${LOCAL_SHIMS_FILE_REL}\`.`,
-    hint: "All static calls are wired. Copy to add manual event-bus, DI, or external API links.",
-  };
+  return undefined;
 }
 
 function buildNodeShimPresentation(
@@ -680,8 +711,8 @@ function buildNodeShimPresentation(
         cells: {
           target: stripNodePrefix(rec.targetNode.name),
           type: rec.edgeEntry.entityType,
-          resolvedCall: rec.shim.callName ?? (rec.resolvedEdgeIds.length > 0 ? `${rec.resolvedEdgeIds.length} call(s)` : "Direct shim"),
-          rationale: rec.shim.rationale ?? "User-defined local shim",
+          resolvedCall: rec.shim.callName ?? (rec.resolvedEdgeIds.length > 0 ? `${rec.resolvedEdgeIds.length} call(s)` : "Direct bridge"),
+          rationale: rec.shim.rationale ?? "Custom bridge",
         },
         tone: "good",
         entityId: rec.targetNode.id,
@@ -700,7 +731,7 @@ function buildNodeShimPresentation(
     });
     sections.push({
       id: "outbound-shims",
-      title: "Outbound shimmed links",
+      title: "Outbound bridges",
       badge: { text: String(outbound.length), tone: "good" },
       priority: 10,
       blocks: [
@@ -708,9 +739,9 @@ function buildNodeShimPresentation(
           kind: "table",
           columns: [
             { id: "target", label: "Target" },
-            { id: "type", label: "Edge", mono: true },
+            { id: "type", label: "Connection", mono: true },
             { id: "resolvedCall", label: "Call site", mono: true },
-            { id: "rationale", label: "Rationale" },
+            { id: "rationale", label: "Note" },
           ],
           rows,
         },
@@ -729,7 +760,7 @@ function buildNodeShimPresentation(
     }));
     sections.push({
       id: "inbound-shims",
-      title: "Inbound shimmed callers",
+      title: "Inbound bridges",
       badge: { text: String(inbound.length), tone: "info" },
       priority: 20,
       blocks: [{ kind: "list", items }],
@@ -739,7 +770,7 @@ function buildNodeShimPresentation(
   if (remainingCalls.length > 0) {
     sections.push({
       id: "remaining-unresolved",
-      title: "Remaining unresolved calls",
+      title: "Unresolved patterns",
       badge: { text: String(remainingCalls.length), tone: "warn" },
       priority: 30,
       blocks: [
@@ -772,13 +803,18 @@ function buildNodeShimPresentation(
     summary: {
       status: remainingCalls.length > 0 ? "warn" : "ok",
       badge: {
-        text: `${totalActive} shim${totalActive === 1 ? "" : "s"}`,
+        text:
+          totalActive > 0
+            ? `${totalActive} active`
+            : `${remainingCalls.length} unresolved`,
         tone: remainingCalls.length > 0 ? "warn" : "good",
       },
       headline:
         outbound.length > 0
-          ? `${outbound.length} outbound shimmed link(s)${remainingCalls.length > 0 ? ` · ${remainingCalls.length} unresolved call(s) remaining` : ""}`
-          : `${inbound.length} inbound shimmed caller(s) for ${stripNodePrefix(node.name)}`,
+          ? `${outbound.length} outbound bridge${outbound.length === 1 ? "" : "s"}${remainingCalls.length > 0 ? ` · ${remainingCalls.length} unresolved` : ""}`
+          : inbound.length > 0
+            ? `${inbound.length} inbound bridge${inbound.length === 1 ? "" : "s"}`
+            : `${remainingCalls.length} unresolved pattern${remainingCalls.length === 1 ? "" : "s"}`,
       issueCount: remainingCalls.length,
     },
     sections,
@@ -787,11 +823,11 @@ function buildNodeShimPresentation(
 
 export const localShimsPlugin: ChompPlugin = {
   name: LOCAL_SHIMS_PLUGIN_NAME,
-  displayName: "Custom links",
+  displayName: "Bridges",
   version: "1.0.0",
   order: 10,
   layer: SHIM_OVERLAY_LAYER,
-  description: CUSTOM_LINKS_HUD_DESCRIPTION,
+  description: CUSTOM_ADAPTERS_HUD_DESCRIPTION,
   accepts: (filePath: string) =>
     filePath === LOCAL_SHIMS_FILE_REL ||
     filePath === LEGACY_LOCAL_SHIMS_FILE_REL ||
@@ -840,6 +876,7 @@ export const localShimsPlugin: ChompPlugin = {
           .filter((c): c is StructuralNode => Boolean(c)),
       },
     }));
+    const rawShimmableByNode = computeShimmableUnresolvedMap(ctx.graph, rawUnresolvedByNode);
     const projectedGraph = applyShimOverlaysToGraph(ctx.graph, provisionalOverlays, { enabled: true });
     const postUnresolvedByNode = computeActionableUnresolvedMap(projectedGraph);
     const postShimmableByNode = computeShimmableUnresolvedMap(projectedGraph, postUnresolvedByNode);
@@ -848,6 +885,7 @@ export const localShimsPlugin: ChompPlugin = {
     const touchedNodeIds = new Set<string>([
       ...outboundByNodeId.keys(),
       ...inboundByNodeId.keys(),
+      ...postUnresolvedByNode.keys(),
     ]);
     const nodeById = new Map(ctx.graph.nodes.map((n) => [n.id, n]));
 
@@ -893,7 +931,7 @@ export const localShimsPlugin: ChompPlugin = {
       0,
     );
     const totalRepoBroken = unmatched.length + parseErrors.length;
-    const repoHeadline = formatCustomLinksHeadline(
+    const repoHeadline = formatCustomAdaptersHeadline(
       resolved.length,
       totalShimmableRepoGaps,
       totalRepoBroken,
@@ -933,7 +971,7 @@ export const localShimsPlugin: ChompPlugin = {
 
       const resolvedGapCount = Math.max(0, rawGapCount - remainingGapCount);
       const brokenCount = pkgUnmatched.length + parseErrors.length;
-      const issueCount = brokenCount + remainingGapCount;
+      const issueCount = brokenCount + shimmableCount;
       const unhandledPatternItems = summarizeUnhandledPatternItems(shimmableNodes);
 
       let status: "ok" | "warn" | "unknown" = "ok";
@@ -950,15 +988,15 @@ export const localShimsPlugin: ChompPlugin = {
         badgeTone = "good";
       } else if (pkgResolved.length > 0 && shimmableCount > 0) {
         status = "warn";
-        badgeText = `${pkgResolved.length} active · ${shimmableCount} unhandled`;
+        badgeText = `${pkgResolved.length} active · ${shimmableCount} unresolved`;
         badgeTone = "warn";
       } else if (shimmableCount > 0) {
         status = "warn";
-        badgeText = `${shimmableCount} unhandled`;
+        badgeText = `${shimmableCount} unresolved`;
         badgeTone = "warn";
       }
 
-      const headline = formatCustomLinksHeadline(
+      const headline = formatCustomAdaptersHeadline(
         pkgResolved.length,
         shimmableCount,
         brokenCount,
@@ -970,16 +1008,16 @@ export const localShimsPlugin: ChompPlugin = {
         const annotations: Record<string, string> = {};
         for (const rec of pkgResolved) {
           if (!highlightIds.includes(rec.sourceNode.id)) highlightIds.push(rec.sourceNode.id);
-          if (!rec.syntheticConnector && !highlightIds.includes(rec.targetNode.id)) {
+          if (!highlightIds.includes(rec.targetNode.id)) {
             highlightIds.push(rec.targetNode.id);
           }
           annotations[rec.sourceNode.id] =
-            `Linked -> ${stripNodePrefix(rec.targetNode.name)}${rec.shim.rationale ? `: ${rec.shim.rationale}` : ""}`;
+            `Bridged -> ${stripNodePrefix(rec.targetNode.name)}${rec.shim.rationale ? `: ${rec.shim.rationale}` : ""}`;
         }
         views.push({
           id: "active-shimmed-links",
-          title: "Active custom links",
-          description: `Stations connected via ${LOCAL_SHIMS_FILE_REL} in ${pkgLabel}`,
+          title: "Active bridges",
+          description: `Nodes connected via ${LOCAL_SHIMS_FILE_REL} in ${pkgLabel}`,
           badge: { text: String(pkgResolved.length), tone: "good" },
           highlightNodeIds: highlightIds,
           viewLevel: "package",
@@ -992,16 +1030,16 @@ export const localShimsPlugin: ChompPlugin = {
       if (hotspotNodes.length > 0 && showHotspotLens) {
         const annotations: Record<string, string> = {};
         for (const h of hotspotNodes.slice(0, 40)) {
-          annotations[h.node.id] = `${h.calls.length} unhandled call(s): ${h.calls
+          annotations[h.node.id] = `${h.calls.length} unresolved pattern(s): ${h.calls
             .slice(0, 3)
             .map((c) => c.name)
             .join(", ")}`;
         }
         views.push({
           id: "unresolved-call-hotspots",
-          title: "Unhandled call hotspots",
-          description: `Stations in ${pkgLabel} with dynamic or unlinked runtime calls`,
-          badge: { text: String(remainingGapCount), tone: "warn" },
+          title: "Unresolved patterns",
+          description: `Nodes in ${pkgLabel} with unresolved call patterns`,
+          badge: { text: String(shimmableCount), tone: "warn" },
           highlightNodeIds: hotspotNodes.slice(0, 40).map((h) => h.node.id),
           viewLevel: "package",
           packageName: pkgKey,
@@ -1013,7 +1051,7 @@ export const localShimsPlugin: ChompPlugin = {
       const sections: PresentationSection[] = [
         {
           id: "shims-overview",
-          title: "Custom links summary",
+          title: "Bridges",
           priority: 10,
           blocks: [
             {
@@ -1021,51 +1059,44 @@ export const localShimsPlugin: ChompPlugin = {
               items: [
                 {
                   id: "active-shims",
-                  label: "Active links",
+                  label: "Active bridges",
                   value: pkgResolved.length,
                   unit: "count",
                   tone: pkgResolved.length > 0 ? "good" : "neutral",
-                  hint: "Validated custom links projecting L1_SHIMS edges onto this package.",
-                  emptyText: "No custom links configured for this package.",
+                  hint: "Bridges active in this package.",
+                  emptyText: "No bridges configured.",
                 },
                 {
                   id: "bridged-gaps",
-                  label: "Bridged gaps",
+                  label: "Bridged",
                   value: resolvedGapCount,
                   unit: "count",
                   tone: resolvedGapCount > 0 ? "good" : "neutral",
-                  hint: "Unhandled call sites connected by active custom links.",
-                  emptyText: "0 unhandled call sites bridged.",
+                  hint: "Unresolved patterns connected by a bridge.",
+                  emptyText: "None bridged.",
                 },
                 {
                   id: "open-gaps",
-                  label: "Unhandled calls",
-                  value: remainingGapCount,
+                  label: "Unresolved",
+                  value: shimmableCount,
                   unit: "count",
-                  tone: remainingGapCount > 0 ? "warn" : "good",
-                  hint: "Unhandled runtime or dynamic calls remaining in this package.",
-                  emptyText: "No unhandled calls remain.",
+                  tone: shimmableCount > 0 ? "warn" : "good",
+                  hint: "Unresolved patterns or external APIs in this package.",
+                  emptyText: "No unresolved patterns.",
                 },
-                {
-                  id: "broken-shims",
-                  label: "Broken links",
-                  value: brokenCount,
-                  unit: "count",
-                  tone: brokenCount > 0 ? "bad" : "good",
-                  hint: "Custom links whose source or target no longer matches a graph entity.",
-                  emptyText: "All configured links match valid entities.",
-                },
+                ...(brokenCount > 0
+                  ? [
+                      {
+                        id: "broken-shims",
+                        label: "Broken",
+                        value: brokenCount,
+                        unit: "count" as const,
+                        tone: "bad" as const,
+                        hint: "Bridges whose source or target no longer exists.",
+                      },
+                    ]
+                  : []),
               ],
-            },
-            {
-              kind: "text",
-              text:
-                pkgResolved.length === 0 && brokenCount === 0
-                  ? remainingGapCount > 0
-                    ? `No custom links configured yet—${remainingGapCount} dynamic or runtime call${remainingGapCount === 1 ? "" : "s"} in this package can be wired via chomp_local_shims to complete story flows and blast radius.`
-                    : "No custom links configured for this package. Use Custom links when DI containers, event buses, dynamic callbacks, or external APIs hide runtime connections from static AST parsing."
-                  : headline,
-              tone: brokenCount > 0 ? "warn" : pkgResolved.length === 0 ? "muted" : "neutral",
             },
           ],
         },
@@ -1075,7 +1106,7 @@ export const localShimsPlugin: ChompPlugin = {
         const { items: cappedRows, totalCount } = capForPresentation(pkgResolved, 50);
         sections.push({
           id: "active-shims-table",
-          title: "Active custom links",
+          title: "Active bridges",
           badge: { text: String(pkgResolved.length), tone: "good" },
           priority: 20,
           blocks: [
@@ -1084,7 +1115,7 @@ export const localShimsPlugin: ChompPlugin = {
               columns: [
                 { id: "source", label: "Source" },
                 { id: "target", label: "Target" },
-                { id: "type", label: "Edge", mono: true },
+                { id: "type", label: "Connection", mono: true },
                 { id: "origin", label: "Origin", mono: true },
               ],
               rows: cappedRows.map((rec) => ({
@@ -1115,7 +1146,7 @@ export const localShimsPlugin: ChompPlugin = {
         ];
         sections.push({
           id: "broken-shims-list",
-          title: "Unmatched / broken shims",
+          title: "Broken bridges",
           badge: { text: String(brokenCount), tone: "warn" },
           priority: 25,
           blocks: [{ kind: "list", items }],
@@ -1126,16 +1157,16 @@ export const localShimsPlugin: ChompPlugin = {
         const { items: cappedHotspots, totalCount } = capForPresentation(hotspotNodes, 30);
         sections.push({
           id: "unresolved-hotspots-table",
-          title: "Unresolved call hotspots",
-          badge: { text: String(remainingGapCount), tone: "warn" },
+          title: "Unresolved patterns",
+          badge: { text: String(shimmableCount), tone: "warn" },
           priority: 30,
           blocks: [
             {
               kind: "table",
               columns: [
-                { id: "contract", label: "Contract" },
-                { id: "gaps", label: "Gaps", align: "right" },
-                { id: "examples", label: "Unresolved calls", mono: true },
+                { id: "contract", label: "Node" },
+                { id: "gaps", label: "Count", align: "right" },
+                { id: "examples", label: "Calls", mono: true },
               ],
               rows: cappedHotspots.map((h) => {
                 const ev = primaryEvidence(h.node.evidence);
@@ -1169,19 +1200,21 @@ export const localShimsPlugin: ChompPlugin = {
         });
       }
 
+      const pkgPrompt = buildShimPromptAction(pkgLabel, shimmableCount, brokenCount);
       const pkgPresentation: PluginPresentation = {
         version: PLUGIN_PRESENTATION_VERSION,
         summary: {
           status,
+          headerIndicator: shimmableCount > 0 || brokenCount > 0 ? "count" : "status",
           badge: { text: badgeText, tone: badgeTone },
           headline,
           repoHeadline,
-          description: CUSTOM_LINKS_HUD_DESCRIPTION,
+          description: CUSTOM_ADAPTERS_HUD_DESCRIPTION,
           issueCount,
           metrics: [
             {
               id: "active-shims",
-              label: "Active links",
+              label: "Active",
               value: pkgResolved.length,
               unit: "count",
               tone: pkgResolved.length > 0 ? "good" : "neutral",
@@ -1195,16 +1228,16 @@ export const localShimsPlugin: ChompPlugin = {
             },
             {
               id: "open-gaps",
-              label: "Unhandled",
-              value: remainingGapCount,
+              label: "Unresolved",
+              value: shimmableCount,
               unit: "count",
-              tone: remainingGapCount > 0 ? "warn" : "good",
+              tone: shimmableCount > 0 ? "warn" : "good",
             },
           ],
           ...(unhandledPatternItems.length > 0 ? { items: unhandledPatternItems } : {}),
           ...(views.length > 0 ? { views } : {}),
-          prompt: buildShimPromptAction(pkgLabel, remainingGapCount, brokenCount),
-          repoPrompt,
+          ...(pkgPrompt ? { prompt: pkgPrompt } : {}),
+          ...(repoPrompt ? { repoPrompt } : {}),
         },
         sections,
       };
@@ -1220,15 +1253,14 @@ export const localShimsPlugin: ChompPlugin = {
           packageKey: pkgKey,
           activeShimCount: pkgResolved.length,
           bridgedGapCount: resolvedGapCount,
-          remainingUnresolvedCount: remainingGapCount,
+          remainingUnresolvedCount: shimmableCount,
           brokenShimCount: brokenCount,
           [PLUGIN_PRESENTATION_PAYLOAD_KEY]: pkgPresentation,
         },
       });
     }
 
-    const totalRawGaps = [...rawUnresolvedByNode.values()].reduce((acc, l) => acc + l.length, 0);
-    const totalRemainingGaps = [...postUnresolvedByNode.values()].reduce((acc, l) => acc + l.length, 0);
+    const totalRawGaps = [...rawShimmableByNode.values()].reduce((acc, l) => acc + l.length, 0);
 
     return {
       overlays,
@@ -1238,8 +1270,8 @@ export const localShimsPlugin: ChompPlugin = {
         unmatchedShims: unmatched.length,
         parseErrors,
         rawUnresolvedCallCount: totalRawGaps,
-        bridgedCallCount: Math.max(0, totalRawGaps - totalRemainingGaps),
-        remainingUnresolvedCallCount: totalRemainingGaps,
+        bridgedCallCount: Math.max(0, totalRawGaps - totalShimmableRepoGaps),
+        remainingUnresolvedCallCount: totalShimmableRepoGaps,
       },
     };
   },
@@ -1262,6 +1294,8 @@ export interface ManageLocalShimsOptions {
   shimIds?: string[];
   clearAll?: boolean;
   packageName?: string;
+  /** Opt-in to inspect runtime parameter/local dynamic boundaries (`DYNAMIC_BOUNDARY`) in `suggest`. Default: `false`. */
+  includeDynamic?: boolean;
 }
 
 function readShimsManifestFile(repoPath: string): { path: string; manifest: LocalShimsManifest } {
@@ -1320,11 +1354,9 @@ export async function manageLocalShims(options: ManageLocalShimsOptions): Promis
   if (action === "suggest") {
     const owningDuByNodeId = buildOwningDuMap(options.graph.nodes);
     const unresolvedByNode = computeActionableUnresolvedMap(options.graph);
-    const pkgFilter = options.packageName?.trim().toLowerCase().replace(/^@[^/]+\//, "");
+    const pkgFilter = options.packageName?.trim();
+    const includeDynamic = options.includeDynamic === true;
 
-    // Augment actionable KNOWABLE_GAP calls with DYNAMIC_BOUNDARY / runtime-indirect calls
-    // (e.g. DI container parameter dispatch `container.chargeCard()`, dynamic registries,
-    // `ElementAccessExpression` dispatch) while still excluding standard JS/DOM/Node builtins.
     type SuggestCallItem = {
       name: string;
       shapeKey?: string;
@@ -1359,6 +1391,19 @@ export async function manageLocalShims(options: ManageLocalShimsOptions): Promis
       if (!edge.entityType || !CONNECTIVITY_TARGET_TYPES.has(edge.entityType)) continue;
       const cls = classifyCallEdgeResolution(edge);
       if (cls === "PLATFORM_PRIMITIVE" || cls === "RESOLVED") continue;
+      const importSpec =
+        typeof edge.metadata?.importSpecifier === "string" ? edge.metadata.importSpecifier.trim() : "";
+      const isExternalImportSpec =
+        Boolean(importSpec) &&
+        !importSpec.startsWith(".") &&
+        !importSpec.startsWith("/") &&
+        !importSpec.startsWith("#") &&
+        !importSpec.startsWith("node:");
+      const isExternalUnhandled =
+        edge.metadata?.unresolvedReason === "external-package" ||
+        (isExternalImportSpec && cls === "KNOWABLE_GAP");
+      if (!includeDynamic && !isExternalUnhandled) continue;
+
       const clean = normalizeCallToken(edge.name);
       if (!clean) continue;
       const shapeKey = typeof edge.metadata?.shapeKey === "string" ? edge.metadata.shapeKey : undefined;
@@ -1371,7 +1416,11 @@ export async function manageLocalShims(options: ManageLocalShimsOptions): Promis
         name: edge.entityType === "RENDERS" ? clean : `${clean}()`,
         ...(shapeKey ? { shapeKey } : {}),
         resolutionClass: cls,
-        reason: cls === "DYNAMIC_BOUNDARY" ? "dynamic-boundary" : "unresolved-target",
+        reason: isExternalUnhandled
+          ? "external-package"
+          : cls === "DYNAMIC_BOUNDARY"
+            ? "dynamic-boundary"
+            : "unresolved-target",
         ...(ev?.snippet ? { snippet: ev.snippet } : {}),
       });
       combinedByNode.set(edge.sourceId, list);
@@ -1390,14 +1439,11 @@ export async function manageLocalShims(options: ManageLocalShimsOptions): Promis
       if (!srcNode) continue;
       const du = owningDuByNodeId.get(nodeId);
       const pkgLabel = du ? stripNodePrefix(du.name) : undefined;
-      if (pkgFilter) {
-        const shortPkg = pkgLabel?.toLowerCase().replace(/^@[^/]+\//, "") ?? "";
-        if (shortPkg !== pkgFilter && pkgLabel?.toLowerCase() !== options.packageName?.trim().toLowerCase()) {
-          continue;
-        }
+      const srcEv = primaryEvidence(srcNode.evidence);
+      if (pkgFilter && !packageMatchesFilter(pkgLabel ?? "", srcEv?.filePath, pkgFilter)) {
+        continue;
       }
 
-      const srcEv = primaryEvidence(srcNode.evidence);
       for (const call of calls) {
         const cleanCall = normalizeCallToken(call.name);
         const leafToken = cleanCall.split(".").pop()?.toLowerCase() ?? cleanCall.toLowerCase();
@@ -1531,14 +1577,17 @@ export async function manageLocalShims(options: ManageLocalShimsOptions): Promis
     }
     const updatedList = [...byId.values()];
     const writtenPath = writeShimsManifestFile(repoPath, updatedList);
-    const pluginRun = await runChompPlugin(localShimsPlugin, {
-      repoPath,
-      repoId,
-      repoName,
-      storage: options.storage,
-      graph: options.graph,
-      persist: Boolean(options.storage),
-    });
+    const pluginRun = await runChompPlugin(
+      getChompPlugin(LOCAL_SHIMS_PLUGIN_NAME) ?? localShimsPlugin,
+      {
+        repoPath,
+        repoId,
+        repoName,
+        storage: options.storage,
+        graph: options.graph,
+        persist: Boolean(options.storage),
+      }
+    );
 
     return {
       action: "upsert",
@@ -1563,14 +1612,17 @@ export async function manageLocalShims(options: ManageLocalShimsOptions): Promis
       : manifest.shims.filter((s) => !idsToRemove.has(deriveShimId(s)));
     writeShimsManifestFile(repoPath, remaining);
 
-    const pluginRun = await runChompPlugin(localShimsPlugin, {
-      repoPath,
-      repoId,
-      repoName,
-      storage: options.storage,
-      graph: options.graph,
-      persist: Boolean(options.storage),
-    });
+    const pluginRun = await runChompPlugin(
+      getChompPlugin(LOCAL_SHIMS_PLUGIN_NAME) ?? localShimsPlugin,
+      {
+        repoPath,
+        repoId,
+        repoName,
+        storage: options.storage,
+        graph: options.graph,
+        persist: Boolean(options.storage),
+      }
+    );
 
     return {
       action: "remove",
@@ -1582,14 +1634,17 @@ export async function manageLocalShims(options: ManageLocalShimsOptions): Promis
   }
 
   if (action === "run") {
-    const pluginRun = await runChompPlugin(localShimsPlugin, {
-      repoPath,
-      repoId,
-      repoName,
-      storage: options.storage,
-      graph: options.graph,
-      persist: Boolean(options.storage),
-    });
+    const pluginRun = await runChompPlugin(
+      getChompPlugin(LOCAL_SHIMS_PLUGIN_NAME) ?? localShimsPlugin,
+      {
+        repoPath,
+        repoId,
+        repoName,
+        storage: options.storage,
+        graph: options.graph,
+        persist: Boolean(options.storage),
+      }
+    );
     return {
       action: "run",
       manifestPath: LOCAL_SHIMS_FILE_REL,

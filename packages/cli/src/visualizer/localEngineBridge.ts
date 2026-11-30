@@ -6,26 +6,25 @@
  * - Inside the private master monorepo (when `apps/cloud-layout-worker/src/pipeline-topo` exists on disk
  *   and `CHOMP_DISABLE_LOCAL_LAYOUT_ENGINE` is not set), dynamically loads the proprietary layout engine
  *   in-process with zero network calls and `tier: "master"` entitlement.
- * - In published `@chomp/cli` NPM installs, `apps/cloud-layout-worker` is absent from disk, so the CLI
+ * - In published `@getchomp/cli` NPM installs, `apps/cloud-layout-worker` is absent from disk, so the CLI
  *   defaults to `https://api.getchomp.dev` and `https://app.getchomp.dev?port=<port>`.
  */
 
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { GraphDelta, RepresentationGraph } from "@chomp/core";
-import { getChompMasterRoot } from "../utils/masterContext.js";
 import type {
-  StatelessLayoutRequest,
-  StatelessLayoutResponse,
-} from "./cloudLayoutClient.js";
-import type { ChompRulesConfig } from "./rulesConfig.js";
-import type {
+  ChompRulesConfig,
   EntityOverlayItem,
+  GraphDelta,
   LayoutData,
   LayoutNode,
+  RepresentationGraph,
+  StatelessLayoutRequest,
+  StatelessLayoutResponse,
   WorkingNode,
-} from "./types.js";
+} from "@getchomp/core";
+import { getChompMasterRoot } from "../utils/masterContext.js";
 
 export const DEFAULT_CLOUD_API_URL = "https://api.getchomp.dev";
 export const DEFAULT_HOSTED_UI_URL = "https://app.getchomp.dev";
@@ -76,15 +75,39 @@ export interface LocalMasterPipelineModule {
   ) => StatelessLayoutResponse;
 }
 
+function canImportTypeScriptAtRuntime(): boolean {
+  const metaUrl = typeof import.meta !== "undefined" ? import.meta.url : "";
+  if (metaUrl.endsWith(".ts")) return true;
+  if (
+    process.execArgv.some(
+      (arg) => arg.includes("tsx") || arg.includes("strip-types"),
+    )
+  ) {
+    return true;
+  }
+  const nodeOpts = process.env.NODE_OPTIONS ?? "";
+  if (nodeOpts.includes("tsx") || nodeOpts.includes("strip-types")) {
+    return true;
+  }
+  const major = Number(process.versions.node.split(".")[0] ?? "0");
+  return major >= 24;
+}
+
 function resolveLocalMasterEnginePath(): string | null {
   if (process.env.CHOMP_DISABLE_LOCAL_LAYOUT_ENGINE === "1") {
     return null;
   }
   const masterRoot = getChompMasterRoot();
-  const candidates = [
-    resolve(masterRoot, "apps/cloud-layout-worker/src/pipeline-topo/index.ts"),
-    resolve(masterRoot, "apps/cloud-layout-worker/src/pipeline-topo/index.js"),
-  ];
+  const candidates = canImportTypeScriptAtRuntime()
+    ? [
+        resolve(masterRoot, "apps/cloud-layout-worker/src/pipeline-topo/index.ts"),
+        resolve(masterRoot, "apps/cloud-layout-worker/src/pipeline-topo/index.js"),
+        resolve(masterRoot, "apps/cloud-layout-worker/dist/pipeline-topo/index.js"),
+      ]
+    : [
+        resolve(masterRoot, "apps/cloud-layout-worker/dist/pipeline-topo/index.js"),
+        resolve(masterRoot, "apps/cloud-layout-worker/src/pipeline-topo/index.js"),
+      ];
   for (const candidate of candidates) {
     if (existsSync(candidate)) {
       return candidate;

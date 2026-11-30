@@ -17,7 +17,13 @@ import { z } from "zod";
 import {
   ENRICH_NODES_PLUGIN_NAME,
   SEMANTIC_OVERLAY_LAYER,
+  SEMANTIC_PRODUCER_SOURCE,
+  SEMANTIC_SIDECAR_FILE_REL,
+  buildEnrichmentQueue,
+  buildEnrichmentStatus,
   enrichNodesPlugin,
+  mergeNodesIntoSemanticSidecar,
+  readSemanticSidecar,
 } from "../../enrichNodesPlugin.js";
 import { formatEnrichNodesSummary } from "../../intelligence.js";
 import { defineChompPlugin } from "../../pluginRunner.js";
@@ -29,19 +35,33 @@ export const enrichNodesPluginModule = defineChompPlugin({
   settingsSchema: [
     {
       key: "flagStaleDrift",
-      label: "Flag bodyHash drift as stale",
-      description:
-        "Mark semantic enrichments as Stale when a contract's AST bodyHash changes after enrichment.",
+      label: "Flag stale summaries",
+      description: "Warn when code changes after a summary was generated.",
       kind: "boolean",
       defaultValue: true,
     },
     {
       key: "hideHudWhenEnriched",
       label: "Hide HUD row when complete",
-      description:
-        "Hide Enrich nodes in the compact HUD once all nodes are enriched and fresh (remains visible in Package Inspector & Settings).",
+      description: "Hide Summaries in the HUD when all nodes are summarized.",
       kind: "boolean",
       defaultValue: false,
+    },
+    {
+      key: "persistSidecar",
+      label: "Sync semantic sidecar",
+      description:
+        "Save semantic labels to .chomp/plugins/enrich-nodes/semantic.json so enrichments survive database rebuilds.",
+      kind: "boolean",
+      defaultValue: true,
+    },
+    {
+      key: "includeExportedTypes",
+      label: "Include exported types",
+      description:
+        "Count TypeScript interfaces and type aliases in enrichment coverage and priority queue targets.",
+      kind: "boolean",
+      defaultValue: true,
     },
   ],
   formatCliSummary: (res, ansi) => {
@@ -49,7 +69,7 @@ export const enrichNodesPluginModule = defineChompPlugin({
     if (typeof s.totalContracts !== "number") return [];
     const pct = s.coveragePct === null || s.coveragePct === undefined ? "N/A" : `${s.coveragePct}%`;
     return [
-      `${ansi.dim("Semantic:")}      ${ansi.bold(pct)} enriched (${s.enrichedContracts ?? 0}/${s.totalContracts} contracts)  ·  ${
+      `${ansi.dim("Summaries:")}     ${ansi.bold(pct)} summarized (${s.enrichedContracts ?? 0}/${s.totalContracts} nodes)  ·  ${
         (s.staleContracts ?? 0) === 0
           ? ansi.green("0 stale")
           : ansi.yellow(`${s.staleContracts} stale`)
@@ -60,8 +80,55 @@ export const enrichNodesPluginModule = defineChompPlugin({
     {
       name: "chomp_enrich_nodes",
       description:
-        "NODE ENRICHMENT PLUGIN (`L1_SEMANTIC`, [PAT-DB-03], [PAT-DB-05], [PAT-VIS-36]): Updates node overlays in the `entity_overlays` database table (domains, human labels, summaries, rationale, or extensible multi-layer/plugin overlays across `L1_PORTS`, `L1_SEMANTIC`, `L1_DESIGN_SYSTEM`, `L2_RUNTIME`, `L3_INFRA`, and `PLUGIN:*`), refreshes the `enrich-nodes` Layer 1 presentation overlays in `.chomp/graph.db`, AND/OR creates classification & folding rules in `.chomp/rules.json` (middleware diamond badges, component 4-diamond badges, micro-nodes, or full station promotion).",
+        "SUMMARIES PLUGIN: Supports prioritized work-queue inspection (`action: 'queue'` with inline JSDoc & code context + existing domain taxonomy), coverage reporting (`action: 'status'`), sidecar persistence (`action: 'export' | 'import'`), Summaries presentation refresh (`action: 'refresh'`), AND batch node summaries/overlays + `.chomp/rules.json` classification rules (`action: 'upsert'`, default when `nodes`/`overlays`/`rules`/`defaults` are passed; supports `defer_refresh: true` during bulk runs).",
       inputSchema: {
+        action: z
+          .enum(["upsert", "queue", "status", "refresh", "export", "import"])
+          .optional()
+          .describe(
+            "Operation: 'queue' (prioritized unenriched/stale nodes with code context & domain taxonomy), 'status' (coverage & domain summary), 'upsert' (write nodes/overlays/rules), 'refresh' (recompute enrich-nodes presentation), 'export' (sync DB semantic overlays to semantic.json), or 'import' (hydrate from semantic.json)."
+          ),
+        packageName: z
+          .string()
+          .optional()
+          .describe("Optional package filter for 'queue' or 'status' (e.g., 'core', '@chomp/web')"),
+        package_name: z.string().optional().describe("Alias for packageName (snake_case)"),
+        status: z
+          .enum(["needs_enrichment", "unenriched", "stale", "all"])
+          .optional()
+          .describe("Target filter for action 'queue' (default: 'needs_enrichment')"),
+        includeTypes: z
+          .boolean()
+          .optional()
+          .describe("Whether to include EXPORTED_TYPE nodes in 'queue' (defaults to plugin setting includeExportedTypes)"),
+        include_types: z.boolean().optional().describe("Alias for includeTypes (snake_case)"),
+        limit: z
+          .number()
+          .optional()
+          .describe("Maximum queue items per page for action 'queue' (default: 40, max: 100)"),
+        cursor: z
+          .number()
+          .optional()
+          .describe("Zero-based pagination offset for action 'queue' (default: 0)"),
+        includeContext: z
+          .boolean()
+          .optional()
+          .describe("Include adjacent JSDoc summary and source code slice in action 'queue' (default: true)"),
+        include_context: z.boolean().optional().describe("Alias for includeContext (snake_case)"),
+        contextLines: z
+          .number()
+          .optional()
+          .describe("Number of source lines after node start line to include in 'queue' (default: 18, max: 60)"),
+        context_lines: z.number().optional().describe("Alias for contextLines (snake_case)"),
+        deferRefresh: z
+          .boolean()
+          .optional()
+          .describe("When true on 'upsert', skips recomputing package presentation overlays until a final 'refresh' call (faster & race-free for parallel/batched runs)"),
+        defer_refresh: z.boolean().optional().describe("Alias for deferRefresh (snake_case)"),
+        overwrite: z
+          .boolean()
+          .optional()
+          .describe("When true on action 'import', overwrites existing DB semantic overlays from semantic.json (default: false)"),
         nodes: z
           .array(
             z.object({
@@ -74,7 +141,7 @@ export const enrichNodesPluginModule = defineChompPlugin({
                 .enum(["middleware_badge", "component_badge", "micro_node", "station_node"])
                 .optional()
                 .describe(
-                  "Optional classification rule action for this node (`middleware_badge` = ◆ diamond badge, `component_badge` = ❖ 4-diamond badge, `micro_node` = ● micro-node, `station_node` = unroll as full station)"
+                  "Optional classification rule action for this node (`middleware_badge` = ◆ diamond badge, `component_badge` = ❖ 4-diamond badge, `micro_node` = ● internal helper, `station_node` = show as full node)"
                 ),
               badgeLabel: z
                 .string()
@@ -86,7 +153,7 @@ export const enrichNodesPluginModule = defineChompPlugin({
                 .enum(["fold_into_callers", "badge_on_node"])
                 .optional()
                 .describe(
-                  "`fold_into_callers` folds leaf guards/components into callers; `badge_on_node` attaches the badge directly onto the matched station"
+                  "`fold_into_callers` folds leaf guards/components into callers; `badge_on_node` attaches the badge directly onto the matched node"
                 ),
             })
           )
@@ -212,47 +279,303 @@ export const enrichNodesPluginModule = defineChompPlugin({
         createView: z.boolean().optional().describe("Alias for create_view (camelCase)"),
       },
       handler: async (args, ctx) => {
-        const layerCounts: Record<string, number> = {};
-        let rulesAddedOrUpdated = 0;
+        const hasWriteArgs =
+          Boolean(args.nodes && args.nodes.length > 0) ||
+          Boolean(args.overlays && args.overlays.length > 0) ||
+          Boolean(args.rules && args.rules.length > 0) ||
+          Boolean(args.defaults);
+        const action = args.action ?? (hasWriteArgs ? "upsert" : "refresh");
+        const pkgName = args.packageName ?? args.package_name;
 
-        if ((args.nodes && args.nodes.length > 0) || (args.overlays && args.overlays.length > 0)) {
+        const requireDbAndGraph = async () => {
           if (!existsSync(ctx.dbPath)) {
             throw new Error(`Chomp database not found at ${ctx.dbPath}.`);
           }
           const rawGraph = await ctx.loadRawGraph();
-          const bodyHashByNodeId = new Map<string, string | null>();
-          for (const n of rawGraph?.nodes ?? []) {
-            bodyHashByNodeId.set(
-              n.id,
-              typeof n.metadata?.bodyHash === "string" ? n.metadata.bodyHash : null
+          if (!rawGraph) {
+            throw new Error(
+              `Graph data for repository '${ctx.repoId}' not found in the database. Please run 'chomp analyze .' first.`
             );
           }
+          return rawGraph;
+        };
 
+        if (action === "status") {
+          const rawGraph = await requireDbAndGraph();
+          const existingOverlays = await ctx.withStorage((s) =>
+            s.getEntityOverlays(ctx.repoId, { layers: [SEMANTIC_OVERLAY_LAYER] })
+          );
+          return buildEnrichmentStatus({
+            graph: rawGraph,
+            existingOverlays,
+            repoPath: ctx.repoPath,
+            settings: ctx.settings,
+            packageName: pkgName,
+          });
+        }
+
+        if (action === "queue") {
+          const rawGraph = await requireDbAndGraph();
+          const existingOverlays = await ctx.withStorage((s) =>
+            s.getEntityOverlays(ctx.repoId, { layers: [SEMANTIC_OVERLAY_LAYER] })
+          );
+          return buildEnrichmentQueue({
+            graph: rawGraph,
+            existingOverlays,
+            repoPath: ctx.repoPath,
+            settings: ctx.settings,
+            packageName: pkgName,
+            status: args.status,
+            includeTypes: args.includeTypes ?? args.include_types,
+            limit: args.limit,
+            cursor: args.cursor,
+            includeContext: args.includeContext ?? args.include_context,
+            contextLines: args.contextLines ?? args.context_lines,
+          });
+        }
+
+        if (action === "export") {
+          await requireDbAndGraph();
+          const existingOverlays = await ctx.withStorage((s) =>
+            s.getEntityOverlays(ctx.repoId, { layers: [SEMANTIC_OVERLAY_LAYER] })
+          );
+          const dbUpdates: Array<{
+            nodeId: string;
+            domain?: string;
+            humanLabel?: string;
+            summary?: string;
+            rationale?: string;
+            bodyHash?: string | null;
+          }> = [];
+          for (const ov of existingOverlays) {
+            if (ov.source === ENRICH_NODES_PLUGIN_NAME) continue;
+            const p = ov.payload ?? {};
+            const domain =
+              typeof p.domain === "string" && p.domain.trim() ? p.domain.trim() : undefined;
+            const humanLabel =
+              typeof p.humanLabel === "string" && p.humanLabel.trim()
+                ? p.humanLabel.trim()
+                : undefined;
+            const summary =
+              typeof p.summary === "string" && p.summary.trim() ? p.summary.trim() : undefined;
+            const rationale =
+              typeof p.rationale === "string" && p.rationale.trim()
+                ? p.rationale.trim()
+                : undefined;
+            if (!domain && !humanLabel && !summary && !rationale) continue;
+            dbUpdates.push({
+              nodeId: ov.entityId,
+              ...(domain ? { domain } : {}),
+              ...(humanLabel ? { humanLabel } : {}),
+              ...(summary ? { summary } : {}),
+              ...(rationale ? { rationale } : {}),
+              bodyHash: ov.bodyHash ?? null,
+            });
+          }
+          const synced = mergeNodesIntoSemanticSidecar(ctx.repoPath, dbUpdates, existingOverlays);
+          return {
+            action: "export",
+            path: synced.path,
+            exportedCount: dbUpdates.length,
+            totalSidecarNodes: synced.totalNodes,
+            domains: synced.domains,
+          };
+        }
+
+        if (action === "import") {
+          const rawGraph = await requireDbAndGraph();
+          const sidecar = readSemanticSidecar(ctx.repoPath);
+          if (!sidecar) {
+            return {
+              action: "import",
+              path: SEMANTIC_SIDECAR_FILE_REL,
+              sidecarExists: false,
+              importedCount: 0,
+              skippedExistingCount: 0,
+              unknownNodeIds: [],
+            };
+          }
+          const nodeById = new Map(rawGraph.nodes.map((n) => [n.id, n]));
+          const existingOverlays = await ctx.withStorage((s) =>
+            s.getEntityOverlays(ctx.repoId, { layers: [SEMANTIC_OVERLAY_LAYER] })
+          );
+          const existingSemanticIds = new Set<string>();
+          for (const ov of existingOverlays) {
+            if (ov.source === ENRICH_NODES_PLUGIN_NAME) continue;
+            const p = ov.payload ?? {};
+            if (p.domain || p.humanLabel || p.summary || p.rationale) {
+              existingSemanticIds.add(ov.entityId);
+            }
+          }
+
+          const batch: any[] = [];
+          const unknownNodeIds: string[] = [];
+          let skippedExistingCount = 0;
+
+          for (const [nodeId, entry] of Object.entries(sidecar.nodes)) {
+            const node = nodeById.get(nodeId);
+            if (!node) {
+              unknownNodeIds.push(nodeId);
+              continue;
+            }
+            if (!args.overwrite && existingSemanticIds.has(nodeId)) {
+              skippedExistingCount++;
+              continue;
+            }
+            const currentBodyHash =
+              typeof node.metadata?.bodyHash === "string" ? node.metadata.bodyHash : null;
+            batch.push({
+              repositoryId: ctx.repoId,
+              entityId: nodeId,
+              layer: SEMANTIC_OVERLAY_LAYER,
+              source: SEMANTIC_PRODUCER_SOURCE,
+              environment: "default",
+              derivation: "AI_HYPOTHESIS",
+              ...(entry.bodyHash !== undefined
+                ? { bodyHash: entry.bodyHash }
+                : currentBodyHash
+                  ? { bodyHash: currentBodyHash }
+                  : {}),
+              payload: {
+                ...(entry.domain ? { domain: entry.domain } : {}),
+                ...(entry.humanLabel ? { humanLabel: entry.humanLabel } : {}),
+                ...(entry.summary ? { summary: entry.summary } : {}),
+                ...(entry.rationale ? { rationale: entry.rationale } : {}),
+              },
+              merge: true,
+            });
+          }
+
+          let refreshSummary: Record<string, any> = {};
+          await ctx.withStorage(async (storage) => {
+            if (batch.length > 0) {
+              await storage.upsertEntityOverlays(batch, { repositoryId: ctx.repoId });
+            }
+            const runRes = await ctx.runSelf({ storage, graph: rawGraph, persist: true });
+            refreshSummary = runRes.summary ?? {};
+          });
+          ctx.invalidateCache();
+
+          return {
+            action: "import",
+            path: SEMANTIC_SIDECAR_FILE_REL,
+            sidecarExists: true,
+            importedCount: batch.length,
+            skippedExistingCount,
+            unknownNodeIds,
+            remainingUnenriched: refreshSummary.unenrichedContracts ?? null,
+            remainingStale: refreshSummary.staleContracts ?? null,
+            coveragePct: refreshSummary.coveragePct ?? null,
+          };
+        }
+
+        if (action === "refresh") {
+          const rawGraph = existsSync(ctx.dbPath) ? await ctx.loadRawGraph() : null;
+          let refreshSummary: Record<string, any> = {};
+          if (existsSync(ctx.dbPath)) {
+            await ctx.withStorage(async (storage) => {
+              const runRes = await ctx.runSelf({
+                storage,
+                ...(rawGraph ? { graph: rawGraph } : {}),
+                persist: true,
+              });
+              refreshSummary = runRes.summary ?? {};
+            });
+            ctx.invalidateCache();
+          }
+          return {
+            action: "refresh",
+            summary: formatEnrichNodesSummary({}, 0),
+            ...refreshSummary,
+          };
+        }
+
+        // action === "upsert"
+        const layerCounts: Record<string, number> = {};
+        let rulesAddedOrUpdated = 0;
+        const unknownNodeIds: string[] = [];
+        const newDomains: string[] = [];
+        const deferRefresh = Boolean(args.deferRefresh ?? args.defer_refresh);
+        let sidecarSynced = false;
+        let refreshSummary: Record<string, any> | null = null;
+        const validNodesForRules: any[] = [];
+
+        if ((args.nodes && args.nodes.length > 0) || (args.overlays && args.overlays.length > 0)) {
+          const rawGraph = await requireDbAndGraph();
+          const nodeById = new Map((rawGraph.nodes ?? []).map((n) => [n.id, n]));
+          const knownEntityIds = new Set<string>([
+            ...(rawGraph.nodes ?? []).map((n) => n.id),
+            ...(rawGraph.edges ?? []).map((e) => e.id),
+          ]);
+
+          const needsSidecar = ctx.settings.persistSidecar !== false && (args.nodes?.length ?? 0) > 0;
           const batchOverlays: any[] = [];
+          const sidecarUpdates: Array<{
+            nodeId: string;
+            domain?: string;
+            humanLabel?: string;
+            summary?: string;
+            rationale?: string;
+            bodyHash?: string | null;
+          }> = [];
+          const submittedDomains: string[] = [];
+
           for (const node of args.nodes ?? []) {
+            const targetNode = nodeById.get(node.nodeId);
+            if (!targetNode) {
+              if (!unknownNodeIds.includes(node.nodeId)) {
+                unknownNodeIds.push(node.nodeId);
+              }
+              continue;
+            }
+            validNodesForRules.push(node);
+
             if (node.domain || node.humanLabel || node.summary || node.rationale) {
-              const currentBodyHash = bodyHashByNodeId.get(node.nodeId);
+              const trimmedDomain = node.domain?.trim();
+              if (trimmedDomain) {
+                submittedDomains.push(trimmedDomain);
+              }
+
+              const currentBodyHash =
+                typeof targetNode.metadata?.bodyHash === "string"
+                  ? targetNode.metadata.bodyHash
+                  : null;
               batchOverlays.push({
                 repositoryId: ctx.repoId,
                 entityId: node.nodeId,
                 layer: SEMANTIC_OVERLAY_LAYER,
-                source: "chomp_enrich_nodes",
+                source: SEMANTIC_PRODUCER_SOURCE,
                 environment: "default",
                 derivation: "AI_HYPOTHESIS",
                 ...(currentBodyHash ? { bodyHash: currentBodyHash } : {}),
                 payload: {
-                  ...(node.domain ? { domain: node.domain } : {}),
-                  ...(node.humanLabel ? { humanLabel: node.humanLabel } : {}),
-                  ...(node.summary ? { summary: node.summary } : {}),
-                  ...(node.rationale ? { rationale: node.rationale } : {}),
+                  ...(trimmedDomain ? { domain: trimmedDomain } : {}),
+                  ...(node.humanLabel?.trim() ? { humanLabel: node.humanLabel.trim() } : {}),
+                  ...(node.summary?.trim() ? { summary: node.summary.trim() } : {}),
+                  ...(node.rationale?.trim() ? { rationale: node.rationale.trim() } : {}),
                 },
                 merge: true,
+              });
+              sidecarUpdates.push({
+                nodeId: node.nodeId,
+                ...(trimmedDomain ? { domain: trimmedDomain } : {}),
+                ...(node.humanLabel?.trim() ? { humanLabel: node.humanLabel.trim() } : {}),
+                ...(node.summary?.trim() ? { summary: node.summary.trim() } : {}),
+                ...(node.rationale?.trim() ? { rationale: node.rationale.trim() } : {}),
+                bodyHash: currentBodyHash,
               });
               layerCounts[SEMANTIC_OVERLAY_LAYER] =
                 (layerCounts[SEMANTIC_OVERLAY_LAYER] ?? 0) + 1;
             }
           }
+
           for (const ov of args.overlays ?? []) {
+            if (!knownEntityIds.has(ov.entityId)) {
+              if (!unknownNodeIds.includes(ov.entityId)) {
+                unknownNodeIds.push(ov.entityId);
+              }
+              continue;
+            }
             const layerName = (ov.layer || SEMANTIC_OVERLAY_LAYER).trim();
             batchOverlays.push({
               repositoryId: ctx.repoId,
@@ -273,8 +596,33 @@ export const enrichNodesPluginModule = defineChompPlugin({
             });
             layerCounts[layerName] = (layerCounts[layerName] ?? 0) + 1;
           }
+
           if (batchOverlays.length > 0) {
-            await ctx.withStorage(async (storage) => {
+            let existingSemanticOverlays: any[] = [];
+            refreshSummary = await ctx.withStorage<Record<string, any> | null>(async (storage) => {
+              if (submittedDomains.length > 0 || needsSidecar) {
+                existingSemanticOverlays = await storage.getEntityOverlays(ctx.repoId, {
+                  layers: [SEMANTIC_OVERLAY_LAYER],
+                });
+                const existingDomainSet = new Set<string>();
+                for (const ov of existingSemanticOverlays) {
+                  if (ov.source === ENRICH_NODES_PLUGIN_NAME) continue;
+                  const d = ov.payload?.domain;
+                  if (typeof d === "string" && d.trim()) {
+                    existingDomainSet.add(d.trim());
+                  }
+                }
+                if (existingDomainSet.size > 0) {
+                  const seenNew = new Set<string>();
+                  for (const d of submittedDomains) {
+                    if (!existingDomainSet.has(d) && !seenNew.has(d)) {
+                      seenNew.add(d);
+                      newDomains.push(d);
+                    }
+                  }
+                }
+              }
+
               await storage.upsertEntityOverlays(batchOverlays, {
                 repositoryId: ctx.repoId,
                 ...(args.runId ? { runId: args.runId } : {}),
@@ -282,22 +630,29 @@ export const enrichNodesPluginModule = defineChompPlugin({
                   ? { pruneStaleBySource: args.pruneStaleBySource }
                   : {}),
               });
-              if (layerCounts[SEMANTIC_OVERLAY_LAYER]) {
-                await ctx.runSelf({ storage, persist: true });
+              if (!deferRefresh && layerCounts[SEMANTIC_OVERLAY_LAYER]) {
+                const runRes = await ctx.runSelf({
+                  storage,
+                  graph: rawGraph,
+                  persist: true,
+                });
+                return runRes.summary ?? {};
               }
+              return null;
             });
+            if (needsSidecar && sidecarUpdates.length > 0) {
+              mergeNodesIntoSemanticSidecar(
+                ctx.repoPath,
+                sidecarUpdates,
+                existingSemanticOverlays
+              );
+              sidecarSynced = true;
+            }
             ctx.invalidateCache();
           }
-        } else if (
-          existsSync(ctx.dbPath) &&
-          (!args.rules || args.rules.length === 0) &&
-          !args.defaults
-        ) {
-          await ctx.withStorage((storage) => ctx.runSelf({ storage, persist: true }));
-          ctx.invalidateCache();
         }
 
-        const nodeRules = (args.nodes ?? [])
+        const nodeRules = validNodesForRules
           .filter((n: any) => Boolean(n.action || n.badgeLabel))
           .map((n: any) => ({
             id: `agent-node-${n.nodeId}`,
@@ -393,16 +748,19 @@ export const enrichNodesPluginModule = defineChompPlugin({
         }
 
         if (args.create_view ?? args.createView) {
+          const unknownSet = new Set(unknownNodeIds);
           const highlightIds = Array.from(
             new Set([
-              ...(args.nodes ?? []).map((n: any) => n.nodeId),
-              ...(args.overlays ?? []).map((o: any) => o.entityId),
+              ...validNodesForRules.map((n: any) => n.nodeId),
+              ...(args.overlays ?? [])
+                .map((o: any) => o.entityId)
+                .filter((id: string) => !unknownSet.has(id)),
             ])
           ).slice(0, 40);
           if (highlightIds.length > 0) {
             const projected = await ctx.loadProjectedGraph();
             const annotations: Record<string, string> = {};
-            for (const n of args.nodes ?? []) {
+            for (const n of validNodesForRules) {
               if (n.summary || n.humanLabel || n.domain) {
                 annotations[n.nodeId] = [n.domain, n.humanLabel, n.summary]
                   .filter(Boolean)
@@ -410,8 +768,8 @@ export const enrichNodesPluginModule = defineChompPlugin({
               }
             }
             ctx.setActiveView({
-              title: "Updated node enrichments",
-              description: `Enriched ${highlightIds.length} contract(s)`,
+              title: "Updated node summaries",
+              description: `Summarized ${highlightIds.length} node(s)`,
               highlightNodeIds: highlightIds,
               ...(Object.keys(annotations).length > 0 ? { nodeAnnotations: annotations } : {}),
               ...(projected ? { graph: projected } : {}),
@@ -419,7 +777,23 @@ export const enrichNodesPluginModule = defineChompPlugin({
           }
         }
 
-        return formatEnrichNodesSummary(layerCounts, rulesAddedOrUpdated);
+        return {
+          action: "upsert",
+          summary: formatEnrichNodesSummary(layerCounts, rulesAddedOrUpdated),
+          writtenByLayer: layerCounts,
+          rulesAddedOrUpdated,
+          unknownNodeIds,
+          newDomains,
+          deferredRefresh: deferRefresh && Boolean(layerCounts[SEMANTIC_OVERLAY_LAYER]),
+          sidecarSynced,
+          ...(refreshSummary
+            ? {
+                remainingUnenriched: refreshSummary.unenrichedContracts ?? null,
+                remainingStale: refreshSummary.staleContracts ?? null,
+                coveragePct: refreshSummary.coveragePct ?? null,
+              }
+            : {}),
+        };
       },
     },
   ],

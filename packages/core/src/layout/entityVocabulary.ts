@@ -1,17 +1,16 @@
 /**
- * packages/cli/src/visualizer/entityVocabulary.ts
+ * packages/core/src/layout/entityVocabulary.ts
  *
- * Shared Ontology v4.0 (Ephemeral Code Paradigm) vocabulary for the visualizer
- * pipelines. Files and directories are no longer graph primitives, so no stage
- * needs to dissolve them — the graph arrives naturally "dissolved":
+ * Shared Ontology v4.0 (Ephemeral Code Paradigm) vocabulary for the layout &
+ * visualization pipelines. Files and directories are no longer graph primitives,
+ * so no stage needs to dissolve them — the graph arrives naturally "dissolved":
  *
  *   - BOUNDARY entities are strictly DEPLOYMENT_UNIT | CLASS | NAMESPACE | INIT_BLOCK
  *   - CONTRACTS are parented to a DEPLOYMENT_UNIT (or a CLASS for PUBLIC_METHOD)
  *   - Edge sources are contracts, classes, public methods or INIT_BLOCKs
  *   - External packages are OPEN_CONNECTORs (`Package: X`) with no parent
  *
- * These are pipeline-internal constants — NOT part of the core ontology
- * (`packages/core/src/types/ontology.ts` stays the authority).
+ * Note: `packages/core/src/types/ontology.ts` remains the canonical ontology authority.
  */
 
 /** Entity types treated as compound parent (package) containers in the layout. */
@@ -133,6 +132,7 @@ export function estimateNodeVisualHeight(n: {
   callerCount?: number;
   badges?: string[];
   parentLabel?: string;
+  isShimmed?: boolean;
   microNodes?: unknown[];
 }): number {
   const CARD_WIDTH = 240;
@@ -226,14 +226,15 @@ export function estimateNodeVisualHeight(n: {
     n.entityType === "NAMESPACE" ||
     n.entityType === "CLASS" ||
     n.entityType === "EXTERNAL_SYSTEM";
-  const hasHeader = Boolean(n.parentLabel || hasKindTag);
+  const hasHeaderStrip = Boolean(n.parentLabel || n.isShimmed);
+  const hasHeader = Boolean(hasHeaderStrip || hasKindTag);
   const isMultiRowCard =
     hasHeader || labelLineCount > 1 || badgeLineCount > 0 || hasFoldedDots;
   if (!isMultiRowCard) return BASE_HEIGHT;
 
   const PARENT_STRIP_H = 20;
-  const labelTopOffset = n.parentLabel
-    ? PARENT_STRIP_H + 8
+  const labelTopOffset = hasHeaderStrip
+    ? PARENT_STRIP_H + (hasKindTag ? 15 : 8)
     : hasKindTag
       ? 16
       : 9;

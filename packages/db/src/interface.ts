@@ -1,4 +1,4 @@
-import type { RepresentationGraph } from '@chomp/core';
+import type { RepresentationGraph } from '@getchomp/core';
 
 export interface RepositoryInfo {
   id: string;

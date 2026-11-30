@@ -1,0 +1,20 @@
+{
+  "name": "chomp-cli-monorepo",
+  "version": "0.2.47",
+  "private": true,
+  "license": "MIT",
+  "homepage": "https://getchomp.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/getchomp/chomp-cli.git"
+  },
+  "packageManager": "pnpm@9.15.0",
+  "engines": {
+    "node": ">=18.18.0"
+  },
+  "scripts": {
+    "build": "pnpm -r --filter './packages/*' run build",
+    "typecheck": "pnpm -r --filter './packages/*' run typecheck",
+    "chomp": "pnpm --filter @getchomp/cli dev"
+  }
+}

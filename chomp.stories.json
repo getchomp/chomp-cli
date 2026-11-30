@@ -1,0 +1,377 @@
+{
+  "schemaVersion": 1,
+  "featuredFlowId": "layer-0-ast-extraction",
+  "flows": [
+    {
+      "id": "layer-0-ast-extraction",
+      "title": "Deterministic AST Extraction",
+      "summary": "Follows `chomp analyze` from CLI invocation through Chomp's single-pass syntactic TypeScript/JavaScript visitors down to local SQLite persistence.\n\nEvery node and connection is backed by exact `file:line` source evidence with zero TypeChecker overhead and zero network calls—while calls too dynamic to prove statically are marked `? unresolved` rather than guessed.",
+      "tags": [
+        "Core Engine",
+        "AST",
+        "3 Packages"
+      ],
+      "defaultViewLevel": "system",
+      "defaultFocusMode": "all",
+      "updatedAt": "2026-11-30T03:05:00.000Z",
+      "steps": [
+        {
+          "id": "cli-run-analyze",
+          "nodeId": "3f108a3f8933",
+          "selector": {
+            "packageName": "cli",
+            "symbolName": "runAnalyze",
+            "filePath": "packages/cli/src/commands/analyze.ts"
+          },
+          "title": "Run local analysis from chomp analyze",
+          "narrative": "Resolves workspace exclusions, triggers single-pass extraction via `@getchomp/core`, and persists the structural graph to `.chomp/graph.db` while preserving existing plugin overlays.",
+          "badge": "CLI entry",
+          "data": {
+            "command": "chomp analyze .",
+            "database": ".chomp/graph.db (127.0.0.1 only)"
+          }
+        },
+        {
+          "id": "core-analyze-target",
+          "nodeId": "564b5d9de8f3",
+          "selector": {
+            "packageName": "core",
+            "symbolName": "analyzeTarget",
+            "filePath": "packages/core/src/extractor/index.ts"
+          },
+          "title": "Orchestrate single-pass AST extraction",
+          "narrative": "Coordinates workspace discovery, source collection, per-file AST traversal across all primitive visitors, and cross-package HTTP route linking—strictly isolated from DB or network imports.",
+          "badge": "Orchestrator",
+          "data": {
+            "parser": "ts.createSourceFile (single-pass)",
+            "isolation": "Zero DB imports · zero network calls"
+          }
+        },
+        {
+          "id": "discover-workspaces",
+          "nodeId": "444e9185629b",
+          "selector": {
+            "packageName": "core",
+            "symbolName": "buildWorkspaceRegistry",
+            "filePath": "packages/core/src/extractor/workspaceResolver.ts"
+          },
+          "title": "Build monorepo workspace registry",
+          "narrative": "Scans workspace `package.json` manifests and `tsconfig` path aliases to register package boundaries and power deterministic in-house cross-package module resolution.",
+          "badge": "Resolution",
+          "data": {
+            "moduleResolution": "Workspace & tsconfig path aliases"
+          }
+        },
+        {
+          "id": "visit-boundaries",
+          "nodeId": "c34143fa8bca",
+          "selector": {
+            "packageName": "core",
+            "symbolName": "visitBoundary",
+            "filePath": "packages/core/src/extractor/visitors/boundaryVisitor.ts"
+          },
+          "title": "Extract logical scopes & classes",
+          "narrative": "Identifies package, class, namespace, and module startup scopes so every extracted function, route, and outgoing call has an accurate structural owner.",
+          "badge": "Boundaries",
+          "data": {
+            "scopes": "Packages · Classes · Namespaces · Startup code"
+          }
+        },
+        {
+          "id": "visit-contracts",
+          "nodeId": "66a69eee1581",
+          "selector": {
+            "packageName": "core",
+            "symbolName": "visitContract",
+            "filePath": "packages/core/src/extractor/visitors/contractVisitor.ts"
+          },
+          "title": "Extract routes, components & functions",
+          "narrative": "Captures exported functions, public methods, React/Next.js components, API routes, CLI commands, and syntactic parameter/return types with SHA-256 identity and AST body hashes.",
+          "badge": "Nodes",
+          "data": {
+            "identity": "Deterministic SHA-256 + AST bodyHash"
+          }
+        },
+        {
+          "id": "visit-relationships",
+          "nodeId": "cac155ad1c8f",
+          "selector": {
+            "packageName": "core",
+            "symbolName": "visitRelationship",
+            "filePath": "packages/core/src/extractor/visitors/relationshipVisitor.ts"
+          },
+          "title": "Verify calls, renders & ? unresolved calls",
+          "narrative": "Traces verified function calls, JSX renders, and route bindings across files. Where static syntax cannot prove a dynamic call target, Chomp records it explicitly as `? unresolved` instead of guessing.",
+          "badge": "Connections",
+          "data": {
+            "truthRule": "Proven from AST or marked ? unresolved"
+          }
+        },
+        {
+          "id": "persist-sqlite",
+          "nodeId": "eda174aca490",
+          "selector": {
+            "packageName": "db",
+            "symbolName": "createSQLiteStorage",
+            "filePath": "packages/db/src/adapters/sqlite/index.ts"
+          },
+          "title": "Persist local SQLite graph & overlays",
+          "narrative": "Writes nodes, connections, and line-level evidence to SQLite while keeping `Design system`, `Summaries`, and `Bridges` overlays keyed by node ID with `bodyHash` staleness detection.",
+          "badge": "Storage",
+          "data": {
+            "adapter": "@getchomp/db (better-sqlite3)"
+          }
+        }
+      ]
+    },
+    {
+      "id": "mcp-closed-loop-gate",
+      "title": "Agent Map & Closed-Loop Diff Gate",
+      "summary": "Traces how AI coding agents use `@getchomp/mcp` before and after editing code: batched map-first discovery and blast-radius analysis upfront, followed by a single `chomp_get_diff` verification gate.\n\nInstead of noisy false positives, the gate compares the dirty working tree against committed `HEAD` and checks only newly introduced boundary leaks, redundant wrappers, and design-system drift.",
+      "tags": [
+        "MCP",
+        "Closed-Loop Gate",
+        "Agents"
+      ],
+      "defaultViewLevel": "system",
+      "defaultFocusMode": "isolate",
+      "updatedAt": "2026-11-30T03:05:00.000Z",
+      "steps": [
+        {
+          "id": "batched-node-lookup",
+          "nodeId": "1f4e252d884e",
+          "selector": {
+            "packageName": "mcp",
+            "symbolName": "filterNodesForMcp",
+            "filePath": "packages/mcp/src/intelligence.ts"
+          },
+          "title": "Batch map-first node discovery",
+          "narrative": "Resolves multiple `search_terms` and `file_paths` in a single compact `chomp_get_nodes` call so coding agents find exact symbols and packages without 20 sequential `grep` round-trips.",
+          "badge": "Pre-write map",
+          "data": {
+            "tool": "chomp_get_nodes (search_terms[])"
+          }
+        },
+        {
+          "id": "blast-radius-check",
+          "nodeId": "c78b3b647812",
+          "selector": {
+            "packageName": "mcp",
+            "symbolName": "computeBlastRadius",
+            "filePath": "packages/mcp/src/intelligence.ts"
+          },
+          "title": "Inspect upstream callers & types before editing",
+          "narrative": "Traverses upstream callers, downstream side effects, affected entry points, and parameter/return types across workspace packages before a single line is modified.",
+          "badge": "Impact check",
+          "data": {
+            "tool": "chomp_get_blast_radius"
+          }
+        },
+        {
+          "id": "working-tree-delta",
+          "nodeId": "297f4fb535df",
+          "selector": {
+            "packageName": "core",
+            "symbolName": "compareGraphs",
+            "filePath": "packages/core/src/differ/index.ts"
+          },
+          "title": "Diff dirty working tree against HEAD",
+          "narrative": "Re-extracts uncommitted edits in memory and computes exact `ADDED`, `MODIFIED`, and `REMOVED` nodes and connections against the committed baseline.",
+          "badge": "Structural diff",
+          "data": {
+            "comparison": "Committed HEAD -> Working Tree"
+          }
+        },
+        {
+          "id": "boundary-and-redundancy-checks",
+          "nodeId": "49d1fa5b02f3",
+          "selector": {
+            "packageName": "mcp",
+            "symbolName": "checkGraphBoundaries",
+            "filePath": "packages/mcp/src/intelligence.ts"
+          },
+          "title": "Check package layer boundaries & wrappers",
+          "narrative": "Anchors workspace tiers (`apps/*`, API routes, shared UI, foundation utilities) to flag upward layer imports and newly introduced 1-to-1 pass-through wrappers while respecting valid argument specialization.",
+          "badge": "Architecture gate",
+          "data": {
+            "checks": "Upward layer calls · Cycles · Redundant wrappers"
+          }
+        },
+        {
+          "id": "compact-gate-verdict",
+          "nodeId": "583fa9ab1060",
+          "selector": {
+            "packageName": "mcp",
+            "symbolName": "formatCompactMcpDiff",
+            "filePath": "packages/mcp/src/index.ts"
+          },
+          "title": "Return single PASS / WARN gate verdict",
+          "narrative": "Combines `architecturalGate` and `designSystemGate` into a single `chomp_get_diff` response (`gateStatus: \"PASS\" | \"WARN\"`), stripping unchanged and `.test.ts` noise so agents stop immediately when clean.",
+          "badge": "Unified gate",
+          "data": {
+            "tool": "chomp_get_diff",
+            "stopRule": "PASS -> stop immediately · WARN -> fix new issues"
+          }
+        }
+      ]
+    },
+    {
+      "id": "design-system-audit-pipeline",
+      "title": "Design System Audit & Token Gate",
+      "summary": "Shows how the built-in `Design system` plugin audits CSS custom properties, WCAG 2.1 contrast ratios, hardcoded literals, and shared UI components—persisting results as non-destructive overlays and enforcing pinned baselines.",
+      "tags": [
+        "Design System",
+        "Plugins",
+        "Frontend"
+      ],
+      "defaultViewLevel": "system",
+      "defaultFocusMode": "all",
+      "layer": "L1_DESIGN_SYSTEM",
+      "updatedAt": "2026-11-30T03:05:00.000Z",
+      "steps": [
+        {
+          "id": "mcp-audit-entrypoint",
+          "nodeId": "6099d8c7e7f1",
+          "selector": {
+            "packageName": "mcp",
+            "symbolName": "auditDesignSystem",
+            "filePath": "packages/mcp/src/designSystemPlugin.ts"
+          },
+          "title": "Audit frontend tokens & components",
+          "narrative": "Executes the `design-system` plugin before UI edits, returning the repo's semantic token catalog, shared component consolidation targets, and paved-road styling conventions.",
+          "badge": "Entry point",
+          "data": {
+            "mcpTools": "chomp_audit_design_system · chomp_diff_design_system"
+          }
+        },
+        {
+          "id": "plugin-runner",
+          "nodeId": "7d9a35afab98",
+          "selector": {
+            "packageName": "mcp",
+            "symbolName": "runChompPlugin",
+            "filePath": "packages/mcp/src/pluginRunner.ts"
+          },
+          "title": "Execute in isolated overlay runtime",
+          "narrative": "Runs the plugin against the extracted codebase graph and persists findings to `.chomp/graph.db` with SHA-256 input file tracking—never mutating proven AST connections.",
+          "badge": "Plugin runtime"
+        },
+        {
+          "id": "analyze-design-system",
+          "nodeId": "0e21d767bd20",
+          "selector": {
+            "packageName": "mcp",
+            "symbolName": "analyzeRepositoryDesignSystem",
+            "filePath": "packages/mcp/src/designSystemPlugin.ts"
+          },
+          "title": "Evaluate tokens, contrast & atom bypasses",
+          "narrative": "Parses CSS stylesheets across theme blocks, computes WCAG 2.1 contrast, and scans JSX/TSX ASTs for arbitrary Tailwind values, hardcoded colors, and raw `<button>`/`<input>` tags bypassing shared components.",
+          "badge": "Static scanner",
+          "data": {
+            "pillars": "Tokens · WCAG Contrast · Shared Atoms · Dryness"
+          }
+        },
+        {
+          "id": "attach-presentations",
+          "nodeId": "2fc61d1b0401",
+          "selector": {
+            "packageName": "mcp",
+            "symbolName": "attachDesignSystemPresentations",
+            "filePath": "packages/mcp/src/designSystem/presentation.ts"
+          },
+          "title": "Format HUD & Inspector summaries",
+          "narrative": "Emits structured presentation cards, component health tables, and spotlight views for Chomp Map.",
+          "badge": "Presentation"
+        },
+        {
+          "id": "serve-plugins-overview",
+          "nodeId": "0a47bb0ced73",
+          "selector": {
+            "packageName": "cli",
+            "symbolName": "GET /api/plugins",
+            "filePath": "packages/cli/src/server/routes/pluginRoutes.ts"
+          },
+          "title": "Stream plugin cards over local bridge",
+          "narrative": "Serves aggregated plugin status and spotlight views over `127.0.0.1:5555` with an independent plugin fingerprint so UI updates never trigger a full layout rebuild.",
+          "badge": "Local API",
+          "data": {
+            "endpoint": "GET /api/plugins"
+          }
+        }
+      ]
+    },
+    {
+      "id": "guided-flows-and-static-export",
+      "title": "Guided Flows & Zero-Install Export",
+      "summary": "Traces how curated `chomp.stories.json` playlists are authored via MCP, served locally by `chomp ui`, and bundled into zero-backend static map snapshots via `chomp export`.",
+      "tags": [
+        "Guided Flows",
+        "Static Export",
+        "Handoff"
+      ],
+      "defaultViewLevel": "system",
+      "defaultFocusMode": "isolate",
+      "updatedAt": "2026-11-30T03:05:00.000Z",
+      "steps": [
+        {
+          "id": "author-via-mcp",
+          "selector": {
+            "packageName": "mcp",
+            "symbolName": "manageGuidedStories",
+            "filePath": "packages/mcp/src/storiesTool.ts"
+          },
+          "title": "Author & validate playlists via MCP",
+          "narrative": "Agents create or update Guided Flows with `chomp_manage_stories`, matching each step against the live graph so both exact node IDs and branch-resilient `(packageName, symbolName, filePath)` selectors are saved.",
+          "badge": "MCP tool",
+          "data": {
+            "tool": "chomp_manage_stories",
+            "manifest": "chomp.stories.json"
+          },
+          "nodeId": "7570779d4340"
+        },
+        {
+          "id": "sanitize-manifest",
+          "selector": {
+            "packageName": "core",
+            "symbolName": "sanitizeGuidedFlowsManifest",
+            "filePath": "packages/core/src/layout/stories.ts"
+          },
+          "title": "Validate & merge manifest schema",
+          "narrative": "Validates flow IDs, branch filters, and step fields in `@getchomp/core/layout/stories`, deterministically merging committed `chomp.stories.json` with personal `.chomp/stories.json` tours.",
+          "badge": "Schema",
+          "nodeId": "ae44a1b7e884"
+        },
+        {
+          "id": "serve-stories-route",
+          "selector": {
+            "packageName": "cli",
+            "symbolName": "GET /api/stories",
+            "filePath": "packages/cli/src/server/routes/storiesRoutes.ts"
+          },
+          "title": "Serve playlists & remote repo URL",
+          "narrative": "Exposes active branch stories alongside normalized GitHub/GitLab `repositoryUrl` metadata so source `file:line` clicks open remote code cleanly when no local editor is attached.",
+          "badge": "Local API",
+          "data": {
+            "endpoint": "GET /api/stories"
+          },
+          "nodeId": "02153a297b69"
+        },
+        {
+          "id": "cli-run-export",
+          "selector": {
+            "packageName": "cli",
+            "symbolName": "runExport",
+            "filePath": "packages/cli/src/commands/export.ts"
+          },
+          "title": "Export self-contained static snapshot",
+          "narrative": "Packages the graph, computed layouts, plugin summaries, and Guided Flows into `chomp-snapshot.json` so anyone can explore the map and click through flows in 0ms with zero CLI install.",
+          "badge": "Static export",
+          "data": {
+            "command": "chomp export . -o ./demo-bundle"
+          },
+          "nodeId": "e145a04ca117"
+        }
+      ]
+    }
+  ]
+}

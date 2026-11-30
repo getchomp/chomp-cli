@@ -1,20 +1,26 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, dirname, relative, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { basename, dirname, relative, resolve, sep } from "node:path";
 import { spawn } from "node:child_process";
 import { Worker } from "node:worker_threads";
 import * as readline from "node:readline";
 import Database from "better-sqlite3";
 import {
+  CORE_EXTRACTOR_VERSION,
   auditFrameworkCoverage,
   buildWorkspaceRegistry,
+  collectFiles,
   collectLedgerSignalCandidates,
   computeStructuralHealthMetrics,
   detectFrameworksFromPackageJson as coreDetectFrameworksFromPackageJson,
   type FrameworkCoverageWarning,
   type RepresentationGraph,
   type StructuralEdge,
-} from "@chomp/core";
-import { getChompMasterRoot, resolveRepoName } from "./masterContext.js";
+} from "@getchomp/core";
+import {
+  getChompMasterRoot,
+  hasPrivateResearchLedger,
+  resolveRepoName,
+} from "./masterContext.js";
 
 // ---------------------------------------------------------------------------
 // Zero-Dependency ANSI Terminal Styling (Chomp Brand Yellow: #face1d)
@@ -103,40 +109,99 @@ function visualWidth(str: string): number {
   return width;
 }
 
-function visualPadEnd(str: string, targetCols: number): string {
-  const trimmed = str.trimEnd();
-  const w = visualWidth(trimmed);
-  return w >= targetCols ? trimmed : trimmed + " ".repeat(targetCols - w);
+function stripAnsi(str: string): string {
+  return str.replace(/\x1b\[[0-9;]*m/g, "");
+}
+
+/**
+ * Resolves the safe horizontal column budget for stacked CLI sections so output
+ * never wraps on default 80-column terminals (while adapting down to narrower panes).
+ */
+export function resolveMaxTerminalCols(overrideCols?: number): number {
+  const rawCols =
+    typeof overrideCols === "number" && overrideCols > 0
+      ? overrideCols
+      : typeof process.stdout.columns === "number" && process.stdout.columns > 0
+        ? process.stdout.columns
+        : 80;
+  return Math.max(40, Math.min(78, rawCols - 2));
+}
+
+/**
+ * Truncates an ANSI-colored string so its visible terminal column width never exceeds `maxCols`.
+ */
+export function truncateAnsiToCols(str: string, maxCols: number): string {
+  if (maxCols <= 1) return "";
+  const plainWidth = visualWidth(stripAnsi(str));
+  if (plainWidth <= maxCols) return str;
+
+  const limit = maxCols - 1;
+  let visible = 0;
+  let out = "";
+  let i = 0;
+  let sawAnsi = false;
+
+  while (i < str.length) {
+    if (str.charCodeAt(i) === 0x1b && str[i + 1] === "[") {
+      const mIdx = str.indexOf("m", i + 2);
+      if (mIdx !== -1) {
+        out += str.slice(i, mIdx + 1);
+        sawAnsi = true;
+        i = mIdx + 1;
+        continue;
+      }
+    }
+    const code = str.codePointAt(i) ?? 0;
+    const ch = String.fromCodePoint(code);
+    const chWidth =
+      (code >= 0xff01 && code <= 0xff60) || (code >= 0xffe0 && code <= 0xffe6)
+        ? 2
+        : 1;
+    if (visible + chWidth > limit) {
+      break;
+    }
+    out += ch;
+    visible += chWidth;
+    i += ch.length;
+  }
+
+  return `${out}…${sawAnsi ? "\x1b[0m" : ""}`;
 }
 
 /**
  * Renders the Chomp Unicode logo mark (or chomping frame) in brand yellow
- * alongside the wordmark and tagline.
+ * stacked cleanly above the wordmark and tagline so output stays <80 columns.
  */
 export function renderChompBanner(
   subtitle?: string,
   frame: ChompLogoFrame = "open",
+  maxColsOverride?: number,
 ): string {
-  const sideText: Record<number, string> = {
-    3: `${ansi.yellowBold("c h o m p")}  ${ansi.dim("v0.1.0")}`,
-    5: ansi.bold("Bite-sized software representation."),
-    6: ansi.dim(
-      subtitle || "Sink your teeth into your codebase's real structure.",
-    ),
-    8: ansi.dim("Code is ephemeral · The Graph is the truth."),
-  };
-
+  const maxCols = resolveMaxTerminalCols(maxColsOverride);
   const sourceLines =
     frame === "chomp" ? CHOMP_CHOMPING_FRAME_LINES : CHOMP_UNICODE_LOGO_LINES;
 
-  const lines = sourceLines.map((rawLine, idx) => {
-    const padded = visualPadEnd(rawLine, 24);
-    const coloredLogo = ansi.yellow(padded);
-    const right = sideText[idx] ? `   ${sideText[idx]}` : "";
-    return `${coloredLogo}${right}`;
+  const logoLines = sourceLines.map((rawLine) => {
+    const trimmed = rawLine.trimEnd();
+    return trimmed.length > 0 ? ansi.yellow(trimmed) : "";
   });
 
-  return ["", ...lines, ""].join("\n");
+  const stackedInfoLines = [
+    truncateAnsiToCols(
+      `  ${ansi.yellowBold("c h o m p")}  ${ansi.dim(`v${CORE_EXTRACTOR_VERSION}`)}  ${ansi.dim("·")}  ${ansi.bold("The live map of your codebase.")}`,
+      maxCols,
+    ),
+    truncateAnsiToCols(
+      `  ${ansi.dim(subtitle || "See how routes, components, and functions actually connect.")}`,
+      maxCols,
+    ),
+    truncateAnsiToCols(
+      `  ${ansi.dim("Proven from code · Shared by you and your AI agent.")}`,
+      maxCols,
+    ),
+  ];
+
+  return ["", ...logoLines, "", ...stackedInfoLines, ""].join("\n");
 }
 
 export function printChompBanner(
@@ -155,7 +220,7 @@ export async function playChompBannerAnimation(
   subtitle?: string,
   options: { cycles?: number; frameMs?: number } = {},
 ): Promise<void> {
-  if (!process.stdout.isTTY || !process.env.NO_COLOR) {
+  if (!process.stdout.isTTY || Boolean(process.env.NO_COLOR)) {
     printChompBanner(subtitle, "open");
     return;
   }
@@ -167,7 +232,7 @@ export async function playChompBannerAnimation(
     sequence.push("chomp", "open");
   }
 
-  const totalLines = CHOMP_UNICODE_LOGO_LINES.length + 2; // leading + 13 art lines + trailing blank line
+  const totalLines = renderChompBanner(subtitle, "open").split("\n").length;
   const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
 
   // Hide cursor during animation
@@ -484,18 +549,6 @@ export function detectWorkspacePackages(
 // Structural Bite Report (Replaces 4,000-row console.table dump by default)
 // ---------------------------------------------------------------------------
 
-export interface BiteReportOptions {
-  repoName: string;
-  repoId: string;
-  dbPath: string;
-  repoPath?: string;
-  excludeWorkspaces?: string[];
-  commitSha?: string;
-  branchName?: string;
-  durationMs?: number;
-  graph: RepresentationGraph;
-}
-
 export function printFrameworkWarnings(
   warnings: readonly FrameworkCoverageWarning[],
 ): void {
@@ -543,6 +596,7 @@ export function printUnregisteredShapeHint(
   repoName: string,
   darkFiles: readonly string[] = [],
 ): void {
+  if (!hasPrivateResearchLedger()) return;
   const registeredShapeKeys = readRegisteredLedgerShapeKeys();
   const candidates = collectLedgerSignalCandidates(graph, {
     registeredShapeKeys,
@@ -561,7 +615,7 @@ export function printUnregisteredShapeHint(
     `  ${ansi.amber("◆")} ${ansi.bold(`${candidates.length} unregistered knowable shape cluster${candidates.length === 1 ? "" : "s"} found`)} ${ansi.dim(`(${totalUnresolved} unresolved: ${topPreview}${candidates.length > 3 ? `, +${candidates.length - 3} more` : ""})`)}`,
   );
   console.log(
-    `    ${ansi.dim("Run")} ${ansi.cyan(`chomp ledger sync ${repoName}`)} ${ansi.dim("or")} ${ansi.cyan(`pnpm chomp-research ledger pattern measure --repo ${repoName} --ingest`)} ${ansi.dim("to sync into pattern_ledger.db")}\n`,
+    `    ${ansi.dim("Run")} ${ansi.cyan(`pnpm chomp-research ledger pattern measure --repo ${repoName} --ingest`)} ${ansi.dim("to sync into pattern_ledger.db")}\n`,
   );
 }
 
@@ -640,34 +694,39 @@ function truncateCell(text: string, maxLen: number): string {
   return text.slice(0, Math.max(1, maxLen - 1)) + "…";
 }
 
-function stripAnsi(str: string): string {
-  return str.replace(/\x1b\[[0-9;]*m/g, "");
-}
-
 function padAnsiCell(str: string, targetCols: number): string {
-  const plainWidth = visualWidth(stripAnsi(str));
+  const clamped = truncateAnsiToCols(str, targetCols);
+  const plainWidth = visualWidth(stripAnsi(clamped));
   return plainWidth >= targetCols
-    ? str
-    : str + " ".repeat(targetCols - plainWidth);
+    ? clamped
+    : clamped + " ".repeat(targetCols - plainWidth);
 }
 
 /**
  * Renders the detected repository & package configuration inside a structured
- * read-only box table so it is visually distinct from interactive wizard prompts.
+ * read-only box table constrained to <80 terminal columns.
  */
 export function printDetectedWorkspaceTable(
   repoName: string,
   packages: DetectedWorkspacePackage[],
   vaultNotes: string[] = [],
+  maxColsOverride?: number,
 ): void {
-  const colPkg = 20;
-  const colPath = 16;
-  const colStack = 40;
-  const innerWidth = colPkg + colPath + colStack + 8; // 2 leading + 2 gap + 2 gap + 2 trailing
+  const maxCols = resolveMaxTerminalCols(maxColsOverride);
+  // Total line width = 2 (indent) + 1 (left border) + innerWidth + 1 (right border) = innerWidth + 4
+  const innerWidth = Math.max(44, Math.min(74, maxCols - 4));
+  const usableCols = innerWidth - 8; // 2 leading + 2 gap + 2 gap + 2 trailing
+  const colPkg = Math.max(12, Math.min(20, Math.floor(usableCols * 0.31)));
+  const colPath = Math.max(8, Math.min(14, Math.floor(usableCols * 0.22)));
+  const colStack = Math.max(12, usableCols - colPkg - colPath);
   const footerContentWidth = innerWidth - 4;
 
-  const titlePlain = ` Workspace Configuration · ${repoName} (${packages.length} package${packages.length === 1 ? "" : "s"}) `;
-  const topDashCount = Math.max(2, innerWidth - titlePlain.length - 1);
+  const rawTitle = ` Workspace Configuration · ${repoName} (${packages.length} package${packages.length === 1 ? "" : "s"}) `;
+  const titlePlain =
+    rawTitle.length > innerWidth - 3
+      ? `${rawTitle.slice(0, Math.max(8, innerWidth - 5))}… `
+      : rawTitle;
+  const topDashCount = Math.max(1, innerWidth - titlePlain.length - 1);
 
   console.log(
     `  ${ansi.dim("┌─")}${ansi.bold(titlePlain)}${ansi.dim("─".repeat(topDashCount) + "┐")}`,
@@ -714,18 +773,119 @@ export function printDetectedWorkspaceTable(
   console.log(`  ${ansi.dim("└" + "─".repeat(innerWidth) + "┘")}`);
 }
 
-export interface ChompExtractionAnimationOptions {
+export const LARGE_REPO_FILE_THRESHOLD = 150;
+export const LARGE_REPO_PACKAGE_THRESHOLD = 6;
+
+/**
+ * Fast pre-flight file discovery (~5–15ms) matching `analyzeTarget`'s workspace exclusion rules.
+ */
+export function countAnalyzableFiles(
+  targetPath: string,
+  excludeWorkspaces: string[] = [],
+): number {
+  try {
+    const resolvedTarget = resolve(targetPath);
+    if (!existsSync(resolvedTarget)) return 0;
+    const isFile = statSync(resolvedTarget).isFile();
+    const actualRepoRoot = isFile ? dirname(resolvedTarget) : resolvedTarget;
+
+    const rawRegistry = buildWorkspaceRegistry(actualRepoRoot);
+    const excludedDirs: string[] = [];
+    const excludedSet = new Set(
+      excludeWorkspaces.map((w) => w.trim()).filter(Boolean),
+    );
+
+    for (const [pkgName, pkgPath] of Object.entries(rawRegistry)) {
+      const relPkgPath = relative(actualRepoRoot, pkgPath).replace(/\\/g, "/");
+      const shortName = pkgName.replace(/^@[^/]+\//, "");
+      if (
+        excludedSet.has(pkgName) ||
+        excludedSet.has(relPkgPath) ||
+        excludedSet.has(shortName)
+      ) {
+        excludedDirs.push(pkgPath);
+      }
+    }
+
+    for (const rawExcl of excludedSet) {
+      const candidate = resolve(actualRepoRoot, rawExcl);
+      if (
+        candidate !== actualRepoRoot &&
+        existsSync(candidate) &&
+        !excludedDirs.includes(candidate)
+      ) {
+        excludedDirs.push(candidate);
+      }
+    }
+
+    const allFiles = collectFiles(resolvedTarget);
+    if (excludedDirs.length === 0) return allFiles.length;
+    return allFiles.filter(
+      (filePath) =>
+        !excludedDirs.some(
+          (dir) => filePath === dir || filePath.startsWith(dir + sep),
+        ),
+    ).length;
+  } catch {
+    return 0;
+  }
+}
+
+export function shouldShowLargeRepoScaleNotice(
+  fileCount: number,
+  packageCount: number,
+): boolean {
+  return (
+    fileCount >= LARGE_REPO_FILE_THRESHOLD ||
+    packageCount >= LARGE_REPO_PACKAGE_THRESHOLD
+  );
+}
+
+export function formatLargeRepoScaleNotice(
+  fileCount: number,
+  packageCount: number,
+  maxColsOverride?: number,
+): string {
+  const maxCols = resolveMaxTerminalCols(maxColsOverride);
+  const pkgNoun = packageCount === 1 ? "package" : "packages";
+  const fileNoun = fileCount === 1 ? "source file" : "source files";
+  return truncateAnsiToCols(
+    `  ${ansi.cyan("ℹ")} Scanning ${ansi.bold(fileCount.toLocaleString())} ${fileNoun} across ${ansi.bold(String(packageCount))} ${pkgNoun} ${ansi.dim("— large monorepos may take 30–60s...")}`,
+    maxCols,
+  );
+}
+
+function writeStdoutImmediate(payload: string): void {
+  if (process.stdout.isTTY) {
+    try {
+      writeSync(1, payload);
+      return;
+    } catch {
+      // Fall through to stream write when fd 1 is unavailable
+    }
+  }
+  process.stdout.write(payload);
+}
+
+export interface ChompExtractionAnimationOptions<
+  T extends { graph: RepresentationGraph; durationMs: number } = {
+    graph: RepresentationGraph;
+    durationMs: number;
+  },
+> {
   repoName: string;
   repoPath: string;
+  targetPath?: string;
+  preFlightFileCount?: number;
   dbPath: string;
   commitSha?: string;
   branchName?: string;
   excludeWorkspaces?: string[];
   isSandbox?: boolean;
-  executeExtraction: () => Promise<{
-    graph: RepresentationGraph;
-    durationMs: number;
-  }>;
+  writeOutput?: (payload: string) => void;
+  executeExtraction: (
+    onProgress?: (statusText: string) => void,
+  ) => Promise<T>;
 }
 
 function resolvePackageNameForNode(
@@ -746,19 +906,29 @@ function resolvePackageNameForNode(
   return undefined;
 }
 
-function renderChompFrameWithSideLines(
+const LIVE_EXTRACTION_FRAME_HEIGHT = CHOMP_UNICODE_LOGO_LINES.length + 5;
+
+function renderLiveExtractionFrameLines(
   frame: ChompLogoFrame,
-  sideLines: Record<number, string>,
-): string {
+  headerLine: string,
+  metaLine: string,
+  statusLine: string,
+  maxCols: number,
+): string[] {
   const sourceLines =
     frame === "chomp" ? CHOMP_CHOMPING_FRAME_LINES : CHOMP_UNICODE_LOGO_LINES;
-  const lines = sourceLines.map((rawLine, idx) => {
-    const padded = visualPadEnd(rawLine, 24);
-    const coloredLogo = ansi.yellow(padded);
-    const right = sideLines[idx] ? `   ${sideLines[idx]}` : "";
-    return `${coloredLogo}${right}`;
+  const logoLines = sourceLines.map((rawLine) => {
+    const trimmed = rawLine.trimEnd();
+    return trimmed.length > 0 ? ansi.yellow(trimmed) : "";
   });
-  return ["", ...lines, ""].join("\n");
+  return [
+    "",
+    ...logoLines,
+    "",
+    truncateAnsiToCols(headerLine, maxCols),
+    truncateAnsiToCols(metaLine, maxCols),
+    truncateAnsiToCols(statusLine, maxCols),
+  ];
 }
 
 function formatAnalysisTimestamp(date = new Date()): string {
@@ -771,328 +941,45 @@ function formatAnalysisTimestamp(date = new Date()): string {
   return `${yyyy}-${mm}-${dd} ${hh}:${min}:${ss}`;
 }
 
+export interface CompletedBiteSummaryInput {
+  repoName: string;
+  repoPath: string;
+  dbPath: string;
+  gitTag: string;
+  fileCount: number;
+  packagesToDisplay: DetectedWorkspacePackage[];
+  graph: RepresentationGraph;
+  durationMs: number;
+  maxColsOverride?: number;
+  timestamp?: string;
+}
+
 /**
- * Runs the 2-frame Chomp mouth animation continuously during code analysis
- * (guaranteed minimum of 2 full chomp cycles, and more if extraction takes longer)
- * while streaming a live sequence of package & contract discovery events to the right.
+ * Renders the settled open-mouth Chomp logo mark stacked vertically above the
+ * package progress breakdown and Bite Report summary (<80 columns per line).
  */
-export async function runChompExtractionWithAnimation(
-  opts: ChompExtractionAnimationOptions,
-): Promise<{ graph: RepresentationGraph; durationMs: number }> {
+export function renderCompletedBiteSummary(
+  input: CompletedBiteSummaryInput,
+): string {
   const {
     repoName,
     repoPath,
     dbPath,
-    commitSha,
-    branchName,
-    excludeWorkspaces = [],
-    isSandbox = false,
-    executeExtraction,
-  } = opts;
+    gitTag,
+    fileCount,
+    packagesToDisplay,
+    graph,
+    durationMs,
+    maxColsOverride,
+    timestamp = formatAnalysisTimestamp(),
+  } = input;
 
-  const excludedSet = new Set(excludeWorkspaces);
-  const allPackages = detectWorkspacePackages(repoPath);
-  const activePackages = allPackages.filter(
-    (p) =>
-      !excludedSet.has(p.name) &&
-      !excludedSet.has(p.relPath) &&
-      !excludedSet.has(p.name.replace(/^@[^/]+\//, "")),
-  );
-  const packagesToDisplay =
-    activePackages.length > 0 ? activePackages : allPackages;
-
-  const gitTag = commitSha
-    ? `${ansi.cyan(branchName ?? "detached")} ${ansi.dim(`(${commitSha.slice(0, 7)})`)}`
-    : ansi.dim("untracked");
-
-  const isTTY = Boolean(process.stdout.isTTY && !process.env.NO_COLOR);
-  const totalLines = CHOMP_UNICODE_LOGO_LINES.length + 2;
-  const frameMs = 200;
-  const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
-  let hasRendered = false;
-
-  const drawFrame = (
-    frame: ChompLogoFrame,
-    sideLines: Record<number, string>,
-  ) => {
-    if (!isTTY) return;
-    if (hasRendered) {
-      process.stdout.write(`\x1b[${totalLines}A\r`);
-    }
-    const rendered = renderChompFrameWithSideLines(frame, sideLines).split("\n");
-    for (const line of rendered) {
-      process.stdout.write(`\x1b[2K${line}\n`);
-    }
-    hasRendered = true;
-  };
-
-  if (isTTY) {
-    process.stdout.write("\x1b[?25l");
-  }
-
-  try {
-    let worker: Worker | null = null;
-    const animStartMs = Date.now();
-
-    if (isTTY) {
-      const firstPkg = packagesToDisplay[0]?.name ?? repoName;
-      drawFrame("open", {
-        0: `${ansi.yellowBold("◆")} ${ansi.bold(`Chomping ${repoName}...`)}${isSandbox ? ansi.dim(" [sandbox in-memory]") : ""}`,
-        1: `${ansi.dim("Branch chomped:")} ${gitTag}`,
-        2: ansi.dim("──────────────────────────────────────────────────────────────"),
-        3: `${ansi.yellowBold("▸")} Analyzing ${ansi.bold(firstPkg)}...`,
-      });
-
-      // Pre-render live chomping frames for a background Worker thread using direct
-      // OS file descriptor 1 writes (`fs.writeSync(1, ...)`) so the mouth chomps
-      // continuously at 5fps even while the main thread is busy parsing ASTs.
-      const maxVisible =
-        packagesToDisplay.length <= 5 ? packagesToDisplay.length : 4;
-      const visiblePkgs = packagesToDisplay.slice(0, maxVisible);
-      const workerFrames: string[] = [];
-      let nextLogoFrame: ChompLogoFrame = "chomp";
-
-      const totalSteps = Math.max(4, visiblePkgs.length * 2);
-      for (let step = 0; step < totalSteps; step++) {
-        const pkgIdx = Math.min(
-          visiblePkgs.length - 1,
-          Math.floor(step / 2),
-        );
-        const side: Record<number, string> = {
-          0: `${ansi.yellowBold("◆")} ${ansi.bold(`Chomping ${repoName}...`)}${isSandbox ? ansi.dim(" [sandbox in-memory]") : ""}`,
-          1: `${ansi.dim("Branch chomped:")} ${gitTag}`,
-          2: ansi.dim("──────────────────────────────────────────────────────────────"),
-        };
-        for (let j = 0; j < pkgIdx; j++) {
-          const p = visiblePkgs[j];
-          const fw =
-            p.frameworks.length > 0
-              ? ansi.dim(` [${p.frameworks.slice(0, 2).join(", ")}]`)
-              : "";
-          side[3 + j] = `${ansi.green("✓")} Scanned ${ansi.bold(p.name)}${fw}`;
-        }
-        const activePkg = visiblePkgs[pkgIdx];
-        if (activePkg) {
-          const fw =
-            activePkg.frameworks.length > 0
-              ? ansi.dim(` [${activePkg.frameworks.slice(0, 2).join(", ")}]`)
-              : "";
-          side[3 + pkgIdx] =
-            `${ansi.yellowBold("▸")} Analyzing ${ansi.bold(activePkg.name)}${fw} — extracting AST contracts...`;
-        }
-        const renderedLines = renderChompFrameWithSideLines(
-          nextLogoFrame,
-          side,
-        ).split("\n");
-        const payload =
-          `\x1b[${totalLines}A\r` +
-          renderedLines.map((l) => `\x1b[2K${l}\n`).join("");
-        workerFrames.push(payload);
-        nextLogoFrame = nextLogoFrame === "open" ? "chomp" : "open";
-      }
-
-      try {
-        worker = new Worker(
-          `
-          const fs = require("node:fs");
-          const { workerData } = require("node:worker_threads");
-          const { frames, intervalMs } = workerData;
-          let i = 0;
-          setInterval(() => {
-            try {
-              fs.writeSync(1, frames[i % frames.length]);
-              i++;
-            } catch {}
-          }, intervalMs);
-          `,
-          {
-            eval: true,
-            workerData: { frames: workerFrames, intervalMs: frameMs },
-          },
-        );
-      } catch {
-        worker = null;
-      }
-    }
-
-    let graph: RepresentationGraph;
-    let durationMs: number;
-    try {
-      const res = await executeExtraction();
-      graph = res.graph;
-      durationMs = res.durationMs;
-    } finally {
-      if (worker) {
-        try {
-          await worker.terminate();
-        } catch {
-          // ignore
-        }
-      }
-    }
-
-    // Compute real per-package and overall metrics from the extracted graph
-    const userNodes = graph.nodes.filter((n) => (n.scope ?? "USER") === "USER");
-    const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
-    const contracts = userNodes.filter((n) => n.type === "CONTRACT");
-    const routesAndTools = contracts.filter((c) =>
-      [
-        "HTTP_ENDPOINT",
-        "NEXTJS_PAGE",
-        "NEXTJS_LAYOUT",
-        "MCP_TOOL",
-        "CLI_COMMAND",
-        "GRAPHQL_RESOLVER",
-        "EVENT_LISTENER",
-      ].includes(c.entityType ?? ""),
-    );
-    const classes = userNodes.filter((n) => n.entityType === "CLASS");
-    const openConnectors = userNodes.filter((n) => n.type === "OPEN_CONNECTOR");
-    const { connectivityRate, unresolvedCount } = computeQuickConnectivity(graph);
-
-    const contractsByPkgKey = new Map<string, number>();
-    for (const c of contracts) {
-      const unitName = resolvePackageNameForNode(c.id, nodeById);
-      if (unitName) {
-        contractsByPkgKey.set(
-          unitName,
-          (contractsByPkgKey.get(unitName) ?? 0) + 1,
-        );
-        const shortUnit = unitName.replace(/^@[^/]+\//, "");
-        if (shortUnit !== unitName) {
-          contractsByPkgKey.set(
-            shortUnit,
-            (contractsByPkgKey.get(shortUnit) ?? 0) + 1,
-          );
-        }
-      }
-    }
-
-    const getPkgContractCount = (pkg: DetectedWorkspacePackage): number => {
-      const shortName = pkg.name.replace(/^@[^/]+\//, "");
-      const direct =
-        contractsByPkgKey.get(pkg.name) ?? contractsByPkgKey.get(shortName);
-      if (typeof direct === "number") return direct;
-      if (packagesToDisplay.length === 1) return contracts.length;
-      return 0;
-    };
-
-    const maxVisiblePackages = packagesToDisplay.length <= 5 ? packagesToDisplay.length : 4;
-    const visiblePackages = packagesToDisplay.slice(0, maxVisiblePackages);
-    const hiddenPackages = packagesToDisplay.slice(maxVisiblePackages);
-
-    const completedPkgLines: string[] = visiblePackages.map((pkg) => {
-      const count = getPkgContractCount(pkg);
-      const fwHint =
-        pkg.frameworks.length > 0
-          ? ansi.dim(` [${pkg.frameworks.slice(0, 2).join(", ")}]`)
-          : "";
-      return `${ansi.green("✓")} Analyzed ${ansi.bold(pkg.name)}${fwHint} ${ansi.dim("—")} ${ansi.yellowBold(String(count))} contracts discovered`;
-    });
-
-    if (hiddenPackages.length > 0) {
-      const extraContracts = hiddenPackages.reduce(
-        (sum, p) => sum + getPkgContractCount(p),
-        0,
-      );
-      completedPkgLines.push(
-        `${ansi.green("✓")} Analyzed +${hiddenPackages.length} more package${hiddenPackages.length === 1 ? "" : "s"} ${ansi.dim("—")} ${ansi.yellowBold(String(extraContracts))} contracts discovered`,
-      );
-    }
-
-    const timeTag = ansi.dim(` in ${(durationMs / 1000).toFixed(2)}s`);
-    const healthBadge =
-      connectivityRate >= 80
-        ? ansi.green(`● ${connectivityRate.toFixed(1)}% PASS`)
-        : ansi.amber(`▲ ${connectivityRate.toFixed(1)}% WARN`);
-    const shortDb = relative(repoPath, dbPath) || dbPath;
-    const analysisTimestamp = formatAnalysisTimestamp();
-
-    if (isTTY) {
-      // Ensure a minimum of 2 full chomp cycles (4 frame transitions = ~800ms)
-      // plus progressive package-by-package completion reveal
-      const elapsedDuringExtract = Date.now() - animStartMs;
-      const minTotalAnimMs = frameMs * 4;
-      const remainingSteps = Math.max(
-        completedPkgLines.length,
-        elapsedDuringExtract < minTotalAnimMs ? 4 : completedPkgLines.length,
-      );
-
-      let currentFrame: ChompLogoFrame = "chomp";
-      for (let step = 0; step < remainingSteps; step++) {
-        const revealedCount = Math.min(
-          completedPkgLines.length,
-          Math.floor(((step + 1) / remainingSteps) * completedPkgLines.length) || 1,
-        );
-        const frameSide: Record<number, string> = {
-          0: `${ansi.yellowBold("◆")} ${ansi.bold(`Chomping ${repoName}...`)}${isSandbox ? ansi.dim(" [sandbox in-memory]") : ""}`,
-          1: `${ansi.dim("Branch chomped:")} ${gitTag}`,
-          2: ansi.dim("──────────────────────────────────────────────────────────────"),
-        };
-        for (let j = 0; j < revealedCount; j++) {
-          frameSide[3 + j] = completedPkgLines[j];
-        }
-        if (revealedCount < completedPkgLines.length) {
-          const nextPkg = visiblePackages[revealedCount]?.name ?? "remaining packages";
-          frameSide[3 + revealedCount] = `${ansi.yellowBold("▸")} Analyzing ${ansi.bold(nextPkg)}...`;
-        } else {
-          frameSide[3 + revealedCount] = `${ansi.yellowBold("▸")} Wiring ${graph.edges.length.toLocaleString()} structural relationships...`;
-        }
-        drawFrame(currentFrame, frameSide);
-        currentFrame = currentFrame === "open" ? "chomp" : "open";
-        await sleep(frameMs);
-      }
-    }
-
-    // Final settled frame ("open") with Branch chomped at top, package results, and Local chomp storage + timestamp at bottom
-    const finalSide: Record<number, string> = {
-      0: `${ansi.green("✓")} ${ansi.bold(`Chomped ${repoName}`)}${timeTag}`,
-      1: `${ansi.dim("Branch chomped:")} ${gitTag}`,
-      2: ansi.dim("──────────────────────────────────────────────────────────────"),
-    };
-    let rowCursor = 3;
-    for (const line of completedPkgLines) {
-      finalSide[rowCursor++] = line;
-    }
-    finalSide[rowCursor++] = ansi.dim(
-      "──────────────────────────────────────────────────────────────",
-    );
-    finalSide[rowCursor++] =
-      `${ansi.yellowBold("◆")} ${ansi.bold(String(contracts.length))} contracts ${ansi.dim(`(${routesAndTools.length} entrypoints · ${classes.length} classes · ${openConnectors.length} connectors)`)}`;
-    finalSide[rowCursor++] =
-      `${ansi.yellowBold("◆")} ${ansi.bold(graph.edges.length.toLocaleString())} relationships wired  ·  Connectivity: ${healthBadge}${unresolvedCount > 0 ? ansi.dim(` (${unresolvedCount} unresolved)`) : ""}`;
-    finalSide[rowCursor++] =
-      `${ansi.dim("Local chomp storage:")} ${ansi.cyan(shortDb)} ${ansi.dim(`(${analysisTimestamp})`)}`;
-
-    if (isTTY) {
-      drawFrame("open", finalSide);
-    } else {
-      console.log(renderChompFrameWithSideLines("open", finalSide));
-    }
-
-    const coverage = auditFrameworkCoverage(repoPath, graph, excludeWorkspaces);
-    if (coverage.warnings.length > 0) {
-      printFrameworkWarnings(coverage.warnings);
-    }
-    printUnregisteredShapeHint(graph, repoName, coverage.darkFiles);
-
-    return { graph, durationMs };
-  } finally {
-    if (isTTY) {
-      process.stdout.write("\x1b[?25h");
-    }
-  }
-}
-
-export function printBiteReport(opts: BiteReportOptions): void {
-  const { repoName, dbPath, commitSha, branchName, durationMs, graph } = opts;
+  const maxCols = resolveMaxTerminalCols(maxColsOverride);
+  const dividerWidth = Math.max(24, Math.min(72, maxCols - 4));
+  const dividerLine = `  ${ansi.dim("─".repeat(dividerWidth))}`;
 
   const userNodes = graph.nodes.filter((n) => (n.scope ?? "USER") === "USER");
-  const deploymentUnits = userNodes
-    .filter((n) => n.entityType === "DEPLOYMENT_UNIT")
-    .map((n) =>
-      n.name.replace(/^Deployment Unit:\s*/i, "").trim(),
-    );
+  const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
   const contracts = userNodes.filter((n) => n.type === "CONTRACT");
   const routesAndTools = contracts.filter((c) =>
     [
@@ -1109,60 +996,407 @@ export function printBiteReport(opts: BiteReportOptions): void {
   const openConnectors = userNodes.filter((n) => n.type === "OPEN_CONNECTOR");
   const { connectivityRate, unresolvedCount } = computeQuickConnectivity(graph);
 
-  const timeTag =
-    typeof durationMs === "number"
-      ? ansi.dim(` in ${(durationMs / 1000).toFixed(2)}s`)
-      : "";
-  const gitTag = commitSha
-    ? `${ansi.cyan(branchName ?? "detached")} ${ansi.dim(`(${commitSha.slice(0, 7)})`)}`
-    : ansi.dim("untracked");
+  const contractsByPkgKey = new Map<string, number>();
+  for (const c of contracts) {
+    const unitName = resolvePackageNameForNode(c.id, nodeById);
+    if (unitName) {
+      contractsByPkgKey.set(
+        unitName,
+        (contractsByPkgKey.get(unitName) ?? 0) + 1,
+      );
+      const shortUnit = unitName.replace(/^@[^/]+\//, "");
+      if (shortUnit !== unitName) {
+        contractsByPkgKey.set(
+          shortUnit,
+          (contractsByPkgKey.get(shortUnit) ?? 0) + 1,
+        );
+      }
+    }
+  }
+
+  const getPkgContractCount = (pkg: DetectedWorkspacePackage): number => {
+    const shortName = pkg.name.replace(/^@[^/]+\//, "");
+    const direct =
+      contractsByPkgKey.get(pkg.name) ?? contractsByPkgKey.get(shortName);
+    if (typeof direct === "number") return direct;
+    if (packagesToDisplay.length === 1) return contracts.length;
+    return 0;
+  };
+
+  const maxVisiblePackages =
+    packagesToDisplay.length <= 5 ? packagesToDisplay.length : 4;
+  const visiblePackages = packagesToDisplay.slice(0, maxVisiblePackages);
+  const hiddenPackages = packagesToDisplay.slice(maxVisiblePackages);
+
+  const completedPkgLines: string[] = visiblePackages.map((pkg) => {
+    const count = getPkgContractCount(pkg);
+    const fwHint =
+      pkg.frameworks.length > 0
+        ? ansi.dim(` [${pkg.frameworks.slice(0, 2).join(", ")}]`)
+        : "";
+    return truncateAnsiToCols(
+      `  ${ansi.green("✓")} ${ansi.bold(pkg.name)}${fwHint} ${ansi.dim("—")} ${ansi.yellowBold(count.toLocaleString())} nodes`,
+      maxCols,
+    );
+  });
+
+  if (hiddenPackages.length > 0) {
+    const extraContracts = hiddenPackages.reduce(
+      (sum, p) => sum + getPkgContractCount(p),
+      0,
+    );
+    completedPkgLines.push(
+      truncateAnsiToCols(
+        `  ${ansi.green("✓")} +${hiddenPackages.length} more package${hiddenPackages.length === 1 ? "" : "s"} ${ansi.dim("—")} ${ansi.yellowBold(extraContracts.toLocaleString())} nodes`,
+        maxCols,
+      ),
+    );
+  }
+
+  const timeTag = ansi.dim(` in ${(durationMs / 1000).toFixed(2)}s`);
   const healthBadge =
     connectivityRate >= 80
       ? ansi.green(`● ${connectivityRate.toFixed(1)}% PASS`)
-      : ansi.amber(`▲ ${connectivityRate.toFixed(1)}% WARN`);
+      : ansi.amber(`? ${connectivityRate.toFixed(1)}% WARN`);
+  const shortDb = relative(repoPath, dbPath) || dbPath;
 
-  const pkgPreview =
-    deploymentUnits.length <= 5
-      ? deploymentUnits.join(", ")
-      : `${deploymentUnits.slice(0, 5).join(", ")} (+${deploymentUnits.length - 5} more)`;
+  const logoLines = CHOMP_UNICODE_LOGO_LINES.map((rawLine) => {
+    const trimmed = rawLine.trimEnd();
+    return trimmed.length > 0 ? ansi.yellow(trimmed) : "";
+  });
 
-  const analysisTimestamp = formatAnalysisTimestamp();
-
-  console.log(
-    `\n  ${ansi.yellowBold("◆")} ${ansi.bold(`Chomped ${repoName}`)}${timeTag}`,
-  );
-  console.log(
-    `  ${ansi.dim("┌──────────────────────────────────────────────────────────────────┐")}`,
-  );
-  console.log(
-    `  ${ansi.dim("│")}  ${ansi.dim("Branch chomped:")}       ${gitTag}`,
-  );
-  console.log(
-    `  ${ansi.dim("│")}  ${ansi.dim("Packages:")}             ${ansi.bold(String(deploymentUnits.length))} ${ansi.dim(`(${pkgPreview || repoName})`)}`,
-  );
-  console.log(
-    `  ${ansi.dim("│")}  ${ansi.dim("Contracts:")}            ${ansi.bold(String(contracts.length))} ${ansi.dim(`(${routesAndTools.length} entrypoints · ${classes.length} classes · ${openConnectors.length} connectors)`)}`,
-  );
-  console.log(
-    `  ${ansi.dim("│")}  ${ansi.dim("Relationships:")}        ${ansi.bold(String(graph.edges.length))} wired  ·  Connectivity: ${healthBadge}${unresolvedCount > 0 ? ansi.dim(` (${unresolvedCount} unresolved)`) : ""}`,
-  );
-  console.log(
-    `  ${ansi.dim("│")}  ${ansi.dim("Local chomp storage:")}  ${ansi.cyan(dbPath)} ${ansi.dim(`(${analysisTimestamp})`)}`,
-  );
-  console.log(
-    `  ${ansi.dim("└──────────────────────────────────────────────────────────────────┘")}\n`,
+  const metaParts: string[] = [`${ansi.dim("Branch:")} ${gitTag}`];
+  if (fileCount > 0) {
+    metaParts.push(ansi.dim(`${fileCount.toLocaleString()} files`));
+  }
+  metaParts.push(
+    ansi.dim(
+      `${packagesToDisplay.length} package${packagesToDisplay.length === 1 ? "" : "s"}`,
+    ),
   );
 
-  if (opts.repoPath) {
-    const coverage = auditFrameworkCoverage(
-      opts.repoPath,
-      graph,
-      opts.excludeWorkspaces ?? [],
+  const summaryLines = [
+    "",
+    ...logoLines,
+    "",
+    truncateAnsiToCols(
+      `  ${ansi.green("✓")} ${ansi.bold(`Chomped ${repoName}`)}${timeTag}`,
+      maxCols,
+    ),
+    truncateAnsiToCols(`  ${metaParts.join(ansi.dim("  ·  "))}`, maxCols),
+    dividerLine,
+    ...completedPkgLines,
+    dividerLine,
+    truncateAnsiToCols(
+      `  ${ansi.yellowBold("◆")} ${ansi.bold(contracts.length.toLocaleString())} nodes mapped ${ansi.dim(`(${routesAndTools.length} entry points · ${classes.length} classes · ${openConnectors.length} external calls)`)}`,
+      maxCols,
+    ),
+    truncateAnsiToCols(
+      `  ${ansi.yellowBold("◆")} ${ansi.bold(graph.edges.length.toLocaleString())} connections wired  ${ansi.dim("·")}  Coverage: ${healthBadge}${unresolvedCount > 0 ? ansi.dim(` (? ${unresolvedCount} unresolved)`) : ""}`,
+      maxCols,
+    ),
+    truncateAnsiToCols(
+      `  ${ansi.dim("Storage:")} ${ansi.cyan(shortDb)} ${ansi.dim(`(${timestamp})`)}`,
+      maxCols,
+    ),
+    "",
+  ];
+
+  return summaryLines.join("\n");
+}
+
+/**
+ * Runs the 2-frame Chomp mouth animation continuously during code analysis
+ * using a fixed-height <80-column animated block (preventing terminal line-wrap cursor drift)
+ * and settles onto a clean vertically stacked Bite Report summary.
+ */
+export async function runChompExtractionWithAnimation<
+  T extends { graph: RepresentationGraph; durationMs: number } = {
+    graph: RepresentationGraph;
+    durationMs: number;
+  },
+>(opts: ChompExtractionAnimationOptions<T>): Promise<T> {
+  const {
+    repoName,
+    repoPath,
+    targetPath,
+    preFlightFileCount,
+    dbPath,
+    commitSha,
+    branchName,
+    excludeWorkspaces = [],
+    isSandbox = false,
+    writeOutput,
+    executeExtraction,
+  } = opts;
+
+  const emitOutput = writeOutput ?? writeStdoutImmediate;
+
+  const excludedSet = new Set(excludeWorkspaces);
+  const allPackages = detectWorkspacePackages(repoPath);
+  const activePackages = allPackages.filter(
+    (p) =>
+      !excludedSet.has(p.name) &&
+      !excludedSet.has(p.relPath) &&
+      !excludedSet.has(p.name.replace(/^@[^/]+\//, "")),
+  );
+  const packagesToDisplay =
+    activePackages.length > 0 ? activePackages : allPackages;
+
+  const fileCount =
+    typeof preFlightFileCount === "number"
+      ? preFlightFileCount
+      : countAnalyzableFiles(targetPath ?? repoPath, excludeWorkspaces);
+
+  const gitTag = commitSha
+    ? `${ansi.cyan(branchName ?? "detached")} ${ansi.dim(`(${commitSha.slice(0, 7)})`)}`
+    : ansi.dim("untracked");
+
+  const maxCols = resolveMaxTerminalCols();
+  const isTTY = Boolean(!writeOutput && process.stdout.isTTY && !process.env.NO_COLOR);
+  const frameMs = 200;
+  const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
+  let hasRenderedLiveFrame = false;
+
+  // Immediately print & flush expectations banner on large repositories before AST parsing starts
+  if (shouldShowLargeRepoScaleNotice(fileCount, packagesToDisplay.length)) {
+    emitOutput(
+      `\n${formatLargeRepoScaleNotice(fileCount, packagesToDisplay.length, maxCols)}\n`,
     );
-    printFrameworkWarnings(coverage.warnings);
+  }
+
+  const headerLine = `  ${ansi.yellowBold("◆")} ${ansi.bold(`Chomping ${repoName}...`)}${isSandbox ? ansi.dim(" [sandbox in-memory]") : ""}`;
+  const metaParts: string[] = [`${ansi.dim("Branch:")} ${gitTag}`];
+  if (fileCount > 0) {
+    metaParts.push(ansi.dim(`${fileCount.toLocaleString()} files`));
+  }
+  metaParts.push(
+    ansi.dim(
+      `${packagesToDisplay.length} package${packagesToDisplay.length === 1 ? "" : "s"}`,
+    ),
+  );
+  const metaLine = `  ${metaParts.join(ansi.dim("  ·  "))}`;
+
+  const formatStatusRow = (plainStatus: string): string =>
+    `  ${ansi.yellowBold("▸")} ${plainStatus}`;
+
+  const drawLiveFrame = (frame: ChompLogoFrame, statusText: string) => {
+    if (!isTTY) return;
+    const lines = renderLiveExtractionFrameLines(
+      frame,
+      headerLine,
+      metaLine,
+      formatStatusRow(statusText),
+      maxCols,
+    );
+    const prefix = hasRenderedLiveFrame
+      ? `\x1b[${LIVE_EXTRACTION_FRAME_HEIGHT}A\r`
+      : "";
+    const payload = prefix + lines.map((l) => `\x1b[2K${l}\n`).join("");
+    writeStdoutImmediate(payload);
+    hasRenderedLiveFrame = true;
+  };
+
+  if (isTTY) {
+    writeStdoutImmediate("\x1b[?25l");
+  }
+
+  try {
+    let worker: Worker | null = null;
+    const animStartMs = Date.now();
+    const initialStatusPlain =
+      fileCount > 0
+        ? `Scanning ${fileCount.toLocaleString()} source files across ${packagesToDisplay.length} package${packagesToDisplay.length === 1 ? "" : "s"}...`
+        : `Analyzing ${packagesToDisplay[0]?.name ?? repoName}...`;
+
+    if (isTTY) {
+      drawLiveFrame("open", initialStatusPlain);
+
+      const openLogoColored = renderLiveExtractionFrameLines(
+        "open",
+        headerLine,
+        metaLine,
+        "",
+        maxCols,
+      ).slice(0, CHOMP_UNICODE_LOGO_LINES.length + 2);
+      const chompLogoColored = renderLiveExtractionFrameLines(
+        "chomp",
+        headerLine,
+        metaLine,
+        "",
+        maxCols,
+      ).slice(0, CHOMP_UNICODE_LOGO_LINES.length + 2);
+      const clampedHeader = truncateAnsiToCols(headerLine, maxCols);
+      const clampedMeta = truncateAnsiToCols(metaLine, maxCols);
+      const bulletPrefix = isColorEnabled
+        ? "  \x1b[1m\x1b[38;2;250;206;29m▸\x1b[0m "
+        : "  ▸ ";
+
+      try {
+        worker = new Worker(
+          `
+          const fs = require("node:fs");
+          const { parentPort, workerData } = require("node:worker_threads");
+          const {
+            openTopLines,
+            chompTopLines,
+            clampedHeader,
+            clampedMeta,
+            bulletPrefix,
+            initialStatus,
+            lineCount,
+            maxCols,
+            intervalMs,
+            dimStart,
+            dimEnd,
+          } = workerData;
+
+          let statusText = initialStatus;
+          let step = 0;
+          const startedAt = Date.now();
+
+          if (parentPort) {
+            parentPort.on("message", (msg) => {
+              if (msg && typeof msg.status === "string" && msg.status.length > 0) {
+                statusText = msg.status;
+              }
+            });
+          }
+
+          function clampPlain(s, limit) {
+            if (s.length <= limit) return s;
+            return s.slice(0, Math.max(1, limit - 1)) + "…";
+          }
+
+          setInterval(() => {
+            try {
+              const topLines = step % 2 === 0 ? chompTopLines : openTopLines;
+              step++;
+              const elapsedSec = Math.floor((Date.now() - startedAt) / 1000);
+              const timerSuffix = elapsedSec >= 1 ? " (" + elapsedSec + "s)" : "";
+              const availCols = Math.max(12, maxCols - 4 - timerSuffix.length);
+              const body = clampPlain(statusText, availCols);
+              const statusRow =
+                bulletPrefix +
+                body +
+                (timerSuffix ? dimStart + timerSuffix + dimEnd : "");
+              const allLines = [
+                ...topLines,
+                clampedHeader,
+                clampedMeta,
+                statusRow,
+              ];
+              const payload =
+                "\\x1b[" +
+                lineCount +
+                "A\\r" +
+                allLines.map((l) => "\\x1b[2K" + l + "\\n").join("");
+              fs.writeSync(1, payload);
+            } catch {}
+          }, intervalMs);
+          `,
+          {
+            eval: true,
+            workerData: {
+              openTopLines: openLogoColored,
+              chompTopLines: chompLogoColored,
+              clampedHeader,
+              clampedMeta,
+              bulletPrefix,
+              initialStatus: initialStatusPlain,
+              lineCount: LIVE_EXTRACTION_FRAME_HEIGHT,
+              maxCols,
+              intervalMs: frameMs,
+              dimStart: isColorEnabled ? "\x1b[2m" : "",
+              dimEnd: isColorEnabled ? "\x1b[0m" : "",
+            },
+          },
+        );
+      } catch {
+        worker = null;
+      }
+
+      // Yield briefly so terminal stdout and worker thread initialize before synchronous AST parsing starts
+      await sleep(15);
+    } else if (shouldShowLargeRepoScaleNotice(fileCount, packagesToDisplay.length)) {
+      // Allow piped/non-TTY stdout buffer to flush before synchronous AST work begins
+      await sleep(5);
+    }
+
+    const onProgress = (nextStatus: string) => {
+      if (worker) {
+        try {
+          worker.postMessage({ status: nextStatus });
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    let extractRes: T;
+    try {
+      extractRes = await executeExtraction(onProgress);
+    } finally {
+      if (worker) {
+        try {
+          await worker.terminate();
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    const { graph, durationMs } = extractRes;
+
+    if (isTTY) {
+      // Ensure quick extractions still play a crisp 2-chomp animation on the fixed-height block
+      const elapsedDuringExtract = Date.now() - animStartMs;
+      const minTotalAnimMs = frameMs * 3;
+      if (elapsedDuringExtract < minTotalAnimMs) {
+        const quickSteps: ChompLogoFrame[] = ["chomp", "open", "chomp"];
+        for (const frame of quickSteps) {
+          drawLiveFrame(
+            frame,
+            `Wiring ${graph.edges.length.toLocaleString()} structural relationships...`,
+          );
+          await sleep(140);
+        }
+      }
+    }
+
+    const summaryOutput = renderCompletedBiteSummary({
+      repoName,
+      repoPath,
+      dbPath,
+      gitTag,
+      fileCount,
+      packagesToDisplay,
+      graph,
+      durationMs,
+      maxColsOverride: maxCols,
+    });
+
+    if (isTTY && hasRenderedLiveFrame) {
+      emitOutput(
+        `\x1b[${LIVE_EXTRACTION_FRAME_HEIGHT}A\r\x1b[J${summaryOutput}\n`,
+      );
+    } else if (writeOutput) {
+      writeOutput(`${summaryOutput}\n`);
+    } else {
+      console.log(summaryOutput);
+    }
+
+    const coverage = auditFrameworkCoverage(repoPath, graph, excludeWorkspaces);
+    if (coverage.warnings.length > 0) {
+      printFrameworkWarnings(coverage.warnings);
+    }
     printUnregisteredShapeHint(graph, repoName, coverage.darkFiles);
-  } else {
-    printUnregisteredShapeHint(graph, repoName);
+
+    return extractRes;
+  } finally {
+    if (isTTY) {
+      writeStdoutImmediate("\x1b[?25h");
+    }
   }
 }
 
@@ -1341,22 +1575,24 @@ export async function multiSelectPrompt<T = string>(
 export function openBrowserUrl(url: string): void {
   try {
     const platform = process.platform;
+    let child;
     if (platform === "darwin") {
-      const child = spawn("open", [url], { stdio: "ignore", detached: true });
-      child.unref();
+      child = spawn("open", [url], { stdio: "ignore", detached: true });
     } else if (platform === "win32") {
-      const child = spawn("cmd", ["/c", "start", "", url], {
+      child = spawn("cmd", ["/c", "start", "", url], {
         stdio: "ignore",
         detached: true,
       });
-      child.unref();
     } else {
-      const child = spawn("xdg-open", [url], {
+      child = spawn("xdg-open", [url], {
         stdio: "ignore",
         detached: true,
       });
-      child.unref();
     }
+    child.on("error", () => {
+      // Non-fatal in headless Linux / SSH / Docker / WSL environments without xdg-open
+    });
+    child.unref();
   } catch {
     // Non-fatal if browser opener is unavailable
   }

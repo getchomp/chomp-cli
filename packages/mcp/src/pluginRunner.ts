@@ -39,7 +39,7 @@ import {
   type PluginSettingValue,
   type PluginToolDescriptorSummary,
   type RepresentationGraph,
-} from "@chomp/core";
+} from "@getchomp/core";
 import {
   createSQLiteStorage,
   type ChompStorage,
@@ -48,7 +48,7 @@ import {
   type OverlayEvidenceItem,
   type OverlayInputDependency,
   type OverlayLayer,
-} from "@chomp/db";
+} from "@getchomp/db";
 import {
   buildActiveViewUrl,
   resolveViewTargetAltitude,
@@ -235,7 +235,7 @@ export interface ChompPlugin {
    * (participates in `structureFp` even when custom classification rules do not reference overlays).
    */
   isStructuralOverlay?: (overlay: ChompPluginProjectionOverlayLike) => boolean;
-  /** Optional MCP tools owned by this plugin and auto-registered on the `@chomp/mcp` server. */
+  /** Optional MCP tools owned by this plugin and auto-registered on the `@getchomp/mcp` server. */
   mcpTools?: ChompPluginMcpTool[];
   /** Optional terminal summary lines printed by `chomp plugin run <name>`. */
   formatCliSummary?: (res: RunChompPluginResult, ansi: ChompCliAnsiHelpers) => string[];
@@ -324,6 +324,56 @@ const IGNORED_DIRS = new Set([
 ]);
 
 const pluginRegistry = new Map<string, ChompPlugin>();
+const pluginPersistQueues = new Map<string, Promise<unknown>>();
+
+async function serializePluginPersist<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = pluginPersistQueues.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((res) => {
+    release = res;
+  });
+  const chained = prev.catch(() => undefined).then(() => next);
+  pluginPersistQueues.set(key, chained);
+  try {
+    await prev.catch(() => undefined);
+    return await fn();
+  } finally {
+    release();
+    if (pluginPersistQueues.get(key) === chained) {
+      pluginPersistQueues.delete(key);
+    }
+  }
+}
+
+/**
+ * Resolves a plugin by name or merges bare plugin instances with their registered
+ * module metadata (`settingsSchema`, `scanRepoFiles`, `defaultEnabled`, etc.) so direct
+ * callers like `manageLocalShims` or `auditDesignSystem` always honor persisted settings.
+ */
+export function resolveEffectivePlugin(
+  pluginOrName: ChompPlugin | string
+): ChompPlugin | undefined {
+  if (typeof pluginOrName === "string") {
+    return getChompPlugin(pluginOrName);
+  }
+  const registered = getChompPlugin(pluginOrName.name);
+  if (!registered || registered === pluginOrName) {
+    return pluginOrName;
+  }
+  return {
+    ...registered,
+    ...pluginOrName,
+    displayName: pluginOrName.displayName ?? registered.displayName,
+    order: pluginOrName.order ?? registered.order,
+    defaultEnabled: pluginOrName.defaultEnabled ?? registered.defaultEnabled,
+    legacySources: pluginOrName.legacySources ?? registered.legacySources,
+    inspectorScopes: pluginOrName.inspectorScopes ?? registered.inspectorScopes,
+    settingsSchema: pluginOrName.settingsSchema ?? registered.settingsSchema,
+    scanRepoFiles: pluginOrName.scanRepoFiles ?? registered.scanRepoFiles,
+    mcpTools: pluginOrName.mcpTools ?? registered.mcpTools,
+    formatCliSummary: pluginOrName.formatCliSummary ?? registered.formatCliSummary,
+  };
+}
 
 /** Max serialized size of one overlay's presentation; lowest-priority sections are dropped beyond it. */
 export const MAX_PRESENTATION_BYTES = 120_000;
@@ -410,7 +460,7 @@ export function loadPluginSettings(
   repoPath: string | undefined,
   pluginOrName: ChompPlugin | string
 ): Record<string, PluginSettingValue> {
-  const plugin = typeof pluginOrName === "string" ? getChompPlugin(pluginOrName) : pluginOrName;
+  const plugin = resolveEffectivePlugin(pluginOrName);
   if (!plugin) return {};
   let raw: unknown = {};
   if (repoPath) {
@@ -431,7 +481,7 @@ export function savePluginSettings(
   pluginOrName: ChompPlugin | string,
   patch: Record<string, unknown>
 ): Record<string, PluginSettingValue> {
-  const plugin = typeof pluginOrName === "string" ? getChompPlugin(pluginOrName) : pluginOrName;
+  const plugin = resolveEffectivePlugin(pluginOrName);
   if (!plugin) {
     throw new Error(`Unknown Chomp plugin '${String(pluginOrName)}'.`);
   }
@@ -1159,10 +1209,7 @@ export async function runChompPlugin(
   options: RunChompPluginOptions
 ): Promise<RunChompPluginResult> {
   const t0 = Date.now();
-  const plugin =
-    typeof pluginOrName === "string"
-      ? getChompPlugin(pluginOrName)
-      : pluginOrName;
+  const plugin = resolveEffectivePlugin(pluginOrName);
 
   if (!plugin) {
     throw new Error(
@@ -1183,245 +1230,267 @@ export async function runChompPlugin(
     options.repoId ?? repoName.toLowerCase().replace(/[^a-z0-9_-]/g, "_");
   const environment = (options.environment || "default").trim();
   const persist = options.persist ?? true;
-  const dbPath = options.dbPath ?? resolve(repoPath, ".chomp", "graph.db");
+  const dbPath = resolve(options.dbPath ?? resolve(repoPath, ".chomp", "graph.db"));
   const shouldPersistRunRecord =
     options.persistRunRecord ??
     (persist && (!options.storage || existsSync(dirname(dbPath))));
 
-  let ownStorage: ChompStorage | null = null;
-  const storage =
-    options.storage ??
-    (persist || ((!options.graph || !options.existingOverlays) && existsSync(dbPath))
-      ? (ownStorage = createSQLiteStorage(dbPath))
-      : undefined);
+  const executeRun = async (): Promise<RunChompPluginResult> => {
+    let ownStorage: ChompStorage | null = null;
+    const storage =
+      options.storage ??
+      (persist || ((!options.graph || !options.existingOverlays) && existsSync(dbPath))
+        ? (ownStorage = createSQLiteStorage(dbPath))
+        : undefined);
 
-  try {
-    let resolvedRepoId = repoId;
-    let graph = options.graph;
-    if (!graph && storage) {
-      graph = (await storage.getRepresentationGraph(resolvedRepoId)) ?? undefined;
-      if (!graph) {
-        const repos = await storage.listRepositories();
-        if (repos[0]) {
-          resolvedRepoId = repos[0].id;
-          graph = (await storage.getRepresentationGraph(resolvedRepoId)) ?? undefined;
+    try {
+      let resolvedRepoId = repoId;
+      let graph = options.graph;
+      if (!graph && storage) {
+        graph = (await storage.getRepresentationGraph(resolvedRepoId)) ?? undefined;
+        if (!graph) {
+          const repos = await storage.listRepositories();
+          if (repos[0]) {
+            resolvedRepoId = repos[0].id;
+            graph = (await storage.getRepresentationGraph(resolvedRepoId)) ?? undefined;
+          }
         }
       }
-    }
-    if (!graph) {
-      graph = analyzeTarget(
-        repoPath,
-        CORE_EXTRACTOR_VERSION,
-        undefined,
-        options.excludeWorkspaces
-      );
-    }
-
-    const existingOverlays =
-      options.existingOverlays ??
-      (storage ? await storage.getEntityOverlays(resolvedRepoId) : []);
-
-    const runId =
-      options.runId?.trim() ||
-      `${plugin.name}@${plugin.version}:${graph.commitSha || "nogit"}:${Date.now().toString(36)}`;
-
-    const allFiles =
-      plugin.scanRepoFiles === false
-        ? collectPluginStateFiles(repoPath)
-        : collectPluginRepoFiles(repoPath, options.excludeWorkspaces);
-    const acceptedFiles = allFiles.filter((f) => plugin.accepts(f));
-
-    const fileCache = new Map<string, string | null>();
-    const hashCache = new Map<string, OverlayInputDependency | null>();
-
-    const readFile = (relOrAbs: string): string | null => {
-      const key = toPosixPath(relOrAbs);
-      if (fileCache.has(key)) return fileCache.get(key) ?? null;
-      const abs = resolve(repoPath, relOrAbs);
-      if (!existsSync(abs)) {
-        fileCache.set(key, null);
-        return null;
-      }
-      try {
-        const content = readFileSync(abs, "utf8");
-        fileCache.set(key, content);
-        return content;
-      } catch {
-        fileCache.set(key, null);
-        return null;
-      }
-    };
-
-    const hashFile = (relOrAbs: string): OverlayInputDependency | null => {
-      const key = toPosixPath(relOrAbs);
-      if (hashCache.has(key)) return hashCache.get(key) ?? null;
-      const dep = computeFileOverlayHash(repoPath, relOrAbs);
-      hashCache.set(key, dep);
-      return dep;
-    };
-
-    const pluginDir = getPluginStateDir(repoPath, plugin.name);
-    const pluginDirRel = getPluginStateDirRel(plugin.name);
-    const settings = options.settingsOverride
-      ? resolvePluginSettings(plugin.settingsSchema, {
-          ...loadPluginSettings(repoPath, plugin),
-          ...options.settingsOverride,
-        })
-      : loadPluginSettings(repoPath, plugin);
-
-    const readPluginFile = (relPath: string): string | null => {
-      const clean = toPosixPath(relPath).replace(/^\/+/, "");
-      return readFile(`${pluginDirRel}/${clean}`);
-    };
-
-    const writePluginFile = (relPath: string, content: string): string => {
-      const clean = toPosixPath(relPath).replace(/^\/+/, "");
-      const absTarget = resolve(pluginDir, clean);
-      mkdirSync(dirname(absTarget), { recursive: true });
-      writeFileSync(absTarget, content, "utf8");
-      const relKey = `${pluginDirRel}/${clean}`;
-      fileCache.set(relKey, content);
-      hashCache.delete(relKey);
-      return absTarget;
-    };
-
-    const hashPluginFile = (relPath: string): OverlayInputDependency | null => {
-      const clean = toPosixPath(relPath).replace(/^\/+/, "");
-      return hashFile(`${pluginDirRel}/${clean}`);
-    };
-
-    const setActiveView = (spec: PluginActiveViewRequest): string | null =>
-      writePluginActiveView(
-        {
+      if (!graph) {
+        graph = analyzeTarget(
           repoPath,
-          repoId: resolvedRepoId,
-          repoName,
+          CORE_EXTRACTOR_VERSION,
+          undefined,
+          options.excludeWorkspaces
+        );
+      }
+
+      const existingOverlays =
+        options.existingOverlays ??
+        (storage ? await storage.getEntityOverlays(resolvedRepoId) : []);
+
+      const runId =
+        options.runId?.trim() ||
+        `${plugin.name}@${plugin.version}:${graph.commitSha || "nogit"}:${Date.now().toString(36)}`;
+
+      const allFiles =
+        plugin.scanRepoFiles === false
+          ? collectPluginStateFiles(repoPath)
+          : collectPluginRepoFiles(repoPath, options.excludeWorkspaces);
+      const acceptedFiles = allFiles.filter((f) => plugin.accepts(f));
+
+      const fileCache = new Map<string, string | null>();
+      const hashCache = new Map<string, OverlayInputDependency | null>();
+
+      const readFile = (relOrAbs: string): string | null => {
+        const key = toPosixPath(relOrAbs);
+        if (fileCache.has(key)) return fileCache.get(key) ?? null;
+        const abs = resolve(repoPath, relOrAbs);
+        if (!existsSync(abs)) {
+          fileCache.set(key, null);
+          return null;
+        }
+        try {
+          const content = readFileSync(abs, "utf8");
+          fileCache.set(key, content);
+          return content;
+        } catch {
+          fileCache.set(key, null);
+          return null;
+        }
+      };
+
+      const hashFile = (relOrAbs: string): OverlayInputDependency | null => {
+        const key = toPosixPath(relOrAbs);
+        if (hashCache.has(key)) return hashCache.get(key) ?? null;
+        const dep = computeFileOverlayHash(repoPath, relOrAbs);
+        hashCache.set(key, dep);
+        return dep;
+      };
+
+      const pluginDir = getPluginStateDir(repoPath, plugin.name);
+      const pluginDirRel = getPluginStateDirRel(plugin.name);
+      const settings = options.settingsOverride
+        ? resolvePluginSettings(plugin.settingsSchema, {
+            ...loadPluginSettings(repoPath, plugin),
+            ...options.settingsOverride,
+          })
+        : loadPluginSettings(repoPath, plugin);
+
+      const readPluginFile = (relPath: string): string | null => {
+        const clean = toPosixPath(relPath).replace(/^\/+/, "");
+        return readFile(`${pluginDirRel}/${clean}`);
+      };
+
+      const writePluginFile = (relPath: string, content: string): string => {
+        const clean = toPosixPath(relPath).replace(/^\/+/, "");
+        const absTarget = resolve(pluginDir, clean);
+        mkdirSync(dirname(absTarget), { recursive: true });
+        writeFileSync(absTarget, content, "utf8");
+        const relKey = `${pluginDirRel}/${clean}`;
+        fileCache.set(relKey, content);
+        hashCache.delete(relKey);
+        return absTarget;
+      };
+
+      const hashPluginFile = (relPath: string): OverlayInputDependency | null => {
+        const clean = toPosixPath(relPath).replace(/^\/+/, "");
+        return hashFile(`${pluginDirRel}/${clean}`);
+      };
+
+      const setActiveView = (spec: PluginActiveViewRequest): string | null =>
+        writePluginActiveView(
+          {
+            repoPath,
+            repoId: resolvedRepoId,
+            repoName,
+            pluginName: plugin.name,
+            layer: plugin.layer,
+          },
+          { graph, ...spec }
+        );
+
+      const ctx: ChompPluginContext = {
+        repoId: resolvedRepoId,
+        repoName,
+        repoPath,
+        graph,
+        existingOverlays,
+        files: acceptedFiles,
+        environment,
+        runId,
+        pluginDir,
+        pluginDirRel,
+        settings,
+        readFile,
+        readPluginFile,
+        writePluginFile,
+        hashFile,
+        hashPluginFile,
+        evidence: buildOverlayEvidence,
+        resolveSecret: (key) => resolvePluginSecret(plugin, settings, key),
+        setActiveView,
+      };
+
+      const rawResult = await plugin.extract(ctx);
+      const rawOverlays = Array.isArray(rawResult)
+        ? rawResult
+        : (rawResult.overlays ?? []);
+      const summary = Array.isArray(rawResult) ? {} : (rawResult.summary ?? {});
+
+      const enforced = enforcePresentationContract(rawOverlays, plugin.name);
+      const knownEntityIds = new Set<string>([
+        ...graph.nodes.map((n) => n.id),
+        ...graph.edges.map((e) => e.id),
+      ]);
+      if (knownEntityIds.size > 0) {
+        for (const ov of enforced.overlays) {
+          if (!knownEntityIds.has(ov.entityId)) {
+            enforced.warnings.push(
+              `${plugin.name}:${ov.entityId}: overlay targets unknown entityId not present in graph`
+            );
+          }
+        }
+      }
+
+      const normalizedOverlays: EntityOverlayInput[] = enforced.overlays.map((ov) => ({
+        ...ov,
+        repositoryId: ov.repositoryId ?? resolvedRepoId,
+        layer: ov.layer || plugin.layer,
+        source: ov.source || plugin.name,
+        environment: ov.environment || environment,
+        derivation: ov.derivation ?? "EXTRACTED",
+        runId,
+        pruneStaleBySource: ov.pruneStaleBySource ?? true,
+        merge: ov.merge ?? false,
+      }));
+
+      if (persist && storage) {
+        if (normalizedOverlays.length > 0) {
+          await storage.upsertEntityOverlays(normalizedOverlays, {
+            repositoryId: resolvedRepoId,
+            layer: plugin.layer,
+            source: plugin.name,
+            environment,
+            runId,
+            pruneStaleBySource: true,
+          });
+        } else {
+          await storage.pruneEntityOverlays({
+            repositoryId: resolvedRepoId,
+            layer: plugin.layer,
+            source: plugin.name,
+            environment,
+            activeRunId: runId,
+          });
+        }
+        for (const legacySource of plugin.legacySources ?? []) {
+          await storage.pruneEntityOverlays({
+            repositoryId: resolvedRepoId,
+            layer: plugin.layer,
+            source: legacySource,
+            environment,
+            activeRunId: runId,
+          });
+        }
+      }
+
+      const durationMs = Date.now() - t0;
+      if (shouldPersistRunRecord) {
+        writePluginLastRun(repoPath, {
           pluginName: plugin.name,
+          pluginVersion: plugin.version,
           layer: plugin.layer,
-        },
-        { graph, ...spec }
-      );
-
-    const ctx: ChompPluginContext = {
-      repoId: resolvedRepoId,
-      repoName,
-      repoPath,
-      graph,
-      existingOverlays,
-      files: acceptedFiles,
-      environment,
-      runId,
-      pluginDir,
-      pluginDirRel,
-      settings,
-      readFile,
-      readPluginFile,
-      writePluginFile,
-      hashFile,
-      hashPluginFile,
-      evidence: buildOverlayEvidence,
-      resolveSecret: (key) => resolvePluginSecret(plugin, settings, key),
-      setActiveView,
-    };
-
-    const rawResult = await plugin.extract(ctx);
-    const rawOverlays = Array.isArray(rawResult)
-      ? rawResult
-      : (rawResult.overlays ?? []);
-    const summary = Array.isArray(rawResult) ? {} : (rawResult.summary ?? {});
-
-    const enforced = enforcePresentationContract(rawOverlays, plugin.name);
-    const normalizedOverlays: EntityOverlayInput[] = enforced.overlays.map((ov) => ({
-      ...ov,
-      repositoryId: ov.repositoryId ?? resolvedRepoId,
-      layer: ov.layer || plugin.layer,
-      source: ov.source || plugin.name,
-      environment: ov.environment || environment,
-      derivation: ov.derivation ?? "EXTRACTED",
-      runId,
-      pruneStaleBySource: true,
-      merge: ov.merge ?? false,
-    }));
-
-    if (persist && storage) {
-      if (normalizedOverlays.length > 0) {
-        await storage.upsertEntityOverlays(normalizedOverlays, {
-          repositoryId: resolvedRepoId,
-          layer: plugin.layer,
-          source: plugin.name,
-          environment,
+          status: "ok",
           runId,
-          pruneStaleBySource: true,
-        });
-      } else {
-        await storage.pruneEntityOverlays({
-          repositoryId: resolvedRepoId,
-          layer: plugin.layer,
-          source: plugin.name,
-          environment,
-          activeRunId: runId,
+          startedAt,
+          finishedAt: new Date().toISOString(),
+          durationMs,
+          acceptedFileCount: acceptedFiles.length,
+          overlayCount: normalizedOverlays.length,
+          presentationWarnings: enforced.warnings,
         });
       }
-      for (const legacySource of plugin.legacySources ?? []) {
-        await storage.pruneEntityOverlays({
-          repositoryId: resolvedRepoId,
-          layer: plugin.layer,
-          source: legacySource,
-          environment,
-          activeRunId: runId,
-        });
-      }
-    }
 
-    const durationMs = Date.now() - t0;
-    if (shouldPersistRunRecord) {
-      writePluginLastRun(repoPath, {
+      return {
         pluginName: plugin.name,
         pluginVersion: plugin.version,
         layer: plugin.layer,
-        status: "ok",
         runId,
-        startedAt,
-        finishedAt: new Date().toISOString(),
-        durationMs,
         acceptedFileCount: acceptedFiles.length,
         overlayCount: normalizedOverlays.length,
+        overlays: normalizedOverlays,
+        summary,
+        durationMs,
         presentationWarnings: enforced.warnings,
-      });
+      };
+    } catch (err: any) {
+      if (shouldPersistRunRecord) {
+        writePluginLastRun(repoPath, {
+          pluginName: plugin.name,
+          pluginVersion: plugin.version,
+          layer: plugin.layer,
+          status: "error",
+          startedAt,
+          finishedAt: new Date().toISOString(),
+          durationMs: Date.now() - t0,
+          presentationWarnings: [],
+          error: String(err?.message ?? err).slice(0, 1000),
+        });
+      }
+      throw err;
+    } finally {
+      if (ownStorage) {
+        await ownStorage.close();
+      }
     }
+  };
 
-    return {
-      pluginName: plugin.name,
-      pluginVersion: plugin.version,
-      layer: plugin.layer,
-      runId,
-      acceptedFileCount: acceptedFiles.length,
-      overlayCount: normalizedOverlays.length,
-      overlays: normalizedOverlays,
-      summary,
-      durationMs,
-      presentationWarnings: enforced.warnings,
-    };
-  } catch (err: any) {
-    if (shouldPersistRunRecord) {
-      writePluginLastRun(repoPath, {
-        pluginName: plugin.name,
-        pluginVersion: plugin.version,
-        layer: plugin.layer,
-        status: "error",
-        startedAt,
-        finishedAt: new Date().toISOString(),
-        durationMs: Date.now() - t0,
-        presentationWarnings: [],
-        error: String(err?.message ?? err).slice(0, 1000),
-      });
-    }
-    throw err;
-  } finally {
-    if (ownStorage) {
-      await ownStorage.close();
-    }
+  if (persist) {
+    const queueKey = `${dbPath}::${plugin.name}::${environment}`;
+    return serializePluginPersist(queueKey, executeRun);
   }
+  return executeRun();
 }
 
 /**

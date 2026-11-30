@@ -27,7 +27,7 @@ export {
  *                              Ontology v4.0: this table is the SOLE source of truth for file paths —
  *                              files and directories are positional metadata, never `nodes` rows.
  * - `nodes.metadata`           JSON column; strictly reserved for deterministic Layer 0/1 AST facts
- *                              emitted by `@chomp/core` (`runtime`, `bodyHash`, `astCallCount`,
+ *                              emitted by `@getchomp/core` (`runtime`, `bodyHash`, `astCallCount`,
  *                              `inputTypes`, `outputType`, `middlewares`).
  * - `entity_overlays`          Extensible multi-layer & plugin overlay store (`[PAT-DB-03]`) keyed by
  *                              `(entity_id, layer, source, environment)` with `body_hash` staleness
@@ -51,6 +51,7 @@ export function initDatabase(dbPath: string = ':memory:'): Database.Database {
 
   const db = new Database(dbPath);
   db.pragma('journal_mode = WAL');
+  db.pragma('busy_timeout = 5000');
   db.pragma('foreign_keys = ON');
 
   db.exec(`

@@ -1,7 +1,7 @@
 /**
  * packages/mcp/src/designSystem/presentation.ts
  *
- * Builds the Plugin Presentation Contract (`@chomp/core` → `pluginPresentation.ts`) for the
+ * Builds the Plugin Presentation Contract (`@getchomp/core` → `pluginPresentation.ts`) for the
  * design-system plugin: what the HUD card and the package / component inspector sections show.
  * The UI renders this generically; nothing here knows about React and nothing in the UI knows
  * about design-system payload keys ([PAT-VIS-36], [PAT-DS-11]).
@@ -21,12 +21,12 @@ import {
   type PresentationMetric,
   type PresentationSection,
   type PresentationTone,
-} from "@chomp/core";
-import type { EntityOverlayInput } from "@chomp/db";
+} from "@getchomp/core";
+import type { EntityOverlayInput } from "@getchomp/db";
 import type {
   ComponentDesignProfile,
   DesignSystemAnalysisReport,
-} from "../designSystemPlugin.js";
+} from "./types.js";
 import type { FindingRecord } from "./baseline.js";
 
 const LIST_CAP = 40;
@@ -462,6 +462,7 @@ export function buildPackagePresentation(
     generatedAt: new Date().toISOString(),
     summary: {
       status: issueCount === 0 ? "ok" : "warn",
+      headerIndicator: spotlightViews.length > 0 ? "count" : "status",
       badge: gradeBadge(packageScore.score, packageScore.grade),
       issueCount,
       metrics,
@@ -512,7 +513,7 @@ function buildSpotlightViewsForPackage(
         id: "arbitrary-tailwind",
         title: "One-off Tailwind values",
         description: `${totalCount} bracketed or unscaled class${totalCount === 1 ? "" : "es"} across ${nodes.length} component${nodes.length === 1 ? "" : "s"}`,
-        badge: { text: `${nodes.length}`, tone: "warn" },
+        badge: { text: `${totalCount}`, tone: "warn" },
         highlightNodeIds: nodes,
         viewLevel: "package",
         packageName: shortKey,
@@ -550,7 +551,7 @@ function buildSpotlightViewsForPackage(
         id: "hardcoded-literals",
         title: "Hardcoded colors & sizes",
         description: `${totalCount} inline or literal value${totalCount === 1 ? "" : "s"} across ${nodes.length} component${nodes.length === 1 ? "" : "s"}`,
-        badge: { text: `${nodes.length}`, tone: "warn" },
+        badge: { text: `${totalCount}`, tone: "warn" },
         highlightNodeIds: nodes,
         viewLevel: "package",
         packageName: shortKey,
@@ -583,7 +584,7 @@ function buildSpotlightViewsForPackage(
         id: "shared-atoms",
         title: "Raw HTML instead of shared components",
         description: `${totalCount} raw element${totalCount === 1 ? "" : "s"} across ${nodes.length} component${nodes.length === 1 ? "" : "s"}`,
-        badge: { text: `${nodes.length}`, tone: "warn" },
+        badge: { text: `${totalCount}`, tone: "warn" },
         highlightNodeIds: nodes,
         viewLevel: "package",
         packageName: shortKey,
@@ -615,7 +616,7 @@ function buildSpotlightViewsForPackage(
         id: "prop-composability",
         title: "Prop & layout overrides",
         description: `${totalCount} composability or call-site override issue${totalCount === 1 ? "" : "s"} across ${nodes.length} component${nodes.length === 1 ? "" : "s"}`,
-        badge: { text: `${nodes.length}`, tone: "warn" },
+        badge: { text: `${totalCount}`, tone: "warn" },
         highlightNodeIds: nodes,
         viewLevel: "package",
         packageName: shortKey,
@@ -653,7 +654,7 @@ function buildSpotlightViewsForPackage(
         id: "duplicate-ui",
         title: "Duplicate markup & parallel components",
         description: `${groupCount} consolidation group${groupCount === 1 ? "" : "s"} across ${nodes.length} component${nodes.length === 1 ? "" : "s"}`,
-        badge: { text: `${nodes.length}`, tone: "info" },
+        badge: { text: `${groupCount}`, tone: "info" },
         highlightNodeIds: nodes,
         viewLevel: "package",
         packageName: shortKey,
@@ -835,25 +836,101 @@ export function buildComponentPresentation(
     });
   }
 
+  if (profile.magicSpacingUtilities.length > 0) {
+    issueCount += profile.magicSpacingUtilities.length;
+    const uniqueMagic = [...new Set(profile.magicSpacingUtilities.map((m) => m.className))];
+    kvItems.push({
+      label: "Magic spacing",
+      value: uniqueMagic.join(", "),
+      mono: true,
+      tone: "warn",
+    });
+  }
+
+  if (profile.undefinedCssClasses.length > 0) {
+    issueCount += profile.undefinedCssClasses.length;
+    kvItems.push({
+      label: "Undefined CSS",
+      value: profile.undefinedCssClasses.join(", "),
+      mono: true,
+      tone: "bad",
+    });
+  }
+
+  if (profile.nestedInteractive.length > 0) {
+    issueCount += profile.nestedInteractive.length;
+    kvItems.push({
+      label: "Nested interactive",
+      value: profile.nestedInteractive.map((n) => `${n.outerTag} > ${n.innerTag}`).join(", "),
+      tone: "warn",
+    });
+  }
+
+  if (profile.siblingAtomOverlaps.length > 0) {
+    issueCount += profile.siblingAtomOverlaps.length;
+    kvItems.push({
+      label: "Overlapping atom",
+      value: profile.siblingAtomOverlaps.map((o) => `Overlaps <${o.atomTarget}>`).join(", "),
+      tone: "warn",
+    });
+  }
+
+  const warnShapes = profile.unextractedShapes.filter((s) => s.tone === "warn");
+  if (warnShapes.length > 0) {
+    issueCount += warnShapes.length;
+    kvItems.push({
+      label: "Unextracted UI",
+      value: [...new Set(warnShapes.map((s) => s.shapeKind))].join(", "),
+      tone: "warn",
+    });
+  }
+
+  const subtreeIssueCount = profile.health?.subtreeIssueCount ?? 0;
+  const descendantOffenders = profile.health?.descendantOffenders ?? [];
+
   const hasSignal =
     issueCount > 0 ||
+    subtreeIssueCount > 0 ||
     styling.length > 0 ||
     profile.tokensConsumed.length > 0 ||
     profile.atomicTier !== "UTILITY";
   if (!hasSignal) return null;
+
+  const badge =
+    issueCount > 0
+      ? {
+          text: `${issueCount} finding${issueCount === 1 ? "" : "s"}`,
+          tone: "warn" as const,
+        }
+      : subtreeIssueCount > 0
+        ? {
+            text: `Aligned · ${subtreeIssueCount} in subtree`,
+            tone: "info" as const,
+          }
+        : { text: "Aligned", tone: "good" as const };
+
+  const blocks: PresentationBlock[] = [{ kind: "keyValue", items: kvItems }];
+  if (descendantOffenders.length > 0) {
+    blocks.push({
+      kind: "list",
+      title: "Subtree findings",
+      totalCount: descendantOffenders.length,
+      items: descendantOffenders.slice(0, VISIBLE).map((off) => ({
+        label: off.label,
+        detail: `${off.directIssueCount} finding${off.directIssueCount === 1 ? "" : "s"} · score ${off.directScore}`,
+        tone: off.directScore < 60 ? "bad" : "warn",
+        entityId: off.entityId,
+        filePath: off.filePath,
+      })),
+    });
+  }
 
   return {
     version: PLUGIN_PRESENTATION_VERSION,
     generatedAt: new Date().toISOString(),
     summary: {
       status: issueCount === 0 ? "ok" : "warn",
-      badge:
-        issueCount === 0
-          ? { text: "Aligned", tone: "good" }
-          : {
-              text: `${issueCount} finding${issueCount === 1 ? "" : "s"}`,
-              tone: "warn",
-            },
+      badge,
       issueCount,
     },
     sections: [
@@ -861,7 +938,7 @@ export function buildComponentPresentation(
         id: "design-system",
         title: "Design system",
         priority: 1,
-        blocks: [{ kind: "keyValue", items: kvItems }],
+        blocks,
       },
     ],
   };

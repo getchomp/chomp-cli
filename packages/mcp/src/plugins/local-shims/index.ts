@@ -14,7 +14,7 @@
 
 import { existsSync } from "node:fs";
 import { z } from "zod";
-import { SHIM_OVERLAY_LAYER, applyShimOverlaysToGraph } from "@chomp/core";
+import { SHIM_OVERLAY_LAYER, applyShimOverlaysToGraph } from "@getchomp/core";
 import {
   LEGACY_LOCAL_SHIMS_FILE_REL,
   LOCAL_SHIMS_FILE_REL,
@@ -33,17 +33,15 @@ export const localShimsPluginModule = defineChompPlugin({
   settingsSchema: [
     {
       key: "includeConfigShims",
-      label: "Include chomp.config.json shims",
-      description:
-        "Also evaluate shared team shims declared under chomp.config.json#shims alongside .chomp/plugins/local-shims/shims.json.",
+      label: "Include config bridges",
+      description: "Load shared bridges from chomp.config.json.",
       kind: "boolean",
       defaultValue: true,
     },
     {
       key: "showUnresolvedHotspotLens",
-      label: "Surface unresolved call hotspot lens",
-      description:
-        "Include the Unresolved Call Hotspots Spotlight view and table in the HUD and Package Inspector.",
+      label: "Show unresolved patterns view",
+      description: "List unresolved patterns in the HUD and package inspector.",
       kind: "boolean",
       defaultValue: true,
     },
@@ -75,7 +73,7 @@ export const localShimsPluginModule = defineChompPlugin({
       return applyShimOverlaysToGraph(ctx.graph, provisionalOverlays, { enabled: true });
     }
 
-    if (ctx.overlays.length > 0) {
+    if (!ctx.repoPath && ctx.overlays.length > 0) {
       return applyShimOverlaysToGraph(ctx.graph, ctx.overlays, { enabled: true });
     }
 
@@ -85,7 +83,7 @@ export const localShimsPluginModule = defineChompPlugin({
     const s = res.summary ?? {};
     if (typeof s.activeShims !== "number") return [];
     return [
-      `${ansi.dim("Local Shims:")}   ${ansi.bold(String(s.activeShims))} active / ${s.configuredShims ?? 0} configured  ·  ${
+      `${ansi.dim("Bridges:")}       ${ansi.bold(String(s.activeShims))} active / ${s.configuredShims ?? 0} configured  ·  ${
         (s.unmatchedShims ?? 0) === 0
           ? ansi.green("0 unmatched")
           : ansi.yellow(`${s.unmatchedShims} unmatched`)
@@ -101,7 +99,7 @@ export const localShimsPluginModule = defineChompPlugin({
     {
       name: "chomp_local_shims",
       description:
-        `USER-DEFINED LOCAL GRAPH SHIMS PLUGIN (\`L1_SHIMS\`, [PAT-DB-03], [PAT-DB-05], [PAT-VIS-15], [PAT-VIS-36], [PAT-MCP-09], [PAT-MCP-10]): Inspects, suggests, validates, upserts, or removes local runtime/DI graph shims in \`${LOCAL_SHIMS_FILE_REL}\` (plus read-only \`chomp.config.json#shims\`) and refreshes the \`local-shims\` Layer 1 plugin overlays in \`.chomp/graph.db\` WITHOUT mutating deterministic Layer 0 AST nodes or edges. Use \`action: 'suggest'\` to list unresolved call hotspots (\`▲ N unresolved\`) with candidate targets, \`action: 'validate'\` to dry-run shims, \`action: 'upsert'\` to persist shims and project \`INFERRED\` bridges across story lanes, health gates, blast radius, and \`chomp_get_diff\`, or \`action: 'remove'\` to delete shims. For repeatable AST syntax conventions across files, prefer \`chomp_get_conventions\` + \`chomp.config.json#conventions\`.`,
+        `BRIDGES PLUGIN: Inspects, suggests, validates, upserts, or removes local runtime/DI map bridges in \`${LOCAL_SHIMS_FILE_REL}\` (plus read-only \`chomp.config.json#shims\`) and refreshes the Bridges (\`local-shims\`) plugin overlays in \`.chomp/graph.db\` without mutating extracted AST nodes or edges. Use \`action: 'suggest'\` to list unresolved call hotspots (\`? N unresolved\`) with candidate targets, \`action: 'validate'\` to dry-run bridges, \`action: 'upsert'\` to persist bridges across story flows, health checks, blast radius, and \`chomp_get_diff\`, or \`action: 'remove'\` to delete bridges. For repeatable syntax conventions across files, prefer \`chomp_get_conventions\` + \`chomp.config.json#conventions\`.`,
       inputSchema: {
         action: z
           .enum(["status", "suggest", "validate", "upsert", "remove", "run"])
@@ -156,6 +154,10 @@ export const localShimsPluginModule = defineChompPlugin({
                 .describe("Target external exit descriptor (reuses matching OPEN_CONNECTOR or creates an L1_SHIMS synthetic connector)"),
               entityType: z.string().optional().describe("Relationship entityType (defaults to 'CALL')"),
               edgeName: z.string().optional().describe("Optional custom display name for the shimmed relationship"),
+              label: z
+                .string()
+                .optional()
+                .describe("Optional short adapter name shown in the station card header (e.g., 'Billing OpenAPI')"),
               rationale: z
                 .string()
                 .optional()
@@ -174,6 +176,13 @@ export const localShimsPluginModule = defineChompPlugin({
         clearAll: z.boolean().optional().describe("Alias for clear_all (camelCase)"),
         packageName: z.string().optional().describe("Optional package filter when action is 'suggest'"),
         package_name: z.string().optional().describe("Alias for packageName (snake_case)"),
+        include_dynamic: z
+          .boolean()
+          .optional()
+          .describe(
+            "When true with action 'suggest', also includes runtime parameter/callback DYNAMIC_BOUNDARY calls. Leave false (default) to strictly target unhandled patterns and external specs."
+          ),
+        includeDynamic: z.boolean().optional().describe("Alias for include_dynamic (camelCase)"),
         create_view: z
           .boolean()
           .optional()
@@ -196,6 +205,7 @@ export const localShimsPluginModule = defineChompPlugin({
         const action = args.action ?? "status";
         const mutatesOverlays = action === "upsert" || action === "remove" || action === "run";
         const pkgName = args.packageName ?? args.package_name;
+        const includeDynamic = args.include_dynamic ?? args.includeDynamic;
 
         const result = mutatesOverlays
           ? await ctx.withStorage((storage) =>
@@ -210,6 +220,7 @@ export const localShimsPluginModule = defineChompPlugin({
                 shimIds: args.shim_ids ?? args.shimIds,
                 clearAll: args.clear_all ?? args.clearAll,
                 packageName: pkgName,
+                includeDynamic,
               })
             )
           : await manageLocalShims({
@@ -222,6 +233,7 @@ export const localShimsPluginModule = defineChompPlugin({
               shimIds: args.shim_ids ?? args.shimIds,
               clearAll: args.clear_all ?? args.clearAll,
               packageName: pkgName,
+              includeDynamic,
             });
 
         if (mutatesOverlays) {
@@ -245,8 +257,8 @@ export const localShimsPluginModule = defineChompPlugin({
 
           if (highlightIds.length > 0) {
             ctx.setActiveView({
-              title: action === "suggest" ? "Unhandled call hotspots" : "Active custom links",
-              description: `Action: ${action} | Highlighted ${highlightIds.length} station(s)`,
+              title: action === "suggest" ? "Unhandled patterns" : "Active adapters",
+              description: `Action: ${action} | Highlighted ${highlightIds.length} node(s)`,
               highlightNodeIds: highlightIds,
               ...(pkgName ? { viewLevel: "package" as const, packageName: pkgName } : {}),
               graph: projected,

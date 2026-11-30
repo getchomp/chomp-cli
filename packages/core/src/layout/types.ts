@@ -1,22 +1,40 @@
 /**
- * packages/cli/src/visualizer/types.ts
+ * packages/core/src/layout/types.ts
  *
- * Shared types for the modular visualization pipeline.
- * These are internal pipeline types — NOT part of the core ontology.
+ * Pure layout & wire protocol interfaces shared between `@chomp/cli` and
+ * `apps/cloud-layout-worker` (zero DB, FS, or Express dependencies).
+ *
+ * Note: `packages/core/src/types/ontology.ts` remains the canonical ontology authority.
  */
 
-import type { ContractPortValves } from "@chomp/core";
+import type { GraphDelta } from "../types/diff.js";
+import type { ContractPortValves, RepresentationGraph } from "../types/ontology.js";
+import type { ChompRulesConfig } from "./ruleMatcher.js";
 
 // ---------------------------------------------------------------------------
 // Working intermediate types (pre-layout)
 // ---------------------------------------------------------------------------
 
-export type NodeRole = "INGRESS" | "INGRESS_RETURN" | "TRANSIT" | "RETURN" | "EGRESS" | "CORE" | "ISLAND";
+export type NodeRole =
+  | "INGRESS"
+  | "INGRESS_RETURN"
+  | "TRANSIT"
+  | "RETURN"
+  | "EGRESS"
+  | "CORE"
+  | "ISLAND";
 
 export type DiffVisualStatus = "ADDED" | "REMOVED" | "MODIFIED" | "UNCHANGED";
 
 export interface DiffSummaryStats {
   baseCommitSha?: string;
+  baseRef?: string;
+  baseCommitMessage?: string;
+  targetCommitSha?: string;
+  targetRef?: string;
+  targetCommitMessage?: string;
+  isWorkingTreeSnapshot?: boolean;
+  snapshotAt?: string;
   addedNodes: number;
   modifiedNodes: number;
   removedNodes: number;
@@ -143,6 +161,12 @@ export interface WorkingNode {
   callerCount?: number;
   /** Non-transit internal helper functions & local side-effects folded into this station. */
   foldedFunctions?: FoldedFunctionItem[];
+  /** True when this entity was synthesized or bridged onto the board via a `USER_SHIM` custom adapter. */
+  isShimmed?: boolean;
+  /** Human-readable adapter label displayed in the solid+diagonal station header strip when `isShimmed` is true. */
+  shimLabel?: string;
+  /** Subset of `badges` whose underlying folded entity was linked via a `USER_SHIM` custom adapter. */
+  shimmedBadges?: string[];
 }
 
 export interface FoldedFunctionItem {
@@ -156,6 +180,7 @@ export interface FoldedFunctionItem {
   filePath?: string;
   lineNumber?: number;
   callerCount?: number;
+  isShimmed?: boolean;
 }
 
 export interface UnresolvedCallItem {
@@ -201,6 +226,7 @@ export interface MicroNodeItem {
   parentLabel?: string;
   diffStatus?: DiffVisualStatus;
   status?: EdgeStatus;
+  isShimmed?: boolean;
   relX: number;
   relY: number;
 }
@@ -297,6 +323,8 @@ export interface LayoutEntitlement {
   lockedStationCount?: number;
 }
 
+export type ChompEntitlement = LayoutEntitlement;
+
 export interface MacroPackageEdge {
   id: string;
   sourcePkg: string;
@@ -305,6 +333,8 @@ export interface MacroPackageEdge {
   pinCount: number;
   status?: "DETERMINISTIC" | "INFERRED";
   diffStatus?: DiffVisualStatus;
+  /** Pre-routed obstacle-free orthogonal polyline in Macro Grid coordinates (`[PAT-VIS-34]`). */
+  points?: Array<{ x: number; y: number }>;
 }
 
 /** The canonical layout payload returned by GET /api/layout. */
@@ -338,3 +368,19 @@ export interface LayoutData {
   entitlement?: LayoutEntitlement;
 }
 
+// ---------------------------------------------------------------------------
+// Stateless Cloud Layout Wire Protocol Types
+// ---------------------------------------------------------------------------
+
+export interface StatelessLayoutRequest {
+  schemaVersion: "1.0";
+  graph: RepresentationGraph;
+  diffDelta?: GraphDelta;
+  rulesConfig?: ChompRulesConfig;
+  overlays?: EntityOverlayItem[];
+}
+
+export interface StatelessLayoutResponse {
+  schemaVersion: "1.0";
+  layout: LayoutData;
+}

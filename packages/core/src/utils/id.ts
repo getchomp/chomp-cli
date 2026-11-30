@@ -17,52 +17,9 @@ import {
   resolveBoundaryForFile,
   type WorkspaceRegistry,
 } from '../extractor/workspaceResolver.js';
+import { cjsContractEntityId, stableEntityId } from './entityHash.js';
 
-/**
- * Produces a deterministic, stable 12-char hex ID for a structural entity.
- *
- * Under the Catalyst Hash Invariant ([PAT-EXT-06], [PAT-EXT-19]), `BOUNDARY` and `CONTRACT`
- * identities are derived from `(logicalBoundaryScope, entityType, canonicalName)` rather than
- * physical `filePath`. Moving a contract or class between files inside the same
- * `DEPLOYMENT_UNIT` / `NAMESPACE` preserves its SHA-256 ID so attached metadata
- * (`chomp_enrich_nodes`), saved views, and Layer 1/2/3 links do not break on file reorganization.
- *
- * Formula: `SHA-256("${entityType}:${logicalBoundaryScope}:${canonicalName}").slice(0, 12)`
- *
- * Collision risk is negligible at 12 hex chars (48 bits of hash space) for the expected
- * entity counts of any single repository analysis run.
- *
- * @param logicalBoundaryScope Logical boundary scope (e.g. `@chomp/core`, `@chomp/core::Namespace: Utils`,
- *                             or relationship/connector scope key).
- * @param entityType           Primitive category (`BOUNDARY` | `CONTRACT` | `RELATIONSHIP` | `OPEN_CONNECTOR`).
- * @param canonicalName        Canonical entity name (e.g. `Exported Function: analyzeTarget`).
- * @returns Deterministic 12-character lowercase hexadecimal SHA-256 prefix.
- */
-export function stableEntityId(
-  logicalBoundaryScope: string,
-  entityType: string,
-  canonicalName: string
-): string {
-  return createHash('sha256')
-    .update(`${entityType}:${logicalBoundaryScope}:${canonicalName}`)
-    .digest('hex')
-    .slice(0, 12);
-}
-
-/**
- * Produces a deterministic 12-char hex ID for a CommonJS export contract (`contract.commonjs-export`),
- * scoping by `(logicalBoundaryScope, normalizedRelativePath, canonicalName)` so CommonJS modules
- * in the same deployment unit that export identically named prototype methods (`set`, `get`, `render`,
- * `default`) do not collide.
- */
-export function cjsContractEntityId(
-  logicalBoundaryScope: string,
-  relativeFilePath: string,
-  canonicalName: string
-): string {
-  const normRel = relativeFilePath.replace(/\\/g, '/');
-  return stableEntityId(`${logicalBoundaryScope}::${normRel}`, 'CONTRACT', canonicalName);
-}
+export { cjsContractEntityId, stableEntityId };
 
 let activeCollidingContractKeys: ReadonlySet<string> | null = null;
 let activeCollidingBoundaryKeys: ReadonlySet<string> | null = null;

@@ -23,55 +23,37 @@
  *      against a pinned baseline snapshot ("Query Before Write, Diff After Write").
  */
 
+
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { basename, dirname, posix as posixPath, resolve } from "node:path";
-import ts from "typescript";
+import { analyzeTarget, type RepresentationGraph, type StructuralNode } from "@getchomp/core";
 import {
-  LESS_AT_RULE_KEYWORDS,
-  deriveComponentNameFromPath,
-  detectStylesheetSyntax,
-  extractEmbeddedStyleBlocks,
-  extractPreprocessorVarReferences,
-  isPreprocessedUiComponentFile,
-  isSupportedStylesheetFile,
-  preprocessUiComponentToTsx,
-  stripStylesheetCommentsPreservingLines,
-  type StylesheetSyntax,
-} from "./designSystem/preprocessors.js";
+  type EntityOverlayInput,
+  type OverlayEvidenceItem,
+  type OverlayInputDependency,
+} from "@getchomp/db";
+import { packageMatchesFilter } from "./intelligence.js";
 import {
-  compositeOver,
-  computeRelativeLuminance,
-  computeWcagContrastRatio,
-  looksLikeColorLiteral,
-  parseCssColorString,
-  rgbaToHex,
-  type RgbaColor,
-} from "./designSystem/color.js";
+  loadPluginSettings,
+  registerChompPlugin,
+  resolveRepoName,
+  runChompPlugin,
+  type ChompPlugin,
+  type ChompPluginContext,
+} from "./pluginRunner.js";
 import {
-  DEFAULT_ATOM_CATALOG,
-  DEFAULT_DESIGN_SYSTEM_CONFIG,
-  compileRegexes,
-  detectFrontendScope,
-  globToRegExp,
-  resolveDesignSystemConfig,
-  type AtomDefinition,
-  type AtomMatcher,
-  type DesignSystemConfig,
-  type ResolvedDesignSystemConfig,
-} from "./designSystem/config.js";
+  TAILWIND_DEFAULT_PALETTES,
+  isTailwindUtilityToken,
+  scanTsxOrTsFile,
+  type ElementStyleSnapshot,
+  type ScanOptions,
+  type ScannedComponentBucket,
+  type ScannedFileAstResult,
+  type TailwindTypographyUsageGroup,
+} from "./designSystem/astScanner.js";
 import {
-  clusterLiteralValues,
-  arbitraryTailwindValue,
-  extractColorLiterals,
-  extractLengthLiterals,
-  isLengthSensitiveProperty,
-  type DerivedTokenProposal,
-  type LiteralValueOccurrence,
-  type ResolvedTokenValue,
-} from "./designSystem/valueClusters.js";
-import { deriveTokenTiers, isScaleStepTokenName } from "./designSystem/tokens.js";
-import {
+  checkWorkingTreeClean,
   countFindings,
   diffFindings,
   findingKey,
@@ -79,3677 +61,205 @@ import {
   resolveBaselinePath,
   totalsByCategory,
   writeBaselineSnapshot,
-  checkWorkingTreeClean,
   type DesignSystemBaselineSnapshot,
   type FindingRecord,
   type WorkingTreeCheck,
 } from "./designSystem/baseline.js";
-import { attachDesignSystemPresentations } from "./designSystem/presentation.js";
-import { analyzeTarget, type RepresentationGraph, type StructuralNode } from "@chomp/core";
 import {
-  createSQLiteStorage,
-  type EntityOverlayInput,
-  type EntityOverlayRecord,
-  type OverlayEvidenceItem,
-  type OverlayInputDependency,
-} from "@chomp/db";
-import {
-  buildOverlayEvidence,
-  registerChompPlugin,
-  resolveRepoName,
-  runChompPlugin,
-  type ChompPlugin,
-  type ChompPluginContext,
-} from "./pluginRunner.js";
-
-export type TokenTier = "primitive" | "semantic" | "component";
-export type ThemeContext = "root" | "dark" | "light" | "theme-bridge";
-export type StylingConvention =
-  | "css-classes"
-  | "css-modules"
-  | "css-in-js"
-  | "tailwind"
-  | "inline-style"
-  | "pixi-canvas";
-
-export type AtomicTier =
-  | "ROUTE"
-  | "TEMPLATE"
-  | "ORGANISM"
-  | "MOLECULE"
-  | "ATOM"
-  | "UTILITY";
-
-export type AtomicClassificationSource =
-  | "convention-table"
-  | "renders-topology"
-  | "ast-footprint";
-
-/**
- * Declarative, framework-agnostic UI role convention row modeled after
- * `@chomp/core`'s `ConventionRow` table product architecture.
- * Supports Next.js, Remix, React Router, Astro, Vite/SPA, Vue/Nuxt, SvelteKit,
- * SwiftUI, and standard Atomic Design directory conventions without hardcoding
- * a single framework.
- */
-export interface UiRoleConventionRow {
-  id: string;
-  framework: string;
-  role: AtomicTier;
-  entityTypes?: string[];
-  patternIdPrefixes?: string[];
-  filePathPatterns?: RegExp[];
-}
-
-export const UI_ROLE_CONVENTIONS: readonly UiRoleConventionRow[] = [
-  {
-    id: "nextjs.route",
-    framework: "Next.js",
-    role: "ROUTE",
-    entityTypes: ["NEXTJS_PAGE"],
-    patternIdPrefixes: ["nextjs.page", "nextjs.app-page", "nextjs.pages-page"],
-    filePathPatterns: [
-      /(?:^|\/)app\/(?:.*\/)?page\.(?:tsx|jsx|ts|js)$/i,
-      /(?:^|\/)pages\/(?!_app|_document|api\/).+\.(?:tsx|jsx|ts|js)$/i,
-    ],
-  },
-  {
-    id: "nextjs.template",
-    framework: "Next.js",
-    role: "TEMPLATE",
-    entityTypes: ["NEXTJS_LAYOUT"],
-    patternIdPrefixes: ["nextjs.layout", "nextjs.template"],
-    filePathPatterns: [
-      /(?:^|\/)app\/(?:.*\/)?(?:layout|template)\.(?:tsx|jsx|ts|js)$/i,
-      /(?:^|\/)pages\/(?:_app|_document)\.(?:tsx|jsx|ts|js)$/i,
-    ],
-  },
-  {
-    id: "remix-react-router.route",
-    framework: "Remix / React Router",
-    role: "ROUTE",
-    entityTypes: ["REMIX_ROUTE", "REACT_ROUTER_ROUTE", "ROUTE_MODULE"],
-    patternIdPrefixes: ["remix.route", "react-router.route"],
-    filePathPatterns: [
-      /(?:^|\/)routes\/[^/]+\.(?:tsx|jsx|ts|js)$/i,
-      /(?:^|\/)routes\/.+\/route\.(?:tsx|jsx|ts|js)$/i,
-    ],
-  },
-  {
-    id: "astro-svelte-vue.route",
-    framework: "Astro / SvelteKit / Nuxt",
-    role: "ROUTE",
-    entityTypes: ["ASTRO_PAGE", "SVELTEKIT_PAGE", "NUXT_PAGE", "VUE_PAGE"],
-    patternIdPrefixes: ["astro.page", "sveltekit.page", "nuxt.page", "vue.page"],
-    filePathPatterns: [
-      /(?:^|\/)routes\/(?:.*\/)?\+page\.(?:svelte|ts|js)$/i,
-      /(?:^|\/)pages\/.+\.(?:astro|vue|svelte)$/i,
-    ],
-  },
-  {
-    id: "astro-svelte-vue.template",
-    framework: "Astro / SvelteKit / Nuxt",
-    role: "TEMPLATE",
-    entityTypes: ["ASTRO_LAYOUT", "SVELTEKIT_LAYOUT", "NUXT_LAYOUT"],
-    patternIdPrefixes: ["astro.layout", "sveltekit.layout", "nuxt.layout"],
-    filePathPatterns: [
-      /(?:^|\/)routes\/(?:.*\/)?\+layout\.(?:svelte|ts|js)$/i,
-      /(?:^|\/)layouts\/.+\.(?:astro|vue|svelte|tsx|jsx)$/i,
-    ],
-  },
-  {
-    id: "generic-spa.route",
-    framework: "Generic SPA / Views",
-    role: "ROUTE",
-    entityTypes: ["ROUTE", "SCREEN", "PAGE", "VIEW_SCREEN"],
-    patternIdPrefixes: ["spa.route", "spa.screen", "swiftui.screen"],
-    filePathPatterns: [
-      /(?:^|\/)(?:screens|views|pages)\/[^/]+(?:Page|Screen|View|Route)\.(?:tsx|jsx|vue|svelte|swift)$/i,
-    ],
-  },
-  {
-    id: "generic-ui.template",
-    framework: "Generic UI",
-    role: "TEMPLATE",
-    entityTypes: ["LAYOUT", "TEMPLATE", "APP_SHELL"],
-    patternIdPrefixes: ["ui.layout", "ui.template"],
-    filePathPatterns: [
-      /(?:^|\/)(?:templates|shells|layouts)\/[^/]+\.(?:tsx|jsx|vue|svelte)$/i,
-    ],
-  },
-  {
-    id: "atomic-dir.atom",
-    framework: "Atomic Design Convention",
-    role: "ATOM",
-    entityTypes: ["UI_ATOM", "UI_PRIMITIVE"],
-    patternIdPrefixes: ["ui.atom", "ui.primitive"],
-    filePathPatterns: [
-      /(?:^|\/)(?:atoms|primitives|components\/ui|ui\/primitives)\/[^/]+\.(?:tsx|jsx|vue|svelte)$/i,
-    ],
-  },
-  {
-    id: "atomic-dir.molecule",
-    framework: "Atomic Design Convention",
-    role: "MOLECULE",
-    entityTypes: ["UI_MOLECULE"],
-    patternIdPrefixes: ["ui.molecule"],
-    filePathPatterns: [
-      /(?:^|\/)molecules\/[^/]+\.(?:tsx|jsx|vue|svelte)$/i,
-    ],
-  },
-  {
-    id: "atomic-dir.organism",
-    framework: "Atomic Design Convention",
-    role: "ORGANISM",
-    entityTypes: ["UI_ORGANISM"],
-    patternIdPrefixes: ["ui.organism"],
-    filePathPatterns: [
-      /(?:^|\/)(?:organisms|features|widgets)\/[^/]+\.(?:tsx|jsx|vue|svelte)$/i,
-    ],
-  },
-];
-
-export interface ComponentPropSignature {
-  name: string;
-  type: string;
-  required: boolean;
-  /** Values of a string-literal union prop (e.g. `variant: "primary" | "ghost"`), when statically visible. */
-  variants?: string[];
-}
-
-export interface JsxCallSiteRecord {
-  targetComponent: string;
-  filePath: string;
-  lineNumber: number;
-  snippet: string;
-  passedProps: string[];
-  hasInlineStyleOverride: boolean;
-  inlineStyleProps: string[];
-  arbitraryTailwindOverrides: string[];
-  classNameOverride?: string;
-  /** Props that received a raw color literal (`color="#fff"`): an invariant violation when the prop is a design-token slot. */
-  literalProps: Array<{ prop: string; value: string; kind: "color" }>;
-}
-
-export interface JsxSkeletonOccurrence {
-  skeletonHash: string;
-  skeletonShape: string;
-  canonicalSignature: string;
-  rootTag: string;
-  elementCount: number;
-  /** Custom (component) elements in the repeated subtree; ≥3 means a compositional pattern. */
-  customCount: number;
-  depth: number;
-  filePath: string;
-  lineNumber: number;
-  snippet: string;
-}
-
-export interface CssTokenDeclaration {
-  name: string;
-  value: string;
-  tier: TokenTier;
-  themeContext: ThemeContext;
-  selector: string;
-  filePath: string;
-  lineNumber: number;
-  referencedVars: string[];
-  /** `global`: declared on a root / theme / `@theme` / `@property` rule. `scoped`: declared on a component or utility selector. */
-  scope: "global" | "scoped";
-}
-
-export interface TokenReferenceOccurrence {
-  name: string;
-  filePath: string;
-  lineNumber: number;
-  snippet: string;
-  kind: "css-var" | "ts-var" | "canvas-bridge";
-  /** `var(--x, fallback)`: the token is an optional customization hook. */
-  hasFallback?: boolean;
-}
-
-export interface UndefinedTokenDiagnostic {
-  name: string;
-  occurrenceCount: number;
-  occurrences: Array<{
-    filePath: string;
-    lineNumber: number;
-    snippet: string;
-  }>;
-}
-
-export interface DuplicateTokenDiagnostic {
-  name: string;
-  tier: TokenTier;
-  distinctFileCount: number;
-  isForkedValue: boolean;
-  declarations: Array<{
-    filePath: string;
-    lineNumber: number;
-    selector: string;
-    themeContext: ThemeContext;
-    value: string;
-  }>;
-}
-
-export interface ContrastAuditItem {
-  pairId: string;
-  foregroundToken: string;
-  backgroundToken: string;
-  contextLabel: string;
-  minRequiredRatio: number;
-  dark?: {
-    fgHex: string;
-    bgHex: string;
-    ratio: number;
-    passes: boolean;
-  };
-  light?: {
-    fgHex: string;
-    bgHex: string;
-    ratio: number;
-    passes: boolean;
-  };
-  /** Single-theme repos (no `dark`/`light` overrides): the default theme result. */
-  root?: {
-    fgHex: string;
-    bgHex: string;
-    ratio: number;
-    passes: boolean;
-  };
-  passesAll: boolean;
-  filePath?: string;
-  lineNumber?: number;
-}
-
-/** A contrast pair the engine could not evaluate. "Unknown" is a valid, visible state. */
-export interface ContrastUnresolvedItem {
-  pairId: string;
-  foregroundToken: string;
-  backgroundToken: string;
-  theme: "root" | "dark" | "light";
-  reason:
-    | "foreground-unresolved"
-    | "background-unresolved"
-    | "unsupported-color-syntax"
-    | "background-translucent-without-base";
-  detail?: string;
-}
-
-export interface ArbitraryTailwindOccurrence {
-  className: string;
-  category:
-    | "typography"
-    | "spacing-sizing"
-    | "radius-border"
-    | "color"
-    | "layout";
-  filePath: string;
-  lineNumber: number;
-  snippet: string;
-}
-
-export interface PrimitiveScaleSkipOccurrence {
-  tokenOrClass: string;
-  kind: "tailwind-primitive" | "css-primitive-var";
-  suggestedSemantic: string;
-  filePath: string;
-  lineNumber: number;
-  snippet: string;
-}
-
-export interface CanvasLiteralOccurrence {
-  slot: string;
-  prop: string;
-  value: string;
-  filePath: string;
-  lineNumber: number;
-  snippet: string;
-}
-
-export interface InlineStyleLiteralOccurrence {
-  property: string;
-  value: string;
-  filePath: string;
-  lineNumber: number;
-  snippet: string;
-}
-
-export interface RawDomPrimitiveOccurrence {
-  tagOrRole: string;
-  /** `AtomDefinition.name` of the atom this raw element should be (e.g. `Button`). */
-  atomicTarget: string;
-  filePath: string;
-  lineNumber: number;
-  snippet: string;
-}
-
-export interface ComponentDesignProfile {
-  entityId: string;
-  name: string;
-  label: string;
-  entityType: string;
-  packageName: string;
-  filePath: string;
-  lineNumber?: number;
-  atomicTier: AtomicTier;
-  classificationSource: AtomicClassificationSource;
-  conventionId?: string;
-  rendersInDegree: number;
-  rendersOutDegree: number;
-  jsxDomElementCount: number;
-  jsxCustomComponentCount: number;
-  stateHookCount: number;
-  propContract: ComponentPropSignature[];
-  jsxCallSites: JsxCallSiteRecord[];
-  jsxSkeletons: JsxSkeletonOccurrence[];
-  usedInRoutes: string[];
-  stylingConventions: StylingConvention[];
-  cssClassesUsed: string[];
-  dynamicClassPrefixes: string[];
-  tokensConsumed: string[];
-  undefinedTokens: UndefinedTokenDiagnostic[];
-  arbitraryTailwind: ArbitraryTailwindOccurrence[];
-  primitiveScaleSkips: PrimitiveScaleSkipOccurrence[];
-  inlineStyleLiterals: InlineStyleLiteralOccurrence[];
-  canvasProvenance: {
-    usesSlotRecorder: boolean;
-    cssCount: number;
-    tsConstCount: number;
-    literalCount: number;
-    literals: CanvasLiteralOccurrence[];
-  };
-  rawDomPrimitives: RawDomPrimitiveOccurrence[];
-  atomicCandidates: string[];
-  renderedComponents: string[];
-  /** Distinct raw DOM tags this component renders (for twin similarity). */
-  domTags: string[];
-  /** Count of non-arbitrary Tailwind utilities (styling routed through the theme). */
-  tailwindUtilityCount: number;
-  /** Variant axes discovered from `cva()`/`tv()` calls: axis → values. */
-  variantAxes: Record<string, string[]>;
-  /** Hardcoded color/length literals found in this component (feeds value clustering). */
-  literalValues: LiteralValueOccurrence[];
-  /** Raw color literals passed to design-token-like props at call sites in this component. */
-  invariantViolations: InvariantViolation[];
-  /** Hidden margins / fixed widths / data-layer imports that hurt drop-in composability. */
-  composabilityIssues: ComposabilityIssue[];
-}
-
-export interface InvariantViolation {
-  parentComponent: string;
-  childComponent: string;
-  prop: string;
-  value: string;
-  filePath: string;
-  lineNumber: number;
-  snippet: string;
-}
-
-export interface ComposabilityIssue {
-  kind: "root-margin" | "fixed-width" | "forbidden-import";
-  component: string;
-  detail: string;
-  filePath: string;
-  lineNumber: number;
-  snippet?: string;
-}
-
-export interface RouteCompositionTreeNode {
-  entityId: string;
-  label: string;
-  atomicTier: AtomicTier;
-  filePath: string;
-  children: RouteCompositionTreeNode[];
-}
-
-export interface RouteCompositionItem {
-  routeId: string;
-  routeLabel: string;
-  filePath: string;
-  frameworkConvention: string;
-  enclosingTemplates: string[];
-  tierBreakdown: {
-    templates: string[];
-    organisms: string[];
-    molecules: string[];
-    atoms: string[];
-    utilities: string[];
-  };
-  compositionTree: RouteCompositionTreeNode;
-  totalReachableComponents: number;
-  sharedComponentsUsed: string[];
-  routeExclusiveComponents: string[];
-  inlineRawDomCount: number;
-  compositionRatio: number;
-  routeSmells: Array<{
-    code:
-      | "MONOLITHIC_ROUTE"
-      | "ISOLATED_ROUTE_VOCABULARY"
-      | "BYPASSED_ATOMS"
-      | "MISSING_ATOM_LAYER";
-    severity: "WARN" | "INFO";
-    message: string;
-  }>;
-}
-
-export interface AtomicHierarchySummary {
-  tierCounts: Record<AtomicTier, number>;
-  conventionsMatched: Array<{
-    conventionId: string;
-    framework: string;
-    role: AtomicTier;
-    matchCount: number;
-  }>;
-  byTier: Record<
-    AtomicTier,
-    Array<{
-      entityId: string;
-      label: string;
-      filePath: string;
-      lineNumber?: number;
-      rendersInDegree: number;
-      rendersOutDegree: number;
-      domElements: number;
-      customChildren: number;
-      propCount: number;
-      classificationSource: AtomicClassificationSource;
-    }>
-  >;
-}
-
-export interface BypassedAtomFinding {
-  atomTarget: RawDomPrimitiveOccurrence["atomicTarget"];
-  bypassingComponent: string;
-  bypassingTier: AtomicTier;
-  filePath: string;
-  lineNumber: number;
-  snippet: string;
-  existingSharedComponent?: string;
-  recommendation: string;
-}
-
-export interface ParallelTwinGroup {
-  concept: string;
-  components: Array<{
-    entityId: string;
-    label: string;
-    atomicTier: AtomicTier;
-    filePath: string;
-    lineNumber?: number;
-  }>;
-  sharedSignals: string[];
-  /** Mean pairwise Jaccard similarity of (props ∪ DOM tags ∪ tokens) across the group. */
-  similarity: number;
-  /** Proposed unified prop API: union of observed props with the share of components that declare each. */
-  proposedProps: Array<{
-    name: string;
-    type: string;
-    usedBy: number;
-    required: boolean;
-  }>;
-  /** Variant values observed across the group (from `cva`/`tv` axes), per axis. */
-  observedVariants: Record<string, string[]>;
-  recommendation: string;
-}
-
-export interface CallSiteOverrideFinding {
-  parentComponent: string;
-  childComponent: string;
-  filePath: string;
-  lineNumber: number;
-  snippet: string;
-  overrideKind: "inline-style" | "arbitrary-tailwind" | "both";
-  details: string[];
-}
-
-export interface PropApiDriftGroup {
-  semanticRole: string;
-  variants: Array<{
-    propName: string;
-    components: string[];
-  }>;
-  canonicalRecommendation: string;
-}
-
-export interface AlignmentAuditSection {
-  bypassedAtoms: BypassedAtomFinding[];
-  parallelTwins: ParallelTwinGroup[];
-  callSiteOverrides: CallSiteOverrideFinding[];
-  propApiDrift: PropApiDriftGroup[];
-  invariantViolations: InvariantViolation[];
-  composabilityIssues: ComposabilityIssue[];
-}
-
-export interface StructuralJsxCloneGroup {
-  skeletonHash: string;
-  skeletonShape: string;
-  elementCount: number;
-  occurrenceCount: number;
-  distinctFileCount: number;
-  suggestedTier: "ATOM" | "MOLECULE" | "ORGANISM";
-  suggestedComponentName: string;
-  /** `low`: name is a structural placeholder derived from the skeleton; a human should rename it. */
-  nameConfidence: "medium" | "low";
-  /** True when the repeated structure is built from custom components (e.g. Card + Thumbnail + TextLink), not only raw DOM. */
-  compositional: boolean;
-  occurrences: Array<{
-    componentName: string;
-    filePath: string;
-    lineNumber: number;
-    snippet: string;
-  }>;
-}
-
-export interface DryAuditSection {
-  structuralJsxClones: StructuralJsxCloneGroup[];
-  atomicConsolidation: AtomicConsolidationCandidate[];
-  duplicateCssTokens: DuplicateTokenDiagnostic[];
-}
-
-/**
- * Measured ratios (0–100) replacing the legacy heuristic penalty score. A pillar is `null` when
- * the repo gives no evidence for it; the overall grade is `N/A` when fewer than two pillars have evidence.
- */
-export interface AgentExtendabilityMeasures {
-  /** Share of styling decisions routed through tokens vs. hardcoded literals. */
-  tokenAdherence: number | null;
-  /** Share of atom-shaped elements that use an existing shared atom vs. raw DOM. */
-  atomAdoption: number | null;
-  /** 100 − share of components participating in clone / parallel-twin groups. */
-  dryness: number | null;
-  /** 100 − share of component call sites that override style via inline style / arbitrary Tailwind / literal props. */
-  encapsulation: number | null;
-}
-
-export interface AgentExtendabilitySection {
-  overallScore: number | null;
-  grade: "A" | "B" | "C" | "D" | "F" | "N/A";
-  /** Why the grade is `N/A`, or which pillars lacked evidence. */
-  evidenceNotes: string[];
-  measures: AgentExtendabilityMeasures;
-  pavedRoadBlueprint: {
-    canonicalTokensByRole: {
-      surfaces: string[];
-      text: string[];
-      borders: string[];
-      accents: string[];
-      states: string[];
-    };
-    reusableBuildingBlocks: Array<{
-      entityId: string;
-      label: string;
-      atomicTier: AtomicTier;
-      filePath: string;
-      rendersInDegree: number;
-      propSignature: string;
-    }>;
-    missingPrimitivesToExtract: string[];
-    extensionRules: string[];
-  };
-}
-
-export interface AtomicConsolidationCandidate {
-  atomName: string;
-  description: string;
-  /** Raw (un-shared) instances only; adopters are counted separately. */
-  instanceCount: number;
-  /** `<SharedAtom />` call sites already using the shared component. */
-  adopterCount: number;
-  /** adopters / (adopters + raw instances), 0–100. `null` when no shared component exists yet. */
-  adoptionRate: number | null;
-  distinctFiles: string[];
-  existingSharedComponent?: {
-    name: string;
-    filePath: string;
-    lineNumber?: number;
-  };
-  instances: Array<{
-    componentName: string;
-    filePath: string;
-    lineNumber: number;
-    snippet: string;
-  }>;
-  consolidationGuidance: string;
-}
-
-/** Which system was audited, and how it was determined. */
-export interface DesignSystemSourceInfo {
-  mode: "extract" | "adhere";
-  modeReason: string;
-  configPath: string | null;
-  configWarnings: string[];
-  /** Frontend packages included in the audit and why (detected or configured). */
-  packages: Array<{ dir: string; name?: string; frontend: boolean; reason: string }>;
-  /** Atom catalog used for raw-DOM detection (names only). */
-  atomCatalog: string[];
-  /** Adhere mode: system token source globs. */
-  tokenSources: string[];
-  /** How token tiers were assigned. */
-  tierSources: Record<"config" | "derived" | "scoped" | "theme-bridge", number>;
-  /** Theme contexts actually observed in CSS. */
-  themesObserved: Array<"root" | "dark" | "light" | "theme-bridge">;
-  /** Stylesheets that declare most of the global tokens (where new tokens should live). */
-  primaryTokenFiles: string[];
-}
-
-/** Things the audit could not see or evaluate. Reported so absence of findings is not mistaken for health. */
-export interface CoverageSection {
-  /** Files in frontend packages with a style/markup language the plugin does not parse (`.scss`, `.vue`, …). */
-  unsupportedFiles: Array<{ extension: string; count: number; sample: string[] }>;
-  contrastUnresolved: ContrastUnresolvedItem[];
-  /** Tokens defined only outside `tokens.sources` (adhere mode). */
-  tokensOutsideSystem: Array<{ name: string; filePath: string; lineNumber: number }>;
-  notes: string[];
-}
-
-export interface DesignSystemAnalysisReport {
-  repoId: string;
-  repoName: string;
-  system: DesignSystemSourceInfo;
-  coverage: CoverageSection;
-  /** Bottom-up token proposals derived by clustering hardcoded values. */
-  derivedTokens: DerivedTokenProposal[];
-  summary: {
-    cssFilesScanned: number;
-    componentFilesScanned: number;
-    componentsProfiled: number;
-    routeCount: number;
-    templateCount: number;
-    organismCount: number;
-    moleculeCount: number;
-    atomCount: number;
-    utilityCount: number;
-    structuralJsxCloneCount: number;
-    bypassedAtomCount: number;
-    parallelTwinGroupCount: number;
-    callSiteOverrideCount: number;
-    propApiDriftGroupCount: number;
-    agentExtendabilityScore: number | null;
-    agentExtendabilityGrade: "A" | "B" | "C" | "D" | "F" | "N/A";
-    totalDefinedTokens: number;
-    primitiveTokenCount: number;
-    semanticTokenCount: number;
-    componentTokenCount: number;
-    themeBridgeTokenCount: number;
-    undefinedTokenCount: number;
-    duplicateTokenCount: number;
-    forkedTokenCount: number;
-    unusedTokenCount: number;
-    contrastPairsAudited: number;
-    contrastCandidateCount: number;
-    contrastFailureCount: number;
-    contrastPairsUnresolved: number;
-    hardcodedLiteralCount: number;
-    derivedTokenProposalCount: number;
-    invariantViolationCount: number;
-    composabilityIssueCount: number;
-    frontendPackageCount: number;
-    unsupportedFileCount: number;
-    arbitraryTailwindCount: number;
-    primitiveScaleSkipCount: number;
-    inlineStyleLiteralCount: number;
-    canvasCssSlotCount: number;
-    canvasTsConstSlotCount: number;
-    canvasLiteralSlotCount: number;
-    rawDomPrimitiveCount: number;
-    atomicConsolidationGroupCount: number;
-    dynamicClassPrefixCount: number;
-    unusedCssSelectorCount: number;
-    conventionBreakdown: Record<StylingConvention, number>;
-  };
-  routeComposition: RouteCompositionItem[];
-  atomicHierarchy: AtomicHierarchySummary;
-  alignmentAudit: AlignmentAuditSection;
-  dryAudit: DryAuditSection;
-  agentExtendability: AgentExtendabilitySection;
-  tokenCatalog: {
-    primitive: string[];
-    semantic: string[];
-    component: string[];
-    themeBridge: string[];
-  };
-  diagnostics: {
-    undefinedTokens: UndefinedTokenDiagnostic[];
-    duplicateTokens: DuplicateTokenDiagnostic[];
-    unusedTokens: Array<{
-      name: string;
-      tier: TokenTier;
-      filePath: string;
-      lineNumber: number;
-    }>;
-    contrastFailures: ContrastAuditItem[];
-    contrastAudits: ContrastAuditItem[];
-    unusedCssSelectors: Array<{
-      selector: string;
-      filePath: string;
-      lineNumber: number;
-    }>;
-    dynamicClassPrefixes: string[];
-    /** Every hardcoded color/length literal in stylesheet rules (not token definitions). */
-    hardcodedCssLiterals: LiteralValueOccurrence[];
-  };
-  atomicConsolidation: AtomicConsolidationCandidate[];
-  components: ComponentDesignProfile[];
-}
-
-// ---------------------------------------------------------------------------
-// 1. Helpers: Line Indexing, Comment Stripping, & Token Classification
-// ---------------------------------------------------------------------------
-
-function buildLineStarts(text: string): number[] {
-  const starts = [0];
-  for (let i = 0; i < text.length; i++) {
-    if (text.charCodeAt(i) === 10) {
-      starts.push(i + 1);
-    }
-  }
-  return starts;
-}
-
-function offsetToLineNumber(lineStarts: number[], offset: number): number {
-  let lo = 0;
-  let hi = lineStarts.length - 1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    if (lineStarts[mid] <= offset) {
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  return Math.max(1, hi + 1);
-}
-
-function getLineSnippet(lines: string[], lineNumber: number): string {
-  const raw = lines[lineNumber - 1] ?? "";
-  return raw.trim().slice(0, 200);
-}
-
-/**
- * Replaces CSS block comments (`/* ... * /`) with spaces while preserving `\n`
- * characters so character offsets and 1-based line numbers remain 100% exact.
- */
-function stripCssCommentsPreservingLines(cssText: string): string {
-  return cssText.replace(/\/\*[\s\S]*?\*\//g, (match) =>
-    match.replace(/[^\n]/g, " ")
-  );
-}
-
-export function classifyTokenTier(
-  tokenName: string,
-  inThemeBridge = false,
-  tiers?: DesignSystemConfig["tokens"]["tiers"]
-): TokenTier {
-  if (inThemeBridge) {
-    return "semantic";
-  }
-  if (tiers) {
-    if (compileRegexes(tiers.component).some((re) => re.test(tokenName))) return "component";
-    if (compileRegexes(tiers.semantic).some((re) => re.test(tokenName))) return "semantic";
-    if (compileRegexes(tiers.primitive).some((re) => re.test(tokenName))) return "primitive";
-  }
-  // Provisional, convention-free name heuristic. Final tiers are re-derived from the token
-  // reference graph in `analyzeRepositoryDesignSystem` (see `designSystem/tokens.ts`).
-  const lower = tokenName.toLowerCase();
-  if (
-    /^(?:--|\$|@)primitive-/.test(lower) ||
-    /^(?:--|\$|@)(?:space|spacing|size|radius|font-size|font-family|leading|tracking|shadow|z|opacity)-/.test(
-      lower
-    ) ||
-    isScaleStepTokenName(lower)
-  ) {
-    return "primitive";
-  }
-  return "semantic";
-}
-
-const VAR_REF_RE = /var\(\s*(--[a-zA-Z0-9_-]+)(\s*,)?/g;
-
-/** Token names referenced with a fallback (`var(--x, #fff)`): an intentional customization hook, not a leak. */
-function extractVarFallbackNames(value: string): Set<string> {
-  const names = new Set<string>();
-  for (const m of value.matchAll(VAR_REF_RE)) {
-    if (m[1] && m[2]) names.add(m[1]);
-  }
-  return names;
-}
-
-function extractVarReferences(value: string): string[] {
-  const refs: string[] = [];
-  for (const m of value.matchAll(VAR_REF_RE)) {
-    if (m[1] && !refs.includes(m[1])) {
-      refs.push(m[1]);
-    }
-  }
-  return refs;
-}
-
-// ---------------------------------------------------------------------------
-// 2. CSS Stylesheet Parser (Tokens, Selectors, Rule Pairs & Hardcoded Literals)
-// ---------------------------------------------------------------------------
-
-interface ParsedCssRule {
-  selector: string;
-  filePath: string;
-  lineNumber: number;
-  declarations: Array<{
-    prop: string;
-    value: string;
-    lineNumber: number;
-  }>;
-  classesInSelector: string[];
-  tokensConsumed: string[];
-}
-
-interface ParsedCssStylesheet {
-  filePath: string;
-  tokenDeclarations: CssTokenDeclaration[];
-  varReferences: TokenReferenceOccurrence[];
-  styleRules: ParsedCssRule[];
-  /** Hardcoded color/length literals found in non-token declarations. */
-  literals: LiteralValueOccurrence[];
-}
-
-export interface ParseCssOptions {
-  /** Compiled dark/light theme selector patterns (default: `DEFAULT_DESIGN_SYSTEM_CONFIG.themes`). */
-  themes?: { dark: RegExp[]; light: RegExp[] };
-  tiers?: DesignSystemConfig["tokens"]["tiers"];
-  /** Stylesheet syntax mode (`css`, `scss`, or `less`; auto-detected from `filePath` by default). */
-  syntax?: StylesheetSyntax;
-  /** True when parsing `<style scoped>` or Svelte/Astro component-scoped `<style>` blocks. */
-  defaultScoped?: boolean;
-}
-
-const CLASS_IN_SELECTOR_RE = /\.([a-zA-Z_][a-zA-Z0-9_-]*)/g;
-const CSS_CONTAINER_AT_RULES = [
-  "@media",
-  "@supports",
-  "@layer",
-  "@container",
-  "@scope",
-  "@starting-style",
-  "@document",
-  "@mixin",
-  "@include",
-  "@if",
-  "@else",
-  "@each",
-  "@for",
-  "@while",
-  "@at-root",
-];
-const NON_LITERAL_PROPS = new Set(["content", "font-family", "src", "quotes", "counter-reset"]);
-
-function resolveNestedSelector(header: string, parent: string | undefined): string {
-  if (!parent) return header;
-  return header
-    .split(",")
-    .map((part) => {
-      const p = part.trim();
-      return p.includes("&") ? p.replace(/&/g, parent) : `${parent} ${p}`;
-    })
-    .join(", ");
-}
-
-function isGlobalSelector(header: string, themeRes: RegExp[]): boolean {
-  for (const part of header.split(",")) {
-    let rest = part;
-    for (const re of themeRes) {
-      rest = rest.replace(new RegExp(re.source, "gi"), " ");
-    }
-    rest = rest
-      .replace(/:root|\bhtml\b|\bbody\b|\*|&/gi, " ")
-      .replace(/:(?:where|is)\(\s*\)/g, " ")
-      .replace(/[>+~\s]+/g, "");
-    if (rest !== "" && !/^(?:\[[^\]]+\])+$/.test(rest)) return false;
-  }
-  return true;
-}
-
-export function parseCssStylesheet(
-  filePath: string,
-  rawText: string,
-  options: ParseCssOptions = {}
-): ParsedCssStylesheet {
-  const darkRes =
-    options.themes?.dark ?? compileRegexes(DEFAULT_DESIGN_SYSTEM_CONFIG.themes.dark);
-  const lightRes =
-    options.themes?.light ?? compileRegexes(DEFAULT_DESIGN_SYSTEM_CONFIG.themes.light);
-  const themeRes = [...darkRes, ...lightRes];
-
-  const syntax = options.syntax ?? detectStylesheetSyntax(filePath);
-  const cleaned = stripStylesheetCommentsPreservingLines(rawText, syntax !== "css");
-  const lineStarts = buildLineStarts(rawText);
-  const rawLines = rawText.split(/\r?\n/);
-
-  const tokenDeclarations: CssTokenDeclaration[] = [];
-  const varReferences: TokenReferenceOccurrence[] = [];
-  const styleRules: ParsedCssRule[] = [];
-  const literals: LiteralValueOccurrence[] = [];
-
-  const cleanPreprocFlags = (val: string) =>
-    val.replace(/\s*!(?:default|global|important)\s*$/i, "").trim();
-
-  const isPreprocTokenProp = (prop: string): boolean => {
-    if (syntax === "scss" && /^\$[a-zA-Z_][a-zA-Z0-9_-]*$/.test(prop)) return true;
-    if (
-      syntax === "less" &&
-      /^@[a-zA-Z_][a-zA-Z0-9_-]*$/.test(prop) &&
-      !LESS_AT_RULE_KEYWORDS.has(prop.slice(1).toLowerCase())
-    ) {
-      return true;
-    }
-    return false;
-  };
-
-  // Parse blocks (`selector { ... }`). Handles `@theme`, `@property`, container at-rules, SCSS/Less variables & nesting.
-  const parseBlocks = (
-    textSlice: string,
-    baseOffset: number,
-    enclosingAtRule?: string,
-    parentSelector?: string
-  ) => {
-    let i = 0;
-    const len = textSlice.length;
-
-    while (i < len) {
-      while (i < len && /\s/.test(textSlice[i])) i++;
-      if (i >= len) break;
-
-      const openBrace = textSlice.indexOf("{", i);
-      const semicolon = textSlice.indexOf(";", i);
-
-      // Handle top-level statements (`@import ...;`, `@layer a, b;`, `$token: #111;`, `@token: #111;`)
-      if (semicolon !== -1 && (openBrace === -1 || semicolon < openBrace)) {
-        if (syntax !== "css") {
-          const stmtSlice = textSlice.slice(i, semicolon).trim();
-          const colonIdx = stmtSlice.indexOf(":");
-          if (colonIdx > 0) {
-            const prop = stmtSlice.slice(0, colonIdx).trim();
-            if (isPreprocTokenProp(prop)) {
-              const value = cleanPreprocFlags(
-                stmtSlice.slice(colonIdx + 1).replace(/\s+/g, " ").trim()
-              );
-              const stmtLine = offsetToLineNumber(lineStarts, baseOffset + i);
-              const refs = [
-                ...extractVarReferences(value),
-                ...extractPreprocessorVarReferences(value, syntax),
-              ];
-              const fallbackNames = extractVarFallbackNames(value);
-              for (const refName of refs) {
-                varReferences.push({
-                  name: refName,
-                  filePath,
-                  lineNumber: stmtLine,
-                  snippet: getLineSnippet(rawLines, stmtLine),
-                  kind: "css-var",
-                  ...(fallbackNames.has(refName) ? { hasFallback: true } : {}),
-                });
-              }
-              const isScopedTop = Boolean(options.defaultScoped && !parentSelector);
-              tokenDeclarations.push({
-                name: prop,
-                value,
-                tier: isScopedTop
-                  ? "component"
-                  : classifyTokenTier(prop, false, options.tiers),
-                themeContext: "root",
-                selector: parentSelector ?? ":root",
-                filePath,
-                lineNumber: stmtLine,
-                referencedVars: refs,
-                scope: isScopedTop ? "scoped" : "global",
-              });
-            }
-          }
-        }
-        i = semicolon + 1;
-        continue;
-      }
-      if (openBrace === -1) break;
-
-      const rawHeader = textSlice.slice(i, openBrace).trim();
-      const headerOffset = baseOffset + i;
-      const headerLine = offsetToLineNumber(lineStarts, headerOffset);
-
-      // Find matching closing brace
-      let depth = 1;
-      let j = openBrace + 1;
-      while (j < len && depth > 0) {
-        if (textSlice[j] === "{") depth++;
-        else if (textSlice[j] === "}") depth--;
-        j++;
-      }
-      const bodyStartOffset = baseOffset + openBrace + 1;
-      const bodySlice = textSlice.slice(openBrace + 1, Math.max(openBrace + 1, j - 1));
-
-      if (CSS_CONTAINER_AT_RULES.some((at) => rawHeader.startsWith(at))) {
-        parseBlocks(bodySlice, bodyStartOffset, rawHeader, parentSelector);
-        i = j;
-        continue;
-      }
-
-      if (
-        rawHeader.startsWith("@keyframes") ||
-        rawHeader.startsWith("@font-face") ||
-        rawHeader.startsWith("@function")
-      ) {
-        i = j;
-        continue;
-      }
-
-      if (rawHeader.startsWith("@property")) {
-        const propName = rawHeader.slice("@property".length).trim();
-        if (propName.startsWith("--")) {
-          const initial = bodySlice.match(/initial-value\s*:\s*([^;]+)/);
-          tokenDeclarations.push({
-            name: propName,
-            value: initial ? initial[1].replace(/\s+/g, " ").trim() : "",
-            tier: classifyTokenTier(propName, false, options.tiers),
-            themeContext: "root",
-            selector: rawHeader,
-            filePath,
-            lineNumber: headerLine,
-            referencedVars: [],
-            scope: "global",
-          });
-        }
-        i = j;
-        continue;
-      }
-
-      const header = resolveNestedSelector(rawHeader, parentSelector);
-      const isThemeBridge = header.startsWith("@theme");
-      const hasRoot = /:root\b|(?:^|[\s,])html\b|:global\s*\(\s*:root\s*\)/i.test(header);
-      const isGlobal =
-        isThemeBridge ||
-        hasRoot ||
-        (!options.defaultScoped && isGlobalSelector(header, themeRes));
-
-      // Theme contexts are resolved per selector part, so `:root, [data-theme="dark"]` declares both the
-      // default (root) and dark values, while `:root.dark` or `@media (prefers-color-scheme: dark) { :root }` is dark only.
-      const themeContexts: ThemeContext[] = [];
-      let hasDark = false;
-      let hasLight = false;
-      if (isThemeBridge) {
-        themeContexts.push("theme-bridge");
-      } else {
-        for (const part of header.split(",")) {
-          const partScope = `${enclosingAtRule ?? ""} ${part}`;
-          const partDark = darkRes.some((re) => re.test(partScope));
-          const partLight = lightRes.some((re) => re.test(partScope));
-          hasDark ||= partDark;
-          hasLight ||= partLight;
-          if (partDark && !themeContexts.includes("dark")) themeContexts.push("dark");
-          if (partLight && !themeContexts.includes("light")) themeContexts.push("light");
-          if (
-            !partDark &&
-            !partLight &&
-            /:root\b|(?:^|[\s,])html\b/i.test(part) &&
-            !themeContexts.includes("root")
-          ) {
-            themeContexts.push("root");
-          }
-        }
-      }
-
-      // Scan `prop: value;` declarations inside `bodySlice`, splitting out nested rule blocks.
-      const declarations: Array<{
-        prop: string;
-        value: string;
-        lineNumber: number;
-      }> = [];
-      const ruleTokensConsumed: string[] = [];
-      const nestedBlocks: Array<{ start: number; end: number }> = [];
-
-      let declStart = 0;
-      let parenDepth = 0;
-      for (let k = 0; k <= bodySlice.length; k++) {
-        const ch = k < bodySlice.length ? bodySlice[k] : ";";
-        if (ch === "(") parenDepth++;
-        else if (ch === ")" && parenDepth > 0) parenDepth--;
-        else if (ch === "{" && parenDepth === 0) {
-          let nestDepth = 1;
-          let m = k + 1;
-          while (m < bodySlice.length && nestDepth > 0) {
-            if (bodySlice[m] === "{") nestDepth++;
-            else if (bodySlice[m] === "}") nestDepth--;
-            m++;
-          }
-          nestedBlocks.push({ start: declStart, end: m });
-          k = m - 1;
-          declStart = m;
-          continue;
-        } else if (ch === ";" && parenDepth === 0) {
-          const rawDecl = bodySlice.slice(declStart, k);
-          const colonIdx = rawDecl.indexOf(":");
-          if (colonIdx > 0) {
-            const prop = rawDecl.slice(0, colonIdx).trim();
-            const value = rawDecl
-              .slice(colonIdx + 1)
-              .replace(/\s+/g, " ")
-              .trim();
-            const propOffset =
-              bodyStartOffset + declStart + rawDecl.search(/\S/);
-            const declLine = offsetToLineNumber(lineStarts, propOffset);
-            const refs = [
-              ...extractVarReferences(value),
-              ...extractPreprocessorVarReferences(value, syntax),
-            ];
-            const fallbackNames = extractVarFallbackNames(value);
-
-            for (const refName of refs) {
-              varReferences.push({
-                name: refName,
-                filePath,
-                lineNumber: declLine,
-                snippet: getLineSnippet(rawLines, declLine),
-                kind: "css-var",
-                ...(fallbackNames.has(refName) ? { hasFallback: true } : {}),
-              });
-              if (!ruleTokensConsumed.includes(refName)) {
-                ruleTokensConsumed.push(refName);
-              }
-            }
-
-            if (prop.startsWith("--") || isPreprocTokenProp(prop)) {
-              const cleanedTokenValue = cleanPreprocFlags(value);
-              const contextsToEmit: ThemeContext[] =
-                themeContexts.length > 0 ? themeContexts : ["root"];
-              for (const ctx of contextsToEmit) {
-                tokenDeclarations.push({
-                  name: prop,
-                  value: cleanedTokenValue,
-                  tier: isGlobal
-                    ? classifyTokenTier(prop, ctx === "theme-bridge", options.tiers)
-                    : "component",
-                  themeContext: ctx,
-                  selector: enclosingAtRule
-                    ? `${enclosingAtRule} ${header}`
-                    : header,
-                  filePath,
-                  lineNumber: declLine,
-                  referencedVars: refs,
-                  scope: isGlobal ? "global" : "scoped",
-                });
-              }
-            } else {
-              const propLower = prop.toLowerCase();
-              declarations.push({
-                prop: propLower,
-                value,
-                lineNumber: declLine,
-              });
-              if (!NON_LITERAL_PROPS.has(propLower)) {
-                const snippet = getLineSnippet(rawLines, declLine);
-                for (const c of extractColorLiterals(value)) {
-                  literals.push({
-                    kind: "color",
-                    value: c,
-                    surface: "css-rule",
-                    context: propLower,
-                    filePath,
-                    lineNumber: declLine,
-                    snippet,
-                  });
-                }
-                if (isLengthSensitiveProperty(propLower)) {
-                  for (const l of extractLengthLiterals(value)) {
-                    literals.push({
-                      kind: "length",
-                      value: l,
-                      surface: "css-rule",
-                      context: propLower,
-                      filePath,
-                      lineNumber: declLine,
-                      snippet,
-                    });
-                  }
-                }
-              }
-            }
-          }
-          declStart = k + 1;
-        }
-      }
-
-      if (!isThemeBridge && !hasRoot && !hasDark && !hasLight) {
-        const classesInSelector: string[] = [];
-        for (const m of header.matchAll(CLASS_IN_SELECTOR_RE)) {
-          if (m[1] && !classesInSelector.includes(m[1])) {
-            classesInSelector.push(m[1]);
-          }
-        }
-        styleRules.push({
-          selector: header.replace(/\s+/g, " "),
-          filePath,
-          lineNumber: headerLine,
-          declarations,
-          classesInSelector,
-          tokensConsumed: ruleTokensConsumed,
-        });
-      }
-
-      for (const nb of nestedBlocks) {
-        parseBlocks(
-          bodySlice.slice(nb.start, nb.end),
-          bodyStartOffset + nb.start,
-          enclosingAtRule,
-          header
-        );
-      }
-
-      i = j;
-    }
-  };
-
-  parseBlocks(cleaned, 0);
-
-  return {
-    filePath,
-    tokenDeclarations,
-    varReferences,
-    styleRules,
-    literals,
-  };
-}
-
-// ---------------------------------------------------------------------------
-// 3. WCAG 2.1 Color & Theme Contrast Engine (`dark` vs `light`, or single-theme `root`)
-// ---------------------------------------------------------------------------
-
-export {
+  compositeOver,
   computeRelativeLuminance,
   computeWcagContrastRatio,
   parseCssColorString,
+  rgbaToHex,
+  toOklab,
+  oklabDistance,
   type RgbaColor,
-};
-
-const CANVAS_TOKEN_PROBES = [
-  "--background",
-  "--color-background",
-  "--bg",
-  "--surface-canvas",
-  "--surface",
-  "--color-bg",
-];
-
-const VAR_EXPR_RE =
-  /var\(\s*(--[a-zA-Z0-9_-]+)\s*(?:,\s*((?:[^()]|\([^()]*\))*))?\)/g;
-
-/** Resolves `var(--x)` chains textually; returns `null` when a token has no value and no fallback. */
-function substituteVars(
-  value: string,
-  themeMap: Map<string, CssTokenDeclaration>,
-  rootMap: Map<string, CssTokenDeclaration>,
-  bridgeMap: Map<string, CssTokenDeclaration> = new Map(),
-  depth = 0
-): string | null {
-  if (depth > 8) return null;
-  let failed = false;
-  const out = value.replace(VAR_EXPR_RE, (_m, name: string, fallback?: string) => {
-    const decl = themeMap.get(name) ?? rootMap.get(name) ?? bridgeMap.get(name);
-    if (decl) {
-      const resolved = substituteVars(decl.value, themeMap, rootMap, bridgeMap, depth + 1);
-      if (resolved !== null) return resolved;
-    }
-    if (fallback !== undefined && fallback.trim() !== "") {
-      const fb = substituteVars(fallback.trim(), themeMap, rootMap, bridgeMap, depth + 1);
-      if (fb !== null) return fb;
-    }
-    failed = true;
-    return "";
-  });
-  return failed ? null : out.trim();
-}
-
-const BARE_HSL_RE = /^-?\d*\.?\d+(?:deg)?\s+-?\d*\.?\d+%\s+-?\d*\.?\d+%(?:\s*\/\s*[\d.%]+)?$/;
-
-/** shadcn-style bare HSL triplets (`--background: 0 0% 100%`) are colors consumed as `hsl(var(--background))`. */
-function normalizeBareHsl(value: string): string {
-  return BARE_HSL_RE.test(value.trim()) ? `hsl(${value.trim()})` : value;
-}
-
-type TokenColorResolution =
-  | { ok: true; color: RgbaColor }
-  | { ok: false; reason: "undefined" | "unsupported"; detail?: string };
-
-const TW_ALPHA_RE = /^--alpha\(\s*(.+)\s*\/\s*([\d.]+)(%?)\s*\)$/i;
-
-function resolveThemeTokenColor(
-  tokenName: string,
-  themeMap: Map<string, CssTokenDeclaration>,
-  rootMap: Map<string, CssTokenDeclaration>,
-  bridgeMap: Map<string, CssTokenDeclaration> = new Map()
-): TokenColorResolution {
-  if (!themeMap.has(tokenName) && !rootMap.has(tokenName) && !bridgeMap.has(tokenName)) {
-    return { ok: false, reason: "undefined" };
-  }
-  const decl = (themeMap.get(tokenName) ?? rootMap.get(tokenName) ?? bridgeMap.get(tokenName))!;
-  const substituted = substituteVars(decl.value, themeMap, rootMap, bridgeMap);
-  if (substituted === null) {
-    return { ok: false, reason: "unsupported", detail: `unresolvable var() in "${decl.value}"` };
-  }
-  const alphaMatch = TW_ALPHA_RE.exec(substituted);
-  if (alphaMatch) {
-    const innerColor = parseCssColorString(normalizeBareHsl(alphaMatch[1]));
-    const rawFactor = Number(alphaMatch[2]);
-    if (!innerColor || !Number.isFinite(rawFactor)) {
-      return { ok: false, reason: "unsupported", detail: `"${substituted.slice(0, 60)}"` };
-    }
-    const factor = Math.max(0, Math.min(1, alphaMatch[3] === "%" ? rawFactor / 100 : rawFactor));
-    return { ok: true, color: { ...innerColor, a: innerColor.a * factor } };
-  }
-  const color = parseCssColorString(normalizeBareHsl(substituted));
-  if (!color) {
-    return { ok: false, reason: "unsupported", detail: `"${substituted.slice(0, 60)}"` };
-  }
-  return { ok: true, color };
-}
-
-export interface TailwindClassPairCandidate {
-  fgSlug: string;
-  bgSlug: string;
-  filePath?: string;
-  lineNumber?: number;
-}
-
-export interface ContrastEvaluationOptions {
-  pairs?: Array<{ fg: string; bg: string; label?: string; minRatio?: number }>;
-  minRatio?: number;
-  discoverFromRules?: boolean;
-  discoverFromNaming?: boolean;
-  discoverFromTailwindClasses?: boolean;
-  tailwindClassPairs?: TailwindClassPairCandidate[];
-  canvasToken?: string;
-}
-
-export interface ContrastEvaluation {
-  audits: ContrastAuditItem[];
-  unresolved: ContrastUnresolvedItem[];
-}
-
-type PairDiscovery = "config" | "rule" | "naming" | "tailwind-jsx";
-
-const BARE_VAR_REF_RE = /^var\(\s*(--[a-zA-Z0-9_-]+)\s*\)$/;
-
-export function evaluateContrast(
-  tokenDeclarations: CssTokenDeclaration[],
-  styleRules: ParsedCssRule[],
-  options: ContrastEvaluationOptions = {}
-): ContrastEvaluation {
-  const minRatio = options.minRatio ?? 4.5;
-  const rootMap = new Map<string, CssTokenDeclaration>();
-  const darkMap = new Map<string, CssTokenDeclaration>();
-  const lightMap = new Map<string, CssTokenDeclaration>();
-  const bridgeMap = new Map<string, CssTokenDeclaration>();
-
-  for (const decl of tokenDeclarations) {
-    if (decl.scope === "scoped") continue;
-    if (decl.themeContext === "root") rootMap.set(decl.name, decl);
-    else if (decl.themeContext === "dark") darkMap.set(decl.name, decl);
-    else if (decl.themeContext === "light") lightMap.set(decl.name, decl);
-    else if (decl.themeContext === "theme-bridge") bridgeMap.set(decl.name, decl);
-  }
-
-  const definedNames = new Set<string>([
-    ...rootMap.keys(),
-    ...darkMap.keys(),
-    ...lightMap.keys(),
-  ]);
-  const allKnownTokenNames = new Set<string>([
-    ...definedNames,
-    ...bridgeMap.keys(),
-  ]);
-  const knownLowerToCanonical = new Map<string, string>();
-  for (const n of allKnownTokenNames) {
-    if (!knownLowerToCanonical.has(n.toLowerCase())) {
-      knownLowerToCanonical.set(n.toLowerCase(), n);
-    }
-  }
-
-  /**
-   * Collapses pure `@theme` pass-through bridge aliases (`--color-foo: var(--foo)`) onto the
-   * underlying semantic `--foo` token so bridged pairs never duplicate `:root` naming pairs,
-   * while preserving semantic bridge tokens whose targets differ (`--color-band: var(--yellow-9)`).
-   */
-  const canonicalizeBridgeToken = (tokenName: string): string => {
-    if (definedNames.has(tokenName)) return tokenName;
-    const bridgeDecl = bridgeMap.get(tokenName);
-    if (!bridgeDecl || !tokenName.toLowerCase().startsWith("--color-")) return tokenName;
-    const m = BARE_VAR_REF_RE.exec(bridgeDecl.value.trim());
-    if (!m) return tokenName;
-    const target = knownLowerToCanonical.get(m[1].toLowerCase()) ?? m[1];
-    const stem = tokenName.slice("--color-".length);
-    if (
-      definedNames.has(target) &&
-      target.toLowerCase() === `--${stem.toLowerCase()}`
-    ) {
-      return target;
-    }
-    return tokenName;
-  };
-
-  const pairs: Array<{
-    pairId: string;
-    fg: string;
-    bg: string;
-    label: string;
-    minRatio: number;
-    discovery: PairDiscovery;
-  }> = [];
-  const seen = new Set<string>();
-  const addPair = (
-    fg: string,
-    bg: string,
-    label: string,
-    discovery: PairDiscovery,
-    pairMin?: number,
-    pairId?: string
-  ) => {
-    const key = `${fg}::${bg}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    pairs.push({
-      pairId: pairId ?? `${discovery}:${fg}-on-${bg}`,
-      fg,
-      bg,
-      label,
-      minRatio: pairMin ?? minRatio,
-      discovery,
-    });
-  };
-
-  for (const p of options.pairs ?? []) {
-    addPair(p.fg, p.bg, p.label ?? `${p.fg} on ${p.bg}`, "config", p.minRatio, `config:${p.fg}-on-${p.bg}`);
-  }
-
-  if (options.discoverFromRules !== false) {
-    for (const rule of styleRules) {
-      let fgVar: string | undefined;
-      let bgVar: string | undefined;
-      for (const d of rule.declarations) {
-        if (d.prop === "color") {
-          const m = d.value.match(/^var\(\s*(--[a-zA-Z0-9_-]+)\s*\)$/);
-          if (m) fgVar = m[1];
-        } else if (d.prop === "background" || d.prop === "background-color") {
-          const m = d.value.match(/^var\(\s*(--[a-zA-Z0-9_-]+)\s*\)$/);
-          if (m) bgVar = m[1];
-        }
-      }
-      if (fgVar && bgVar) {
-        addPair(
-          fgVar,
-          bgVar,
-          `CSS rule '${rule.selector}' (${fgVar} on ${bgVar})`,
-          "rule",
-          undefined,
-          `rule:${rule.selector}:${fgVar}-on-${bgVar}`
-        );
-      }
-    }
-  }
-
-  if (options.discoverFromNaming !== false) {
-    for (const name of [...allKnownTokenNames].sort()) {
-      const lower = name.toLowerCase();
-      let fgCandidate: string | undefined;
-      let bgCandidates: string[] = [];
-
-      const suffix = lower.match(/^(--.+)-(?:foreground|fg|contrast)$/);
-      const onMatch = !suffix ? lower.match(/^(.*-)on-(.+)$/) : null;
-      const surfaceMatch = !suffix && !onMatch ? lower.match(/^(--.+)-surface$/) : null;
-
-      if (lower === "--foreground") {
-        fgCandidate = name;
-        bgCandidates = ["--background"];
-      } else if (suffix) {
-        fgCandidate = name;
-        bgCandidates = [suffix[1]];
-      } else if (onMatch) {
-        fgCandidate = name;
-        bgCandidates = [
-          `${onMatch[1]}${onMatch[2]}`,
-          ...(onMatch[1] === "--" ? [`--color-${onMatch[2]}`] : []),
-        ];
-      } else if (surfaceMatch) {
-        const fgMatch = knownLowerToCanonical.get(surfaceMatch[1]);
-        if (fgMatch) {
-          const canonFg = canonicalizeBridgeToken(fgMatch);
-          const canonBg = canonicalizeBridgeToken(name);
-          if (canonFg !== canonBg) {
-            addPair(canonFg, canonBg, `${canonFg} on ${canonBg} (naming convention)`, "naming");
-          }
-        }
-        continue;
-      }
-
-      if (!fgCandidate) continue;
-      for (const candidateBg of bgCandidates) {
-        const resolvedBg = knownLowerToCanonical.get(candidateBg.toLowerCase());
-        if (resolvedBg) {
-          const canonFg = canonicalizeBridgeToken(fgCandidate);
-          const canonBg = canonicalizeBridgeToken(resolvedBg);
-          if (canonFg !== canonBg) {
-            addPair(canonFg, canonBg, `${canonFg} on ${canonBg} (naming convention)`, "naming");
-          }
-          break;
-        }
-      }
-    }
-  }
-
-  const hasDark = darkMap.size > 0;
-  const hasLight = lightMap.size > 0;
-  // The default theme (`root`, or an explicit `light` override map) is always evaluated; `dark` only when the repo declares one.
-  const themes: Array<{ key: "root" | "dark" | "light"; map: Map<string, CssTokenDeclaration> }> = [
-    hasLight ? { key: "light", map: lightMap } : { key: "root", map: rootMap },
-    ...(hasDark ? [{ key: "dark" as const, map: darkMap }] : []),
-  ];
-
-  const unresolvedTailwindCandidates = new Map<string, ContrastUnresolvedItem>();
-  if (options.discoverFromTailwindClasses !== false && options.tailwindClassPairs?.length) {
-    const resolveTwToken = (slug: string, role: "fg" | "bg"): string | undefined => {
-      const candidates =
-        bridgeMap.size > 0
-          ? role === "fg"
-            ? [`--text-color-${slug}`, `--color-${slug}`]
-            : [`--background-color-${slug}`, `--color-${slug}`]
-          : [`--color-${slug}`, `--${slug}`];
-      for (const c of candidates) {
-        const found = knownLowerToCanonical.get(c.toLowerCase());
-        if (found) return found;
-      }
-      return undefined;
-    };
-
-    for (const tw of options.tailwindClassPairs) {
-      const rawFg = resolveTwToken(tw.fgSlug, "fg");
-      const rawBg = resolveTwToken(tw.bgSlug, "bg");
-      if (rawFg && rawBg) {
-        const canonFg = canonicalizeBridgeToken(rawFg);
-        const canonBg = canonicalizeBridgeToken(rawBg);
-        if (canonFg !== canonBg) {
-          addPair(
-            canonFg,
-            canonBg,
-            `JSX classes 'text-${tw.fgSlug} bg-${tw.bgSlug}' (${canonFg} on ${canonBg})`,
-            "tailwind-jsx",
-            undefined,
-            `tailwind:${canonFg}-on-${canonBg}`
-          );
-        }
-      } else if (rawFg || rawBg) {
-        const canonFg = rawFg ? canonicalizeBridgeToken(rawFg) : `--color-${tw.fgSlug}`;
-        const canonBg = rawBg ? canonicalizeBridgeToken(rawBg) : `--color-${tw.bgSlug}`;
-        const bareKey = `--${tw.fgSlug}::--${tw.bgSlug}`;
-        const directKey = `${canonFg}::${canonBg}`;
-        if (!seen.has(bareKey) && !seen.has(directKey)) {
-          const pairId = `tailwind:text-${tw.fgSlug}-on-bg-${tw.bgSlug}`;
-          if (!unresolvedTailwindCandidates.has(pairId)) {
-            unresolvedTailwindCandidates.set(pairId, {
-              pairId,
-              foregroundToken: canonFg,
-              backgroundToken: canonBg,
-              theme: hasLight ? "light" : "root",
-              reason: rawFg ? "background-unresolved" : "foreground-unresolved",
-              detail: `Tailwind utility '${rawFg ? `bg-${tw.bgSlug}` : `text-${tw.fgSlug}`}' has no matching token in ${bridgeMap.size > 0 ? "@theme" : "stylesheets"}`,
-            });
-          }
-        }
-      }
-    }
-  }
-
-  const probe = [options.canvasToken, ...CANVAS_TOKEN_PROBES].filter(
-    (t): t is string => Boolean(t)
-  );
-  const canvasFor = (themeMap: Map<string, CssTokenDeclaration>): RgbaColor | null => {
-    for (const t of probe) {
-      const r = resolveThemeTokenColor(t, themeMap, rootMap, bridgeMap);
-      if (r.ok && r.color.a >= 0.999) return r.color;
-    }
-    return null;
-  };
-
-  const audits: ContrastAuditItem[] = [];
-  const unresolved: ContrastUnresolvedItem[] = [...unresolvedTailwindCandidates.values()];
-
-  for (const pair of pairs) {
-    const fgKnown = allKnownTokenNames.has(pair.fg);
-    const bgKnown = allKnownTokenNames.has(pair.bg);
-    if (pair.discovery !== "config" && (!fgKnown || !bgKnown)) continue;
-
-    const results: Partial<Record<"root" | "dark" | "light", NonNullable<ContrastAuditItem["dark"]>>> = {};
-    let anyEvaluated = false;
-
-    for (const theme of themes) {
-      const fgRes = resolveThemeTokenColor(pair.fg, theme.map, rootMap, bridgeMap);
-      const bgRes = resolveThemeTokenColor(pair.bg, theme.map, rootMap, bridgeMap);
-      const report = (
-        reason: ContrastUnresolvedItem["reason"],
-        detail?: string
-      ) => {
-        unresolved.push({
-          pairId: pair.pairId,
-          foregroundToken: pair.fg,
-          backgroundToken: pair.bg,
-          theme: theme.key,
-          reason,
-          ...(detail ? { detail } : {}),
-        });
-      };
-      if (!fgRes.ok) {
-        report(
-          fgRes.reason === "undefined" ? "foreground-unresolved" : "unsupported-color-syntax",
-          fgRes.reason === "unsupported" ? fgRes.detail : undefined
-        );
-        continue;
-      }
-      if (!bgRes.ok) {
-        report(
-          bgRes.reason === "undefined" ? "background-unresolved" : "unsupported-color-syntax",
-          bgRes.reason === "unsupported" ? bgRes.detail : undefined
-        );
-        continue;
-      }
-      let bg = bgRes.color;
-      if (bg.a < 0.999) {
-        const canvas = canvasFor(theme.map);
-        if (!canvas) {
-          report("background-translucent-without-base");
-          continue;
-        }
-        bg = compositeOver(bg, canvas);
-      }
-      const fg = compositeOver(fgRes.color, bg);
-      const ratio = computeWcagContrastRatio(fg, bg);
-      results[theme.key] = {
-        fgHex: rgbaToHex(fg),
-        bgHex: rgbaToHex(bg),
-        ratio,
-        passes: ratio >= pair.minRatio,
-      };
-      anyEvaluated = true;
-    }
-
-    if (!anyEvaluated) continue;
-
-    const evaluated = Object.values(results);
-    const passesAll = evaluated.every((r) => r.passes);
-    const primaryDecl =
-      (results.light && !results.light.passes
-        ? lightMap.get(pair.fg) ?? lightMap.get(pair.bg)
-        : undefined) ??
-      darkMap.get(pair.fg) ??
-      rootMap.get(pair.fg) ??
-      bridgeMap.get(pair.fg) ??
-      darkMap.get(pair.bg) ??
-      rootMap.get(pair.bg) ??
-      bridgeMap.get(pair.bg);
-
-    audits.push({
-      pairId: pair.pairId,
-      foregroundToken: pair.fg,
-      backgroundToken: pair.bg,
-      contextLabel: pair.label,
-      minRequiredRatio: pair.minRatio,
-      ...(results.dark ? { dark: results.dark } : {}),
-      ...(results.light ? { light: results.light } : {}),
-      ...(results.root ? { root: results.root } : {}),
-      passesAll,
-      ...(primaryDecl
-        ? { filePath: primaryDecl.filePath, lineNumber: primaryDecl.lineNumber }
-        : {}),
-    });
-  }
-
-  return { audits, unresolved };
-}
-
-/** Back-compat wrapper returning only evaluated audits. */
-export function evaluateThemeContrastPairs(
-  tokenDeclarations: CssTokenDeclaration[],
-  styleRules: ParsedCssRule[],
-  options?: ContrastEvaluationOptions
-): ContrastAuditItem[] {
-  return evaluateContrast(tokenDeclarations, styleRules, options).audits;
-}
-
-// ---------------------------------------------------------------------------
-// 4. AST Component Styling, Tailwind, & Canvas Provenance Scanner
-// ---------------------------------------------------------------------------
-
-const TAILWIND_UTILITY_RE =
-  /^(flex|inline-flex|grid|block|inline-block|hidden|items-|justify-|content-|self-|gap-|space-[xy]-|p[xytblr]?-|m[xytblr]?-|w-|h-|min-[wh]-|max-[wh]-|text-|font-|leading-|tracking-|bg-|border|rounded|shadow|opacity-|z-|relative|absolute|fixed|sticky|inset-|top-|right-|bottom-|left-|overflow-|cursor-|select-|pointer-events-|transition|duration-|ease-|hover:|focus:|active:|disabled:|backdrop-)/;
-
-const ARBITRARY_TW_RE = /\b([a-zA-Z0-9_:-]+-\[[^\]]+\])/g;
-/**
- * Candidate raw palette utilities (`bg-yellow-9`, `text-slate-700`). Whether one is *drift* depends on
- * the repo's own system (derived primitive palettes / config), so it is decided in the analysis stage.
- */
-const PALETTE_TW_RE =
-  /\b(?:[a-z0-9-]+:)*(?:bg|text|border|ring|fill|stroke|from|via|to|outline|decoration|divide|accent|caret|shadow)-([a-z][a-z-]*?)-(\d{1,4})(?:\/\d+)?(?![\w-])/g;
-
-/** Tailwind's built-in color palette names (a Tailwind fact, not a repo convention). */
-const TAILWIND_DEFAULT_PALETTES = new Set([
-  "slate", "gray", "zinc", "neutral", "stone", "red", "orange", "amber", "yellow", "lime",
-  "green", "emerald", "teal", "cyan", "sky", "blue", "indigo", "violet", "purple", "fuchsia",
-  "pink", "rose",
-]);
-
-/** Class-composition helpers whose string arguments are class lists. */
-const CLASS_HELPER_CALLEES = new Set([
-  "cva", "tv", "clsx", "cn", "twMerge", "classNames", "classnames", "cx", "twJoin",
-]);
-
-const CSS_IN_JS_MODULES = [
-  "styled-components",
-  "@emotion/styled",
-  "@emotion/react",
-  "@emotion/css",
-  "@mui/material",
-  "@mui/system",
-  "@chakra-ui/react",
-  "@mantine/core",
-  "theme-ui",
-  "@stitches/react",
-  "@vanilla-extract/css",
-  "@linaria/core",
-  "goober",
-];
-
-export interface ScanOptions {
-  /** Class names defined in the repo's own stylesheets (derived; replaces any hardcoded prefix). */
-  knownCssClasses?: ReadonlySet<string>;
-  /** Extra class-name prefixes that always count as stylesheet classes. */
-  cssClassPrefixes?: readonly string[];
-  /** Atom catalog used to detect raw DOM elements that should be shared atoms. */
-  atomDefinitions?: readonly AtomDefinition[];
-  /** Regex source: props matching it must not receive raw color literals. */
-  colorPropPattern?: string;
-  /** Factory function names that create a canvas slot recorder (e.g. a theme-aware PixiJS recorder). Empty = no canvas-slot provenance. */
-  canvasSlotRecorderFactories?: readonly string[];
-  /** Helper names whose call result is a token-sourced canvas value (counted as "css" slots). */
-  canvasCssValueHelpers?: readonly string[];
-  /** Helper names whose first string-literal `--token` argument reads a CSS token onto canvas (e.g. `readColor`). */
-  canvasTokenReaderHelpers?: readonly string[];
-}
-
-function classifyArbitraryTailwindCategory(
-  cls: string
-): ArbitraryTailwindOccurrence["category"] {
-  const base = cls.split(":").pop() ?? cls;
-  if (/^(text|font|leading|tracking)-/.test(base)) return "typography";
-  if (/^(w|h|min-w|min-h|max-w|max-h|p|px|py|pt|pb|pl|pr|m|mx|my|mt|mb|ml|mr|gap|top|right|bottom|left|inset)-/.test(base)) {
-    return "spacing-sizing";
-  }
-  if (/^(rounded|border)-/.test(base)) return "radius-border";
-  if (/^stroke-\[([^\]]+)\]$/.test(base)) {
-    const inner = base.match(/^stroke-\[([^\]]+)\]$/)?.[1]?.trim() ?? "";
-    if (/^-?\d+(\.\d+)?(px|rem|em|%)?$/.test(inner)) {
-      return "radius-border";
-    }
-  }
-  if (/^(bg|from|via|to|ring|fill|stroke)-/.test(base)) return "color";
-  return "layout";
-}
-
-/** Does the element described by (tag, role, className, attrs) match this atom matcher? */
-function atomMatcherHits(
-  m: AtomMatcher,
-  tagName: string,
-  roleAttr: string | undefined,
-  classAttr: string,
-  getAttr: (name: string) => string | undefined
-): boolean {
-  if (m.tag !== undefined) {
-    const tags = Array.isArray(m.tag) ? m.tag : [m.tag];
-    if (!tags.includes(tagName)) return false;
-  }
-  if (m.role !== undefined && m.role !== roleAttr) return false;
-  if (m.classPattern !== undefined) {
-    try {
-      if (!new RegExp(m.classPattern, "i").test(classAttr)) return false;
-    } catch {
-      return false;
-    }
-  }
-  if (m.attrs) {
-    for (const [k, v] of Object.entries(m.attrs)) {
-      if (getAttr(k) !== v) return false;
-    }
-  }
-  return (
-    m.tag !== undefined ||
-    m.role !== undefined ||
-    m.classPattern !== undefined ||
-    m.attrs !== undefined
-  );
-}
-
-const SVG_PRIMITIVE_TAGS = new Set([
-  "svg",
-  "path",
-  "circle",
-  "rect",
-  "line",
-  "polyline",
-  "polygon",
-  "g",
-  "defs",
-  "clipPath",
-  "linearGradient",
-  "radialGradient",
-  "stop",
-  "mask",
-  "pattern",
-  "use",
-  "symbol",
-  "ellipse",
-]);
-
-const STATE_HOOK_NAMES = new Set([
-  "useState",
-  "useReducer",
-  "useContext",
-  "useSyncExternalStore",
-  "useStore",
-  "useSignal",
-  "React.useState",
-  "React.useReducer",
-  "React.useContext",
-]);
-
-interface ScannedFileAstResult {
-  filePath: string;
-  definedFontVars: Array<{ name: string; lineNumber: number; scope?: "global" | "scoped" }>;
-  tokenReferences: TokenReferenceOccurrence[];
-  cssImports: string[];
-  /** Co-occurring Tailwind `bg-*` / `text-*` class pairs observed on the same JSX element or class string. */
-  tailwindClassPairs: TailwindClassPairCandidate[];
-  /** Every import specifier in the file (used for composability checks). */
-  importedModules: string[];
-  /** Local identifier -> `(specifier, importedName)` import bindings for deterministic component linking. */
-  importedBindings: Map<string, { specifier: string; importedName: string }>;
-  /** Barrel re-exports (`export { Card } from "./Card"`, `export * from "./Card"`). */
-  reExports: Array<{ exportedName: string; sourceName: string; specifier: string }>;
-  /** File-level `cva()`/`tv()` variant axes: axis → values. */
-  variantAxes: Record<string, string[]>;
-  functionsAndClasses: Map<
-    string,
-    {
-      name: string;
-      lineNumber: number;
-      endLineNumber: number;
-      isExported: boolean;
-      jsxDomElementCount: number;
-      jsxCustomComponentCount: number;
-      stateHookCount: number;
-      propContract: ComponentPropSignature[];
-      jsxCallSites: JsxCallSiteRecord[];
-      jsxSkeletons: JsxSkeletonOccurrence[];
-      stylingConventions: Set<StylingConvention>;
-      cssClassesUsed: Set<string>;
-      dynamicClassPrefixes: Set<string>;
-      tokensConsumed: Set<string>;
-      arbitraryTailwind: ArbitraryTailwindOccurrence[];
-      primitiveScaleSkips: PrimitiveScaleSkipOccurrence[];
-      inlineStyleLiterals: InlineStyleLiteralOccurrence[];
-      usesSlotRecorder: boolean;
-      canvasCssCount: number;
-      canvasTsConstCount: number;
-      canvasLiteralCount: number;
-      canvasLiterals: CanvasLiteralOccurrence[];
-      rawDomPrimitives: RawDomPrimitiveOccurrence[];
-      renderedComponents: Set<string>;
-      /** Raw palette utility candidates; classified as drift or not in the analysis stage. */
-      paletteClassCandidates: Array<{
-        className: string;
-        palette: string;
-        step: string;
-        filePath: string;
-        lineNumber: number;
-        snippet: string;
-      }>;
-      /** `var(--x)` references found in string literals (for primitive-token-in-component checks). */
-      tsTokenRefs: TokenReferenceOccurrence[];
-      literalValues: LiteralValueOccurrence[];
-      domTags: Set<string>;
-      invariantViolations: InvariantViolation[];
-      /** Non-arbitrary Tailwind utilities (theme-routed styling decisions). */
-      tailwindUtilityCount: number;
-      rootElement?: {
-        tag: string;
-        classes: string;
-        styleProps: Record<string, string>;
-        lineNumber: number;
-        snippet: string;
-      };
-    }
-  >;
-}
-
-const NON_TRIVIAL_INLINE_STYLE_PROPS = new Set([
-  "color",
-  "background",
-  "backgroundColor",
-  "border",
-  "borderColor",
-  "borderRadius",
-  "padding",
-  "paddingTop",
-  "paddingBottom",
-  "paddingLeft",
-  "paddingRight",
-  "margin",
-  "marginTop",
-  "marginBottom",
-  "marginLeft",
-  "marginRight",
-  "fontSize",
-  "fontFamily",
-  "boxShadow",
-  "gap",
-]);
-
-const NON_COLOR_TEXT_SLUGS = new Set([
-  "xs", "sm", "base", "lg", "xl", "2xl", "3xl", "4xl", "5xl", "6xl", "7xl", "8xl", "9xl",
-  "left", "center", "right", "justify", "start", "end",
-  "wrap", "nowrap", "balance", "pretty",
-  "ellipsis", "clip",
-  "transparent", "current", "inherit",
-]);
-
-const NON_COLOR_BG_SLUGS = new Set([
-  "none", "auto", "cover", "contain",
-  "center", "top", "bottom", "left", "right",
-  "left-top", "left-bottom", "right-top", "right-bottom",
-  "repeat", "no-repeat", "repeat-x", "repeat-y", "repeat-round", "repeat-space",
-  "fixed", "local", "scroll",
-  "transparent", "current", "inherit",
-]);
-
-const NON_COLOR_BG_PREFIXES = [
-  "clip-", "origin-", "gradient-", "linear-", "radial-", "conic-", "size-", "position-",
-];
-
-function isDefaultTailwindPaletteSlug(slug: string): boolean {
-  if (slug === "white" || slug === "black") return true;
-  const m = /^([a-z-]+)-(\d{1,4})$/.exec(slug);
-  return Boolean(m && TAILWIND_DEFAULT_PALETTES.has(m[1]));
-}
-
-function extractColorUtilitySlugsFromTokens(tokens: readonly string[]): Map<string, { bg: string[]; fg: string[] }> {
-  const byVariant = new Map<string, { bg: string[]; fg: string[] }>();
-  for (const tok of tokens) {
-    const colonIdx = tok.lastIndexOf(":");
-    const variant = colonIdx >= 0 ? tok.slice(0, colonIdx) : "";
-    const base = colonIdx >= 0 ? tok.slice(colonIdx + 1) : tok;
-    if (base.startsWith("bg-")) {
-      const slug = base.slice(3);
-      if (
-        !slug ||
-        slug.includes("[") ||
-        slug.includes("/") ||
-        NON_COLOR_BG_SLUGS.has(slug) ||
-        NON_COLOR_BG_PREFIXES.some((p) => slug.startsWith(p)) ||
-        isDefaultTailwindPaletteSlug(slug)
-      ) {
-        continue;
-      }
-      let bucket = byVariant.get(variant);
-      if (!bucket) {
-        bucket = { bg: [], fg: [] };
-        byVariant.set(variant, bucket);
-      }
-      if (!bucket.bg.includes(slug)) bucket.bg.push(slug);
-    } else if (base.startsWith("text-")) {
-      const slug = base.slice(5);
-      if (
-        !slug ||
-        slug.includes("[") ||
-        slug.includes("/") ||
-        NON_COLOR_TEXT_SLUGS.has(slug) ||
-        isDefaultTailwindPaletteSlug(slug)
-      ) {
-        continue;
-      }
-      let bucket = byVariant.get(variant);
-      if (!bucket) {
-        bucket = { bg: [], fg: [] };
-        byVariant.set(variant, bucket);
-      }
-      if (!bucket.fg.includes(slug)) bucket.fg.push(slug);
-    }
-  }
-  return byVariant;
-}
-
-function collectClassTokenBranches(expr: ts.Expression): string[][] {
-  if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
-    return [expr.text.split(/\s+/).filter(Boolean)];
-  }
-  if (ts.isTemplateExpression(expr)) {
-    const base: string[] = expr.head.text.split(/\s+/).filter(Boolean);
-    let branches: string[][] = [base];
-    for (const span of expr.templateSpans) {
-      const subBranches = collectClassTokenBranches(span.expression);
-      const tailTokens = span.literal.text.split(/\s+/).filter(Boolean);
-      const next: string[][] = [];
-      for (const prefix of branches) {
-        for (const sub of subBranches) {
-          next.push([...prefix, ...sub, ...tailTokens]);
-          if (next.length >= 4) break;
-        }
-        if (next.length >= 4) break;
-      }
-      branches = next;
-    }
-    return branches;
-  }
-  if (ts.isParenthesizedExpression(expr)) {
-    return collectClassTokenBranches(expr.expression);
-  }
-  if (ts.isConditionalExpression(expr)) {
-    return [
-      ...collectClassTokenBranches(expr.whenTrue),
-      ...collectClassTokenBranches(expr.whenFalse),
-    ].slice(0, 4);
-  }
-  if (ts.isBinaryExpression(expr)) {
-    if (expr.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
-      return [[], ...collectClassTokenBranches(expr.right)].slice(0, 4);
-    }
-    if (expr.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
-      return [
-        ...collectClassTokenBranches(expr.left),
-        ...collectClassTokenBranches(expr.right),
-      ].slice(0, 4);
-    }
-  }
-  if (ts.isCallExpression(expr)) {
-    let combined: string[][] = [[]];
-    for (const arg of expr.arguments) {
-      const argBranches = collectClassTokenBranches(arg);
-      if (argBranches.every((b) => b.length === 0)) continue;
-      const next: string[][] = [];
-      for (const cur of combined) {
-        for (const ab of argBranches) {
-          next.push([...cur, ...ab]);
-          if (next.length >= 4) break;
-        }
-        if (next.length >= 4) break;
-      }
-      combined = next;
-    }
-    return combined;
-  }
-  return [[]];
-}
-
-export function scanTsxOrTsFile(
-  filePath: string,
-  sourceText: string,
-  scanOptions: ScanOptions = {}
-): ScannedFileAstResult {
-  const knownCssClasses = scanOptions.knownCssClasses;
-  const cssClassPrefixes = scanOptions.cssClassPrefixes ?? [];
-  const atomDefinitions = scanOptions.atomDefinitions ?? DEFAULT_ATOM_CATALOG;
-  const colorPropRe = (() => {
-    try {
-      return new RegExp(
-        scanOptions.colorPropPattern ?? DEFAULT_DESIGN_SYSTEM_CONFIG.invariants.colorPropPattern
-      );
-    } catch {
-      return new RegExp(DEFAULT_DESIGN_SYSTEM_CONFIG.invariants.colorPropPattern);
-    }
-  })();
-  const slotRecorderFactories = scanOptions.canvasSlotRecorderFactories ?? [];
-  const canvasCssValueHelpers = scanOptions.canvasCssValueHelpers ?? [];
-  const canvasTokenReaderHelpers = scanOptions.canvasTokenReaderHelpers ?? [];
-  const isKnownCssClass = (tok: string): boolean =>
-    Boolean(knownCssClasses?.has(tok)) || cssClassPrefixes.some((p) => tok.startsWith(p));
-
-  const scriptKind =
-    filePath.endsWith(".tsx") || isPreprocessedUiComponentFile(filePath)
-      ? ts.ScriptKind.TSX
-      : /\.(jsx|js|mjs|cjs)$/i.test(filePath)
-        ? ts.ScriptKind.JSX
-        : ts.ScriptKind.TS;
-  const sf = ts.createSourceFile(
-    filePath,
-    sourceText,
-    ts.ScriptTarget.Latest,
-    true,
-    scriptKind
-  );
-  const rawLines = sourceText.split(/\r?\n/);
-  const getLine = (pos: number) =>
-    sf.getLineAndCharacterOfPosition(pos).line + 1;
-
-  const definedFontVars: Array<{
-    name: string;
-    lineNumber: number;
-    scope?: "global" | "scoped";
-  }> = [];
-  const tokenReferences: TokenReferenceOccurrence[] = [];
-  const cssImports: string[] = [];
-  const tailwindClassPairs: TailwindClassPairCandidate[] = [];
-  const seenLocalTwPairs = new Set<string>();
-  const recordTailwindClassBranches = (branches: string[][], lineNumber: number) => {
-    for (const tokens of branches) {
-      if (tokens.length < 2) continue;
-      const byVariant = extractColorUtilitySlugsFromTokens(tokens);
-      for (const { bg, fg } of byVariant.values()) {
-        for (const fgSlug of fg) {
-          for (const bgSlug of bg) {
-            const key = `${fgSlug}::${bgSlug}`;
-            if (!seenLocalTwPairs.has(key)) {
-              seenLocalTwPairs.add(key);
-              tailwindClassPairs.push({ fgSlug, bgSlug, filePath, lineNumber });
-            }
-          }
-        }
-      }
-    }
-  };
-  const functionsAndClasses: ScannedFileAstResult["functionsAndClasses"] =
-    new Map();
-
-  // Index top-level interfaces & type aliases so component prop contracts can be resolved,
-  // and collect import metadata (PixiJS, CSS Modules, CSS-in-JS, every specifier).
-  const typeMembersByName = new Map<string, ts.NodeArray<ts.TypeElement>>();
-  const typeExtendsByName = new Map<string, string[]>();
-  const typeAliasNodeByName = new Map<string, ts.TypeNode>();
-  const importedModules: string[] = [];
-  const importedBindings = new Map<string, { specifier: string; importedName: string }>();
-  const reExports: Array<{ exportedName: string; sourceName: string; specifier: string }> = [];
-  const cssModuleBindings = new Set<string>();
-  const variantAxes: Record<string, string[]> = {};
-  const consumedStringNodes = new Set<ts.Node>();
-  let hasPixiImport = false;
-  let hasCssInJs = false;
-  for (const stmt of sf.statements) {
-    if (
-      ts.isImportDeclaration(stmt) &&
-      ts.isStringLiteral(stmt.moduleSpecifier)
-    ) {
-      const spec = stmt.moduleSpecifier.text;
-      importedModules.push(spec);
-      const clause = stmt.importClause;
-      if (clause && !clause.isTypeOnly) {
-        if (clause.name) {
-          importedBindings.set(clause.name.text, {
-            specifier: spec,
-            importedName: "default",
-          });
-        }
-        if (clause.namedBindings) {
-          if (ts.isNamedImports(clause.namedBindings)) {
-            for (const el of clause.namedBindings.elements) {
-              if (el.isTypeOnly) continue;
-              importedBindings.set(el.name.text, {
-                specifier: spec,
-                importedName: (el.propertyName ?? el.name).text,
-              });
-            }
-          } else if (ts.isNamespaceImport(clause.namedBindings)) {
-            importedBindings.set(clause.namedBindings.name.text, {
-              specifier: spec,
-              importedName: "*",
-            });
-          }
-        }
-      }
-      if (
-        spec === "pixi.js" ||
-        spec.startsWith("pixi.js/") ||
-        spec === "pixi-viewport"
-      ) {
-        hasPixiImport = true;
-      }
-      if (CSS_IN_JS_MODULES.some((m) => spec === m || spec.startsWith(`${m}/`))) {
-        hasCssInJs = true;
-      }
-      if (/\.module\.(?:css|scss|sass|less)$/.test(spec)) {
-        if (clause?.name) cssModuleBindings.add(clause.name.text);
-        if (clause?.namedBindings && ts.isNamespaceImport(clause.namedBindings)) {
-          cssModuleBindings.add(clause.namedBindings.name.text);
-        }
-      }
-    } else if (
-      ts.isExportDeclaration(stmt) &&
-      !stmt.isTypeOnly &&
-      stmt.moduleSpecifier &&
-      ts.isStringLiteral(stmt.moduleSpecifier)
-    ) {
-      const spec = stmt.moduleSpecifier.text;
-      if (!stmt.exportClause) {
-        reExports.push({ exportedName: "*", sourceName: "*", specifier: spec });
-      } else if (ts.isNamedExports(stmt.exportClause)) {
-        for (const el of stmt.exportClause.elements) {
-          if (el.isTypeOnly) continue;
-          reExports.push({
-            exportedName: el.name.text,
-            sourceName: (el.propertyName ?? el.name).text,
-            specifier: spec,
-          });
-        }
-      }
-    }
-    if (ts.isInterfaceDeclaration(stmt) && stmt.name) {
-      typeMembersByName.set(stmt.name.text, stmt.members);
-      const ext: string[] = [];
-      for (const h of stmt.heritageClauses ?? []) {
-        if (h.token !== ts.SyntaxKind.ExtendsKeyword) continue;
-        for (const t of h.types) ext.push(t.expression.getText(sf));
-      }
-      typeExtendsByName.set(stmt.name.text, ext);
-    } else if (ts.isTypeAliasDeclaration(stmt) && stmt.name) {
-      typeAliasNodeByName.set(stmt.name.text, stmt.type);
-      if (ts.isTypeLiteralNode(stmt.type)) {
-        typeMembersByName.set(stmt.name.text, stmt.type.members);
-      }
-    }
-  }
-
-  /** String values of a literal union type (`"a" | "b"`), or undefined. */
-  const literalUnionValues = (t: ts.TypeNode | undefined): string[] | undefined => {
-    if (!t) return undefined;
-    const node = ts.isParenthesizedTypeNode(t) ? t.type : t;
-    if (ts.isLiteralTypeNode(node) && ts.isStringLiteral(node.literal)) {
-      return [node.literal.text];
-    }
-    if (ts.isUnionTypeNode(node)) {
-      const vals: string[] = [];
-      for (const part of node.types) {
-        if (ts.isLiteralTypeNode(part) && ts.isStringLiteral(part.literal)) {
-          vals.push(part.literal.text);
-        } else if (ts.isLiteralTypeNode(part) && part.literal.kind === ts.SyntaxKind.NullKeyword) {
-          continue;
-        } else if (part.kind === ts.SyntaxKind.UndefinedKeyword) {
-          continue;
-        } else {
-          return vals.length > 0 ? vals : undefined;
-        }
-      }
-      return vals.length > 0 ? vals : undefined;
-    }
-    return undefined;
-  };
-
-  const collectPropsFromTypeNode = (
-    typeNode: ts.TypeNode,
-    into: Map<string, ComponentPropSignature>,
-    visited: Set<string>
-  ): void => {
-    const addMembers = (members: ts.NodeArray<ts.TypeElement>) => {
-      for (const m of members) {
-        if (ts.isPropertySignature(m) && m.name) {
-          const propName = m.name.getText(sf);
-          const full = m.type ? m.type.getText(sf).replace(/\s+/g, " ").trim() : "unknown";
-          const variants = literalUnionValues(m.type);
-          into.set(propName, {
-            name: propName,
-            type: full.slice(0, 160),
-            required: !m.questionToken,
-            ...(variants ? { variants } : {}),
-          });
-        }
-      }
-    };
-    const addByName = (name: string) => {
-      if (visited.has(name)) return;
-      visited.add(name);
-      const members = typeMembersByName.get(name);
-      if (members) addMembers(members);
-      for (const parent of typeExtendsByName.get(name) ?? []) addByName(parent);
-      const alias = typeAliasNodeByName.get(name);
-      if (alias && !ts.isTypeLiteralNode(alias)) collectPropsFromTypeNode(alias, into, visited);
-    };
-    if (ts.isTypeLiteralNode(typeNode)) {
-      addMembers(typeNode.members);
-    } else if (ts.isTypeReferenceNode(typeNode)) {
-      addByName(typeNode.typeName.getText(sf));
-    } else if (ts.isIntersectionTypeNode(typeNode)) {
-      for (const part of typeNode.types) collectPropsFromTypeNode(part, into, visited);
-    } else if (ts.isParenthesizedTypeNode(typeNode)) {
-      collectPropsFromTypeNode(typeNode.type, into, visited);
-    }
-  };
-
-  const extractPropContractFromFunc = (
-    fn: ts.FunctionLikeDeclarationBase,
-    fallbackPropsType?: ts.TypeNode
-  ): ComponentPropSignature[] => {
-    const propsMap = new Map<string, ComponentPropSignature>();
-    const firstParam = fn.parameters[0];
-    const declared = firstParam?.type ?? fallbackPropsType;
-    if (declared) collectPropsFromTypeNode(declared, propsMap, new Set());
-
-    if (firstParam && ts.isObjectBindingPattern(firstParam.name)) {
-      for (const el of firstParam.name.elements) {
-        if (ts.isIdentifier(el.name)) {
-          const propName = (el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : el.name.text);
-          const existing = propsMap.get(propName);
-          if (existing) {
-            if (el.initializer) existing.required = false;
-          } else {
-            propsMap.set(propName, {
-              name: propName,
-              type: "unknown",
-              required: !el.initializer,
-            });
-          }
-        }
-      }
-    }
-
-    return [...propsMap.values()];
-  };
-
-  const ensureOwnerBucket = (
-    name: string,
-    lineNumber: number,
-    endLineNumber: number,
-    isExported: boolean
-  ) => {
-    let b = functionsAndClasses.get(name);
-    if (!b) {
-      b = {
-        name,
-        lineNumber,
-        endLineNumber,
-        isExported,
-        jsxDomElementCount: 0,
-        jsxCustomComponentCount: 0,
-        stateHookCount: 0,
-        propContract: [],
-        jsxCallSites: [],
-        jsxSkeletons: [],
-        stylingConventions: new Set(),
-        cssClassesUsed: new Set(),
-        dynamicClassPrefixes: new Set(),
-        tokensConsumed: new Set(),
-        arbitraryTailwind: [],
-        primitiveScaleSkips: [],
-        inlineStyleLiterals: [],
-        usesSlotRecorder: false,
-        canvasCssCount: 0,
-        canvasTsConstCount: 0,
-        canvasLiteralCount: 0,
-        canvasLiterals: [],
-        rawDomPrimitives: [],
-        renderedComponents: new Set(),
-        paletteClassCandidates: [],
-        tsTokenRefs: [],
-        literalValues: [],
-        domTags: new Set(),
-        invariantViolations: [],
-        tailwindUtilityCount: 0,
-      };
-      functionsAndClasses.set(name, b);
-    }
-    return b;
-  };
-
-  // Module-level fallback bucket for top-level constants (e.g. `PACKAGE_STYLES`, `CANVAS_THEME_SOURCES`)
-  const moduleBucket = ensureOwnerBucket("__module__", 1, rawLines.length, true);
-
-  const hasExportModifier = (node: ts.Node): boolean => {
-    if (!ts.canHaveModifiers(node)) return false;
-    const mods = ts.getModifiers(node);
-    return Boolean(
-      mods?.some(
-        (m) =>
-          m.kind === ts.SyntaxKind.ExportKeyword ||
-          m.kind === ts.SyntaxKind.DefaultKeyword
-      )
-    );
-  };
-
-  const inspectClassTokens = (
-    rawClassStr: string,
-    lineNumber: number,
-    snippet: string,
-    bucket: NonNullable<ReturnType<typeof ensureOwnerBucket>>
-  ) => {
-    const tokens = rawClassStr
-      .split(/\s+/)
-      .map((t) => t.trim())
-      .filter(Boolean);
-    for (const tok of tokens) {
-      if (isKnownCssClass(tok)) {
-        bucket.stylingConventions.add("css-classes");
-        bucket.cssClassesUsed.add(tok);
-      } else if (TAILWIND_UTILITY_RE.test(tok) || tok.includes("[")) {
-        bucket.stylingConventions.add("tailwind");
-        if (!tok.includes("[")) bucket.tailwindUtilityCount++;
-      } else if (/^[a-z][a-z0-9_-]+$/i.test(tok)) {
-        bucket.cssClassesUsed.add(tok);
-      }
-    }
-
-    for (const m of rawClassStr.matchAll(ARBITRARY_TW_RE)) {
-      const cls = m[1];
-      if (!cls) continue;
-      bucket.stylingConventions.add("tailwind");
-      bucket.arbitraryTailwind.push({
-        className: cls,
-        category: classifyArbitraryTailwindCategory(cls),
-        filePath,
-        lineNumber,
-        snippet,
-      });
-    }
-
-    for (const m of rawClassStr.matchAll(PALETTE_TW_RE)) {
-      const cls = m[0];
-      if (!cls || !m[1] || !m[2]) continue;
-      bucket.paletteClassCandidates.push({
-        className: cls,
-        palette: m[1],
-        step: m[2],
-        filePath,
-        lineNumber,
-        snippet,
-      });
-    }
-
-    // Arbitrary values that are design decisions (`bg-[#fff]`, `p-[13px]`) feed value clustering.
-    for (const m of rawClassStr.matchAll(ARBITRARY_TW_RE)) {
-      const cls = m[1];
-      const raw = cls ? arbitraryTailwindValue(cls) : null;
-      if (!cls || !raw) continue;
-      const colors = extractColorLiterals(raw);
-      const lengths = colors.length === 0 ? extractLengthLiterals(raw) : [];
-      for (const c of colors) {
-        bucket.literalValues.push({
-          kind: "color",
-          value: c,
-          surface: "tailwind-arbitrary",
-          context: cls,
-          filePath,
-          lineNumber,
-          snippet,
-        });
-      }
-      for (const l of lengths) {
-        bucket.literalValues.push({
-          kind: "length",
-          value: l,
-          surface: "tailwind-arbitrary",
-          context: cls,
-          filePath,
-          lineNumber,
-          snippet,
-        });
-      }
-    }
-  };
-
-  const getJsxAttributeString = (
-    attrs: ts.JsxAttributes,
-    attrName: string
-  ): string | undefined => {
-    for (const prop of attrs.properties) {
-      if (
-        ts.isJsxAttribute(prop) &&
-        ts.isIdentifier(prop.name) &&
-        prop.name.text === attrName &&
-        prop.initializer
-      ) {
-        if (ts.isStringLiteral(prop.initializer)) {
-          return prop.initializer.text;
-        }
-        if (
-          ts.isJsxExpression(prop.initializer) &&
-          prop.initializer.expression
-        ) {
-          if (ts.isStringLiteralLike(prop.initializer.expression)) {
-            return prop.initializer.expression.text;
-          }
-          if (ts.isTemplateExpression(prop.initializer.expression)) {
-            return (
-              prop.initializer.expression.head.text +
-              prop.initializer.expression.templateSpans
-                .map((s) => s.literal.text)
-                .join("")
-            );
-          }
-        }
-      }
-    }
-    return undefined;
-  };
-
-  interface InternalSkeletonNode {
-    canonicalSig: string;
-    shapeStr: string;
-    rootTag: string;
-    elementCount: number;
-    rawDomCount: number;
-    /** Number of custom (component) elements in the subtree, including the root. */
-    customCount: number;
-    hasSemanticClassOrRole: boolean;
-    depth: number;
-  }
-
-  const computeJsxSkeletonNode = (
-    jsxNode: ts.JsxElement | ts.JsxSelfClosingElement
-  ): InternalSkeletonNode | null => {
-    const opening = ts.isJsxElement(jsxNode) ? jsxNode.openingElement : jsxNode;
-    const tagName = opening.tagName.getText(sf);
-    if (SVG_PRIMITIVE_TAGS.has(tagName)) return null;
-    const isCustomTag = /^[A-Z]/.test(tagName) || tagName.includes(".");
-    const isRawDomTag = !isCustomTag && /^[a-z]/.test(tagName);
-
-    const roleAttr = getJsxAttributeString(opening.attributes, "role");
-    const classAttr = getJsxAttributeString(opening.attributes, "className") ?? "";
-    // A "semantic" class is one defined in the repo's own stylesheets (derived, not a naming prefix).
-    const firstSemanticClass = classAttr
-      .split(/\s+/)
-      .map((t) => t.trim())
-      .find((t) => t !== "" && isKnownCssClass(t));
-    const cleanBlockClass = firstSemanticClass
-      ? firstSemanticClass.split("--")[0]
-      : undefined;
-    const hasOwnSemantic = Boolean(roleAttr || cleanBlockClass);
-
-    const tagDescriptor = roleAttr
-      ? `${tagName}[role=${roleAttr}]`
-      : cleanBlockClass
-        ? `${tagName}.${cleanBlockClass}`
-        : tagName;
-
-    if (ts.isJsxSelfClosingElement(jsxNode)) {
-      return {
-        canonicalSig: tagDescriptor,
-        shapeStr: tagDescriptor,
-        rootTag: tagDescriptor,
-        elementCount: 1,
-        rawDomCount: isRawDomTag ? 1 : 0,
-        customCount: isCustomTag ? 1 : 0,
-        hasSemanticClassOrRole: hasOwnSemantic,
-        depth: 1,
-      };
-    }
-
-    const childSkeletons: InternalSkeletonNode[] = [];
-    const collectDirectJsxChildren = (childrenNodes: ts.NodeArray<ts.Node>) => {
-      for (const child of childrenNodes) {
-        if (ts.isJsxElement(child) || ts.isJsxSelfClosingElement(child)) {
-          const sk = computeJsxSkeletonNode(child);
-          if (sk) childSkeletons.push(sk);
-        } else if (ts.isJsxFragment(child)) {
-          collectDirectJsxChildren(child.children);
-        } else if (ts.isJsxExpression(child) && child.expression) {
-          // Walk inside JSX expressions (`{items.map(...)}` or `{cond && <div/>}`)
-          const walkExpr = (exprNode: ts.Node) => {
-            if (ts.isJsxElement(exprNode) || ts.isJsxSelfClosingElement(exprNode)) {
-              const sk = computeJsxSkeletonNode(exprNode);
-              if (sk) childSkeletons.push(sk);
-              return;
-            }
-            if (ts.isJsxFragment(exprNode)) {
-              collectDirectJsxChildren(exprNode.children);
-              return;
-            }
-            ts.forEachChild(exprNode, walkExpr);
-          };
-          walkExpr(child.expression);
-        }
-      }
-    };
-
-    collectDirectJsxChildren(jsxNode.children);
-
-    if (childSkeletons.length === 0) {
-      return {
-        canonicalSig: tagDescriptor,
-        shapeStr: tagDescriptor,
-        rootTag: tagDescriptor,
-        elementCount: 1,
-        rawDomCount: isRawDomTag ? 1 : 0,
-        customCount: isCustomTag ? 1 : 0,
-        hasSemanticClassOrRole: hasOwnSemantic,
-        depth: 1,
-      };
-    }
-
-    let totalElements = 1;
-    let totalCustom = isCustomTag ? 1 : 0;
-    let totalRawDom = isRawDomTag ? 1 : 0;
-    let anySemantic = hasOwnSemantic;
-    let maxChildDepth = 0;
-    const dedupedChildSigs: string[] = [];
-    const dedupedChildShapes: string[] = [];
-
-    for (const c of childSkeletons) {
-      totalElements += c.elementCount;
-      totalCustom += c.customCount;
-      totalRawDom += c.rawDomCount;
-      if (c.hasSemanticClassOrRole) anySemantic = true;
-      if (c.depth > maxChildDepth) maxChildDepth = c.depth;
-      const prevSig = dedupedChildSigs[dedupedChildSigs.length - 1];
-      if (prevSig === c.canonicalSig || prevSig === `${c.canonicalSig}+`) {
-        dedupedChildSigs[dedupedChildSigs.length - 1] = `${c.canonicalSig}+`;
-        dedupedChildShapes[dedupedChildShapes.length - 1] = `${c.shapeStr}+`;
-      } else {
-        dedupedChildSigs.push(c.canonicalSig);
-        dedupedChildShapes.push(c.shapeStr);
-      }
-    }
-
-    const canonicalSig = `${tagDescriptor}>(${dedupedChildSigs.join(",")})`;
-    const shapeStr = `${tagDescriptor} > [${dedupedChildShapes.slice(0, 4).join(", ")}${dedupedChildShapes.length > 4 ? ", ..." : ""}]`;
-
-    return {
-      canonicalSig,
-      shapeStr,
-      rootTag: tagDescriptor,
-      elementCount: totalElements,
-      rawDomCount: totalRawDom,
-      customCount: totalCustom,
-      hasSemanticClassOrRole: anySemantic,
-      depth: 1 + maxChildDepth,
-    };
-  };
-
-  const visit = (
-    node: ts.Node,
-    currentBucket: NonNullable<ReturnType<typeof ensureOwnerBucket>>
-  ) => {
-    let activeBucket = currentBucket;
-
-    // 1. Track function / component / class boundaries & extract prop contracts
-    if (ts.isFunctionDeclaration(node) && node.name) {
-      activeBucket = ensureOwnerBucket(
-        node.name.text,
-        getLine(node.getStart(sf)),
-        getLine(node.getEnd()),
-        hasExportModifier(node)
-      );
-      if (activeBucket.propContract.length === 0) {
-        activeBucket.propContract = extractPropContractFromFunc(node);
-      }
-    } else if (ts.isClassDeclaration(node) && node.name) {
-      activeBucket = ensureOwnerBucket(
-        node.name.text,
-        getLine(node.getStart(sf)),
-        getLine(node.getEnd()),
-        hasExportModifier(node)
-      );
-    } else if (
-      ts.isVariableDeclaration(node) &&
-      ts.isIdentifier(node.name) &&
-      node.initializer &&
-      (ts.isArrowFunction(node.initializer) ||
-        ts.isFunctionExpression(node.initializer) ||
-        ts.isCallExpression(node.initializer))
-    ) {
-      const isFuncLike =
-        ts.isArrowFunction(node.initializer) ||
-        ts.isFunctionExpression(node.initializer) ||
-        (ts.isCallExpression(node.initializer) &&
-          /^(memo|forwardRef|React\.memo|React\.forwardRef)$/.test(
-            node.initializer.expression.getText(sf)
-          ));
-      if (isFuncLike) {
-        const varStmt = node.parent?.parent;
-        const exported = varStmt ? hasExportModifier(varStmt) : false;
-        activeBucket = ensureOwnerBucket(
-          node.name.text,
-          getLine(node.getStart(sf)),
-          getLine(node.getEnd()),
-          exported
-        );
-        // `const X: React.FC<Props> = …` and `forwardRef<El, Props>(…)` carry props as generics.
-        const annotationProps =
-          node.type &&
-          ts.isTypeReferenceNode(node.type) &&
-          node.type.typeArguments?.length
-            ? node.type.typeArguments[0]
-            : undefined;
-        if (
-          activeBucket.propContract.length === 0 &&
-          (ts.isArrowFunction(node.initializer) ||
-            ts.isFunctionExpression(node.initializer))
-        ) {
-          activeBucket.propContract = extractPropContractFromFunc(
-            node.initializer,
-            annotationProps
-          );
-        } else if (
-          activeBucket.propContract.length === 0 &&
-          ts.isCallExpression(node.initializer) &&
-          node.initializer.arguments.length > 0 &&
-          (ts.isArrowFunction(node.initializer.arguments[0]) ||
-            ts.isFunctionExpression(node.initializer.arguments[0]))
-        ) {
-          const genericProps =
-            node.initializer.typeArguments && node.initializer.typeArguments.length >= 2
-              ? node.initializer.typeArguments[1]
-              : node.initializer.typeArguments?.[0];
-          activeBucket.propContract = extractPropContractFromFunc(
-            node.initializer.arguments[0],
-            annotationProps ?? genericProps
-          );
-        }
-      }
-    }
-
-    // 2. Track `.css` imports
-    if (
-      ts.isImportDeclaration(node) &&
-      ts.isStringLiteral(node.moduleSpecifier)
-    ) {
-      const spec = node.moduleSpecifier.text;
-      if (spec.endsWith(".css")) {
-        cssImports.push(spec);
-      }
-    }
-
-    // 3. Detect `next/font` `variable: "--font-..."`, Astro `cssVariable: "--font-..."`,
-    //    and inline JS/JSX CSS custom property declarations (`style={{ '--foo': '12px' }}`, `sx={{ '--bar': ... }}`)
-    if (ts.isPropertyAssignment(node)) {
-      if (
-        ts.isIdentifier(node.name) &&
-        (node.name.text === "variable" || node.name.text === "cssVariable") &&
-        ts.isStringLiteralLike(node.initializer) &&
-        /^--[a-zA-Z0-9_-]+$/.test(node.initializer.text)
-      ) {
-        definedFontVars.push({
-          name: node.initializer.text,
-          lineNumber: getLine(node.getStart(sf)),
-          scope: "global",
-        });
-      } else if (
-        ts.isStringLiteralLike(node.name) &&
-        /^--[a-zA-Z0-9_-]+$/.test(node.name.text)
-      ) {
-        definedFontVars.push({
-          name: node.name.text,
-          lineNumber: getLine(node.getStart(sf)),
-          scope: "scoped",
-        });
-      }
-    }
-
-    // 4. Scan string literals & template literals for `var(--*)` and hardcoded color literals
-    if (
-      ts.isStringLiteral(node) ||
-      ts.isNoSubstitutionTemplateLiteral(node)
-    ) {
-      const text = node.text;
-      const lineNumber = getLine(node.getStart(sf));
-      const snippet = getLineSnippet(rawLines, lineNumber);
-      for (const m of text.matchAll(VAR_REF_RE)) {
-        const tokenName = m[1];
-        if (!tokenName) continue;
-        const ref: TokenReferenceOccurrence = {
-          name: tokenName,
-          filePath,
-          lineNumber,
-          snippet,
-          kind: "ts-var",
-          ...(m[2] ? { hasFallback: true } : {}),
-        };
-        tokenReferences.push(ref);
-        activeBucket.tokensConsumed.add(tokenName);
-        activeBucket.tsTokenRefs.push(ref);
-      }
-
-      const parent = node.parent;
-      const isModuleSpecifier =
-        parent !== undefined &&
-        (ts.isImportDeclaration(parent) ||
-          ts.isExportDeclaration(parent) ||
-          ts.isLiteralTypeNode(parent) ||
-          ts.isExternalModuleReference(parent));
-      if (!isModuleSpecifier && text.includes("bg-") && text.includes("text-")) {
-        recordTailwindClassBranches([text.split(/\s+/).filter(Boolean)], lineNumber);
-      }
-      const isCanvasLitArg =
-        parent !== undefined &&
-        ts.isCallExpression(parent) &&
-        /(?:^|\.)lit$/.test(parent.expression.getText(sf));
-      if (
-        !isModuleSpecifier &&
-        !isCanvasLitArg &&
-        !consumedStringNodes.has(node) &&
-        looksLikeColorLiteral(text)
-      ) {
-        let context: string | undefined;
-        let surface: LiteralValueOccurrence["surface"] = "string-literal";
-        const attr =
-          parent && ts.isJsxAttribute(parent)
-            ? parent
-            : parent && ts.isJsxExpression(parent) && parent.parent && ts.isJsxAttribute(parent.parent)
-              ? parent.parent
-              : undefined;
-        if (attr && ts.isIdentifier(attr.name)) {
-          context = attr.name.text;
-          surface = "jsx-prop";
-        } else if (parent && ts.isPropertyAssignment(parent)) {
-          context = parent.name.getText(sf);
-        }
-        if (!context || !/^(?:href|id|key|name|htmlFor|to|src|alt)$/.test(context)) {
-          activeBucket.literalValues.push({
-            kind: "color",
-            value: text.trim(),
-            surface,
-            ...(context ? { context } : {}),
-            filePath,
-            lineNumber,
-            snippet,
-          });
-        }
-      }
-    }
-
-    // 4b. CSS-in-JS tagged templates (`styled.div\`…\``, `css\`…\``)
-    if (hasCssInJs && ts.isTaggedTemplateExpression(node)) {
-      activeBucket.stylingConventions.add("css-in-js");
-      const tpl = node.template;
-      const tplText = ts.isNoSubstitutionTemplateLiteral(tpl)
-        ? tpl.text
-        : tpl.head.text + tpl.templateSpans.map((sp) => sp.literal.text).join(" ");
-      const tplLine = getLine(node.getStart(sf));
-      const tplSnippet = getLineSnippet(rawLines, tplLine);
-      for (const c of extractColorLiterals(tplText)) {
-        activeBucket.literalValues.push({
-          kind: "color",
-          value: c,
-          surface: "string-literal",
-          context: "css-in-js",
-          filePath,
-          lineNumber: tplLine,
-          snippet: tplSnippet,
-        });
-      }
-    }
-
-    // 5. Scan JSX attributes (`className`, `style`, `role`) & elements
-    if (ts.isJsxAttribute(node) && ts.isIdentifier(node.name)) {
-      const attrName = node.name.text;
-      const lineNumber = getLine(node.getStart(sf));
-      const snippet = getLineSnippet(rawLines, lineNumber);
-
-      if (attrName === "className" && node.initializer) {
-        if (ts.isStringLiteral(node.initializer)) {
-          consumedStringNodes.add(node.initializer);
-          inspectClassTokens(
-            node.initializer.text,
-            lineNumber,
-            snippet,
-            activeBucket
-          );
-        } else if (
-          ts.isJsxExpression(node.initializer) &&
-          node.initializer.expression
-        ) {
-          const expr = node.initializer.expression;
-          if (ts.isStringLiteralLike(expr)) {
-            consumedStringNodes.add(expr);
-            inspectClassTokens(expr.text, lineNumber, snippet, activeBucket);
-          } else if (ts.isTemplateExpression(expr)) {
-            inspectClassTokens(
-              expr.head.text,
-              lineNumber,
-              snippet,
-              activeBucket
-            );
-            const headTrimmed = expr.head.text;
-            if (/[a-zA-Z0-9_-]-$/.test(headTrimmed)) {
-              const lastSpace = headTrimmed.lastIndexOf(" ");
-              const prefix = headTrimmed.slice(lastSpace + 1);
-              if (prefix) {
-                activeBucket.dynamicClassPrefixes.add(`${prefix}*`);
-              }
-            }
-            for (const span of expr.templateSpans) {
-              inspectClassTokens(
-                span.literal.text,
-                getLine(span.getStart(sf)),
-                getLineSnippet(rawLines, getLine(span.getStart(sf))),
-                activeBucket
-              );
-              if (/[a-zA-Z0-9_-]-$/.test(span.literal.text)) {
-                const lastSpace = span.literal.text.lastIndexOf(" ");
-                const prefix = span.literal.text.slice(lastSpace + 1);
-                if (prefix) {
-                  activeBucket.dynamicClassPrefixes.add(`${prefix}*`);
-                }
-              }
-            }
-          }
-          // Also scan any string literals nested inside ternary / helper expressions in `className={...}`
-          const walkClassExpr = (sub: ts.Node) => {
-            if (ts.isStringLiteral(sub) || ts.isNoSubstitutionTemplateLiteral(sub)) {
-              if (!consumedStringNodes.has(sub)) {
-                consumedStringNodes.add(sub);
-                const subLine = getLine(sub.getStart(sf));
-                inspectClassTokens(
-                  sub.text,
-                  subLine,
-                  getLineSnippet(rawLines, subLine),
-                  activeBucket
-                );
-              }
-            } else if (
-              ts.isPropertyAccessExpression(sub) &&
-              ts.isIdentifier(sub.expression) &&
-              cssModuleBindings.has(sub.expression.text)
-            ) {
-              activeBucket.stylingConventions.add("css-modules");
-              activeBucket.cssClassesUsed.add(sub.name.text);
-            } else if (
-              ts.isElementAccessExpression(sub) &&
-              ts.isIdentifier(sub.expression) &&
-              cssModuleBindings.has(sub.expression.text) &&
-              ts.isStringLiteralLike(sub.argumentExpression)
-            ) {
-              activeBucket.stylingConventions.add("css-modules");
-              activeBucket.cssClassesUsed.add(sub.argumentExpression.text);
-            }
-            ts.forEachChild(sub, walkClassExpr);
-          };
-          if (ts.isTemplateExpression(expr)) {
-            // `${styles.card}` / `${cn("…")}` inside a template-literal className
-            for (const span of expr.templateSpans) walkClassExpr(span.expression);
-          } else if (!ts.isStringLiteralLike(expr)) {
-            walkClassExpr(expr);
-          }
-        }
-      } else if (
-        attrName === "style" &&
-        node.initializer &&
-        ts.isJsxExpression(node.initializer) &&
-        node.initializer.expression &&
-        ts.isObjectLiteralExpression(node.initializer.expression)
-      ) {
-        activeBucket.stylingConventions.add("inline-style");
-        for (const prop of node.initializer.expression.properties) {
-          if (!ts.isPropertyAssignment(prop)) continue;
-          const propName = prop.name.getText(sf);
-          if (!NON_TRIVIAL_INLINE_STYLE_PROPS.has(propName)) continue;
-          const init = prop.initializer;
-          if (ts.isStringLiteralLike(init)) {
-            consumedStringNodes.add(init);
-            const val = init.text.trim();
-            if (
-              !val.includes("var(") &&
-              !/^(0|0px|none|auto|inherit|transparent|100%|50%)$/i.test(val)
-            ) {
-              const propLine = getLine(prop.getStart(sf));
-              activeBucket.inlineStyleLiterals.push({
-                property: propName,
-                value: val,
-                filePath,
-                lineNumber: propLine,
-                snippet: getLineSnippet(rawLines, propLine),
-              });
-            }
-          } else if (ts.isNumericLiteral(init)) {
-            const numVal = Number(init.text);
-            if (numVal !== 0) {
-              const propLine = getLine(prop.getStart(sf));
-              activeBucket.inlineStyleLiterals.push({
-                property: propName,
-                value: `${init.text}px`,
-                filePath,
-                lineNumber: propLine,
-                snippet: getLineSnippet(rawLines, propLine),
-              });
-            }
-          }
-        }
-      } else if (hasCssInJs && attrName === "sx") {
-        activeBucket.stylingConventions.add("css-in-js");
-      }
-    }
-
-    // 6. Scan JSX Elements for Normalized Skeleton Fingerprints (DRY JSX Clone detection on raw DOM subtrees)
-    if (ts.isJsxElement(node)) {
-      const sk = computeJsxSkeletonNode(node);
-      // Raw-DOM structures (≥2 raw nodes) OR compositional patterns built from ≥3 custom components
-      // (e.g. `<Card><Thumbnail/><TextLink/></Card>`), which previously could never be detected.
-      if (
-        sk &&
-        sk.elementCount >= 3 &&
-        sk.elementCount <= 35 &&
-        sk.depth >= 2 &&
-        ((/^[a-z]/.test(sk.rootTag) &&
-          sk.rawDomCount >= 2 &&
-          (sk.hasSemanticClassOrRole || sk.rawDomCount >= 4)) ||
-          sk.customCount >= 3)
-      ) {
-        const lineNumber = getLine(node.openingElement.getStart(sf));
-        const skeletonHash = createHash("sha256")
-          .update(sk.canonicalSig)
-          .digest("hex")
-          .slice(0, 12);
-        activeBucket.jsxSkeletons.push({
-          skeletonHash,
-          skeletonShape: sk.shapeStr,
-          canonicalSignature: sk.canonicalSig,
-          rootTag: sk.rootTag,
-          elementCount: sk.elementCount,
-          customCount: sk.customCount,
-          depth: sk.depth,
-          filePath,
-          lineNumber,
-          snippet: getLineSnippet(rawLines, lineNumber),
-        });
-      }
-    }
-
-    // 6b. Scan JSX Opening / Self-Closing Elements for Raw DOM Primitives, Call-Sites, & Shared Atomic Components
-    if (
-      ts.isJsxOpeningElement(node) ||
-      ts.isJsxSelfClosingElement(node)
-    ) {
-      const tagName = node.tagName.getText(sf);
-      const lineNumber = getLine(node.getStart(sf));
-      const snippet = getLineSnippet(rawLines, lineNumber);
-
-      for (const attr of node.attributes.properties) {
-        if (
-          ts.isJsxAttribute(attr) &&
-          ts.isIdentifier(attr.name) &&
-          (attr.name.text === "className" || attr.name.text === "class") &&
-          attr.initializer
-        ) {
-          if (ts.isStringLiteral(attr.initializer)) {
-            recordTailwindClassBranches(
-              [attr.initializer.text.split(/\s+/).filter(Boolean)],
-              lineNumber
-            );
-          } else if (
-            ts.isJsxExpression(attr.initializer) &&
-            attr.initializer.expression
-          ) {
-            recordTailwindClassBranches(
-              collectClassTokenBranches(attr.initializer.expression),
-              lineNumber
-            );
-          }
-        }
-      }
-
-      if (!activeBucket.rootElement && activeBucket.name !== "__module__") {
-        const styleProps: Record<string, string> = {};
-        for (const attr of node.attributes.properties) {
-          if (
-            ts.isJsxAttribute(attr) &&
-            ts.isIdentifier(attr.name) &&
-            attr.name.text === "style" &&
-            attr.initializer &&
-            ts.isJsxExpression(attr.initializer) &&
-            attr.initializer.expression &&
-            ts.isObjectLiteralExpression(attr.initializer.expression)
-          ) {
-            for (const sp of attr.initializer.expression.properties) {
-              if (!ts.isPropertyAssignment(sp)) continue;
-              const spName = sp.name.getText(sf);
-              if (/^(?:margin|marginTop|marginRight|marginBottom|marginLeft|width|minWidth)$/.test(spName)) {
-                if (ts.isStringLiteralLike(sp.initializer) || ts.isNumericLiteral(sp.initializer)) {
-                  styleProps[spName] = sp.initializer.text;
-                }
-              }
-            }
-          }
-        }
-        activeBucket.rootElement = {
-          tag: tagName,
-          classes: getJsxAttributeString(node.attributes, "className") ?? "",
-          styleProps,
-          lineNumber,
-          snippet,
-        };
-      }
-
-      if (/^[A-Z]/.test(tagName) || tagName.includes(".")) {
-        activeBucket.jsxCustomComponentCount++;
-        activeBucket.renderedComponents.add(tagName);
-
-        // Extract call-site props & style/className override leaks
-        const passedProps: string[] = [];
-        const inlineStyleProps: string[] = [];
-        const arbitraryTailwindOverrides: string[] = [];
-        const literalProps: JsxCallSiteRecord["literalProps"] = [];
-        let classNameOverride: string | undefined;
-
-        for (const prop of node.attributes.properties) {
-          if (ts.isJsxAttribute(prop) && ts.isIdentifier(prop.name)) {
-            const pName = prop.name.text;
-            passedProps.push(pName);
-            if (colorPropRe.test(pName) && prop.initializer) {
-              const lit = ts.isStringLiteral(prop.initializer)
-                ? prop.initializer
-                : ts.isJsxExpression(prop.initializer) &&
-                    prop.initializer.expression &&
-                    ts.isStringLiteralLike(prop.initializer.expression)
-                  ? prop.initializer.expression
-                  : undefined;
-              if (lit && looksLikeColorLiteral(lit.text)) {
-                literalProps.push({ prop: pName, value: lit.text.trim(), kind: "color" });
-                activeBucket.invariantViolations.push({
-                  parentComponent: activeBucket.name,
-                  childComponent: tagName,
-                  prop: pName,
-                  value: lit.text.trim(),
-                  filePath,
-                  lineNumber,
-                  snippet,
-                });
-              }
-            }
-            if (
-              pName === "style" &&
-              prop.initializer &&
-              ts.isJsxExpression(prop.initializer) &&
-              prop.initializer.expression &&
-              ts.isObjectLiteralExpression(prop.initializer.expression)
-            ) {
-              for (const sp of prop.initializer.expression.properties) {
-                if (ts.isPropertyAssignment(sp)) {
-                  const spName = sp.name.getText(sf);
-                  if (NON_TRIVIAL_INLINE_STYLE_PROPS.has(spName)) {
-                    inlineStyleProps.push(spName);
-                  }
-                }
-              }
-            } else if (pName === "className") {
-              const clsStr = getJsxAttributeString(node.attributes, "className");
-              if (clsStr) {
-                classNameOverride = clsStr;
-                for (const m of clsStr.matchAll(ARBITRARY_TW_RE)) {
-                  if (m[1]) arbitraryTailwindOverrides.push(m[1]);
-                }
-              }
-            }
-          }
-        }
-
-        activeBucket.jsxCallSites.push({
-          targetComponent: tagName,
-          filePath,
-          lineNumber,
-          snippet,
-          passedProps,
-          hasInlineStyleOverride: inlineStyleProps.length > 0,
-          inlineStyleProps,
-          arbitraryTailwindOverrides,
-          literalProps,
-          ...(classNameOverride ? { classNameOverride } : {}),
-        });
-      } else {
-        if (!SVG_PRIMITIVE_TAGS.has(tagName)) {
-          activeBucket.jsxDomElementCount++;
-        }
-        if (!SVG_PRIMITIVE_TAGS.has(tagName)) activeBucket.domTags.add(tagName);
-        const roleAttr = getJsxAttributeString(node.attributes, "role");
-        const classAttr = getJsxAttributeString(node.attributes, "className") ?? "";
-        const getAttr = (n: string) => getJsxAttributeString(node.attributes, n);
-
-        // Raw DOM that should be a shared atom: matched against the (configurable) atom catalog.
-        for (const def of atomDefinitions) {
-          if (def.matchers.some((m) => atomMatcherHits(m, tagName, roleAttr, classAttr, getAttr))) {
-            const firstClass = classAttr.split(/\s+/).find(Boolean);
-            activeBucket.rawDomPrimitives.push({
-              tagOrRole: `<${tagName}${roleAttr ? ` role="${roleAttr}"` : ""}${firstClass ? ` className="${firstClass}"` : ""}>`,
-              atomicTarget: def.name,
-              filePath,
-              lineNumber,
-              snippet,
-            });
-            break;
-          }
-        }
-      }
-    }
-
-    // 7. Scan NewExpressions & CallExpressions for State Hooks & Canvas Provenance (`makeSlotRecorder`, `t(slot, prop, ...)`, `readColor`, `css`, `tsConst`, `lit`)
-    if (hasPixiImport && ts.isNewExpression(node)) {
-      const ctorText = node.expression.getText(sf);
-      if (
-        /^(?:PIXI\.)?(Application|Container|Graphics|Sprite|Text|BitmapText|Rectangle)$/.test(
-          ctorText
-        )
-      ) {
-        activeBucket.stylingConventions.add("pixi-canvas");
-      }
-    }
-    if (ts.isCallExpression(node)) {
-      const calleeText = node.expression.getText(sf);
-      const lineNumber = getLine(node.getStart(sf));
-      const snippet = getLineSnippet(rawLines, lineNumber);
-
-      // Class-composition helpers (`cva`, `cn`, `clsx`, `tv`, `twMerge`…): their string args are class lists,
-      // even when declared outside a JSX `className`. `cva`/`tv` also declare variant axes.
-      const calleeLast = calleeText.split(".").pop() ?? calleeText;
-      if (
-        hasCssInJs &&
-        /^(?:styled|css|keyframes|createGlobalStyle)$/.test(calleeLast)
-      ) {
-        activeBucket.stylingConventions.add("css-in-js");
-      }
-      if (CLASS_HELPER_CALLEES.has(calleeLast)) {
-        const walkHelperArg = (sub: ts.Node) => {
-          if (ts.isPropertyAssignment(sub) && sub.name.getText(sf) === "defaultVariants") return;
-          if (ts.isStringLiteral(sub) || ts.isNoSubstitutionTemplateLiteral(sub)) {
-            const subLine = getLine(sub.getStart(sf));
-            recordTailwindClassBranches([sub.text.split(/\s+/).filter(Boolean)], subLine);
-            if (!consumedStringNodes.has(sub)) {
-              consumedStringNodes.add(sub);
-              inspectClassTokens(
-                sub.text,
-                subLine,
-                getLineSnippet(rawLines, subLine),
-                activeBucket
-              );
-            }
-          } else if (
-            ts.isPropertyAccessExpression(sub) &&
-            ts.isIdentifier(sub.expression) &&
-            cssModuleBindings.has(sub.expression.text)
-          ) {
-            activeBucket.stylingConventions.add("css-modules");
-            activeBucket.cssClassesUsed.add(sub.name.text);
-          }
-          ts.forEachChild(sub, walkHelperArg);
-        };
-        for (const arg of node.arguments) walkHelperArg(arg);
-
-        if (calleeLast === "cva" || calleeLast === "tv") {
-          for (const arg of node.arguments) {
-            if (!ts.isObjectLiteralExpression(arg)) continue;
-            for (const prop of arg.properties) {
-              if (
-                !ts.isPropertyAssignment(prop) ||
-                prop.name.getText(sf) !== "variants" ||
-                !ts.isObjectLiteralExpression(prop.initializer)
-              ) {
-                continue;
-              }
-              for (const axis of prop.initializer.properties) {
-                if (!ts.isPropertyAssignment(axis) || !ts.isObjectLiteralExpression(axis.initializer)) continue;
-                const axisName = axis.name.getText(sf).replace(/^["']|["']$/g, "");
-                const values = axis.initializer.properties
-                  .filter(ts.isPropertyAssignment)
-                  .map((v) => v.name.getText(sf).replace(/^["']|["']$/g, ""));
-                const existing = new Set(variantAxes[axisName] ?? []);
-                for (const v of values) existing.add(v);
-                variantAxes[axisName] = [...existing].sort();
-              }
-            }
-          }
-        }
-      }
-
-      if (
-        hasPixiImport &&
-        (/^draw[A-Z][a-zA-Z0-9]*$/.test(calleeText) ||
-          /\.(circle|rect|roundRect|fill|stroke|moveTo|lineTo|addChild|canvas)$/.test(
-            calleeText
-          ))
-      ) {
-        activeBucket.stylingConventions.add("pixi-canvas");
-      }
-
-      if (STATE_HOOK_NAMES.has(calleeText)) {
-        activeBucket.stateHookCount++;
-      }
-
-      if (slotRecorderFactories.includes(calleeText)) {
-        activeBucket.usesSlotRecorder = true;
-        activeBucket.stylingConventions.add("pixi-canvas");
-      } else if (
-        (canvasTokenReaderHelpers.includes(calleeText) ||
-          calleeText.endsWith(".getPropertyValue")) &&
-        node.arguments.length >= 1 &&
-        ts.isStringLiteralLike(node.arguments[0]) &&
-        node.arguments[0].text.trim().startsWith("--")
-      ) {
-        const tokenName = node.arguments[0].text.trim();
-        tokenReferences.push({
-          name: tokenName,
-          filePath,
-          lineNumber,
-          snippet,
-          kind: "canvas-bridge",
-        });
-        activeBucket.tokensConsumed.add(tokenName);
-      } else if (
-        slotRecorderFactories.length > 0 &&
-        calleeText === "t" &&
-        node.arguments.length >= 3
-      ) {
-        activeBucket.usesSlotRecorder = true;
-        activeBucket.stylingConventions.add("pixi-canvas");
-        const slotArg = node.arguments[0];
-        const propArg = node.arguments[1];
-        const valArg = node.arguments[2];
-        const slotName = ts.isStringLiteralLike(slotArg)
-          ? slotArg.text
-          : slotArg.getText(sf);
-        const propName = ts.isStringLiteralLike(propArg)
-          ? propArg.text
-          : propArg.getText(sf);
-
-        if (ts.isCallExpression(valArg)) {
-          const valCallee = valArg.expression.getText(sf);
-          if (valCallee === "lit" || valCallee.endsWith(".lit")) {
-            const rawVal = valArg.arguments[0]?.getText(sf) ?? "?";
-            // Ignore trivial opaque alpha === 1 (matching `makeSlotRecorder` in `tokenSource.ts`)
-            const isTrivialOpaqueAlpha =
-              propName.endsWith("alpha") && rawVal.trim() === "1";
-            if (!isTrivialOpaqueAlpha) {
-              activeBucket.canvasLiteralCount++;
-              activeBucket.canvasLiterals.push({
-                slot: slotName,
-                prop: propName,
-                value: rawVal,
-                filePath,
-                lineNumber: getLine(valArg.getStart(sf)),
-                snippet: getLineSnippet(rawLines, getLine(valArg.getStart(sf))),
-              });
-            }
-          } else if (valCallee === "tsConst" || valCallee.endsWith(".tsConst")) {
-            activeBucket.canvasTsConstCount++;
-          } else if (
-            valCallee === "css" ||
-            valCallee.endsWith(".css") ||
-            canvasCssValueHelpers.includes(valCallee) ||
-            canvasTokenReaderHelpers.includes(valCallee)
-          ) {
-            activeBucket.canvasCssCount++;
-          }
-        }
-      } else if (
-        slotRecorderFactories.length > 0 &&
-        /^(?:[a-zA-Z_$][a-zA-Z0-9_$]*\.)?(css|tsConst|lit)$/.test(calleeText) &&
-        !(
-          ts.isCallExpression(node.parent) &&
-          node.parent.expression.getText(sf) === "t"
-        )
-      ) {
-        const method = calleeText.split(".").pop()!;
-        const hasDotReceiver = calleeText.includes(".");
-        if (hasDotReceiver || activeBucket.usesSlotRecorder) {
-          activeBucket.usesSlotRecorder = true;
-          activeBucket.stylingConventions.add("pixi-canvas");
-          if (method === "css") {
-            activeBucket.canvasCssCount++;
-          } else if (method === "tsConst") {
-            activeBucket.canvasTsConstCount++;
-          } else if (method === "lit") {
-            const slotOrValArg = node.arguments[0];
-            const valArg =
-              node.arguments.length >= 2 ? node.arguments[1] : node.arguments[0];
-            const rawVal = valArg?.getText(sf) ?? "?";
-            const slotName =
-              node.arguments.length >= 2 &&
-              slotOrValArg &&
-              ts.isStringLiteralLike(slotOrValArg)
-                ? slotOrValArg.text
-                : "canvas";
-            const isTrivialOpaqueAlpha =
-              slotName.toLowerCase().endsWith("alpha") && rawVal.trim() === "1";
-            if (!isTrivialOpaqueAlpha) {
-              activeBucket.canvasLiteralCount++;
-              activeBucket.canvasLiterals.push({
-                slot: slotName,
-                prop: "value",
-                value: rawVal,
-                filePath,
-                lineNumber,
-                snippet,
-              });
-            }
-          }
-        }
-      }
-    }
-
-    ts.forEachChild(node, (child) => visit(child, activeBucket));
-  };
-
-  visit(sf, moduleBucket);
-
-  return {
-    filePath,
-    definedFontVars,
-    tokenReferences,
-    cssImports,
-    tailwindClassPairs,
-    importedModules,
-    importedBindings,
-    reExports,
-    variantAxes,
-    functionsAndClasses,
-  };
-}
-
-// ---------------------------------------------------------------------------
-// 5. Full Repository Design System Analyzer
-// ---------------------------------------------------------------------------
-
-function getPrimaryNodeEvidence(
-  node: StructuralNode
-): { filePath?: string; lineNumber?: number } {
-  if (!node.evidence) return {};
-  if (Array.isArray(node.evidence)) {
-    const first = node.evidence.find((e) => Boolean(e?.filePath)) ?? node.evidence[0];
-    return { filePath: first?.filePath, lineNumber: first?.lineNumber };
-  }
-  return {
-    filePath: node.evidence.filePath,
-    lineNumber: node.evidence.lineNumber,
-  };
-}
-
-function cleanNodeDisplayLabel(name: string): string {
-  // Strip any framework/contract prefix (`Exported Function: `, `Route: `, `Class: `, etc.)
-  return name.replace(/^[A-Za-z0-9._\s/-]+:\s*/, "").trim();
-}
-
-export function matchUiRoleConvention(
-  node: Pick<StructuralNode, "entityType"> & {
-    patternId?: string;
-    metadata?: Record<string, unknown>;
-  },
-  filePath: string,
-  options: {
-    /** When false, ROUTE/TEMPLATE rows match only by entity type / pattern id (not by file path). */
-    allowPathMatchForStructuralRoles?: boolean;
-  } = {}
-): UiRoleConventionRow | undefined {
-  const entityType = node.entityType || "";
-  const allowStructuralPathMatch = options.allowPathMatchForStructuralRoles !== false;
-  const patternId =
-    typeof node.patternId === "string" && node.patternId
-      ? node.patternId
-      : typeof (node.metadata as any)?.patternId === "string"
-        ? (node.metadata as any).patternId
-        : "";
-  const normalizedPath = filePath.replace(/\\/g, "/");
-
-  for (const row of UI_ROLE_CONVENTIONS) {
-    if (row.entityTypes?.includes(entityType)) {
-      return row;
-    }
-    if (
-      patternId &&
-      row.patternIdPrefixes?.some((prefix) => patternId.startsWith(prefix))
-    ) {
-      return row;
-    }
-    if (
-      (allowStructuralPathMatch || (row.role !== "ROUTE" && row.role !== "TEMPLATE")) &&
-      row.filePathPatterns?.some((re) => re.test(normalizedPath))
-    ) {
-      return row;
-    }
-  }
-  return undefined;
-}
-
-export function classifyAtomicTier(params: {
-  node: StructuralNode;
-  filePath: string;
-  jsxDomElementCount: number;
-  jsxCustomComponentCount: number;
-  stateHookCount: number;
-  rendersInDegree: number;
-  rendersOutDegree: number;
-  /**
-   * False when the node is a helper inside a route/layout file (not the file's primary export):
-   * such nodes must not inherit the file's ROUTE/TEMPLATE role from its path.
-   */
-  isPrimaryInFile?: boolean;
-}): {
-  atomicTier: AtomicTier;
-  classificationSource: AtomicClassificationSource;
-  convention?: UiRoleConventionRow;
-} {
-  const matchedConv = matchUiRoleConvention(params.node, params.filePath, {
-    allowPathMatchForStructuralRoles: params.isPrimaryInFile !== false,
-  });
-  if (matchedConv) {
-    return {
-      atomicTier: matchedConv.role,
-      classificationSource: "convention-table",
-      convention: matchedConv,
-    };
-  }
-
-  const {
-    jsxDomElementCount,
-    jsxCustomComponentCount,
-    stateHookCount,
-    rendersOutDegree,
-  } = params;
-
-  // Pure TS/canvas/style helper with no JSX elements
-  if (jsxDomElementCount === 0 && jsxCustomComponentCount === 0) {
-    return {
-      atomicTier: "UTILITY",
-      classificationSource: "ast-footprint",
-    };
-  }
-
-  // Topology-driven Organism: composes >= 3 distinct child components or has large DOM/state footprint
-  if (
-    rendersOutDegree >= 3 ||
-    jsxCustomComponentCount >= 3 ||
-    jsxDomElementCount >= 22 ||
-    stateHookCount >= 3
-  ) {
-    return {
-      atomicTier: "ORGANISM",
-      classificationSource:
-        rendersOutDegree >= 3 ? "renders-topology" : "ast-footprint",
-    };
-  }
-
-  // Leaf UI primitive: renders 0 child components, compact DOM subtree, minimal state
-  if (
-    rendersOutDegree === 0 &&
-    jsxCustomComponentCount === 0 &&
-    jsxDomElementCount > 0 &&
-    jsxDomElementCount <= 10 &&
-    stateHookCount <= 1
-  ) {
-    return {
-      atomicTier: "ATOM",
-      classificationSource: "renders-topology",
-    };
-  }
-
-  // Composite control combining atoms or moderate DOM structure
-  return {
-    atomicTier: "MOLECULE",
-    classificationSource:
-      rendersOutDegree > 0 ? "renders-topology" : "ast-footprint",
-  };
-}
-
-/**
- * Names a repeated structure *from the structure itself* (no keyword guessing): the repo's own
- * class block, the custom components it composes, or the root element. Confidence is `low`
- * when only a structural placeholder is possible; a human should rename it.
- */
-function inferSuggestedComponentName(
-  rootTag: string,
-  canonicalSignature: string,
-  elementCount: number
-): { name: string; tier: "ATOM" | "MOLECULE" | "ORGANISM"; confidence: "medium" | "low" } {
-  const pascal = (raw: string): string =>
-    raw
-      .split(/[^A-Za-z0-9]+/)
-      .filter(Boolean)
-      .map((w) => w[0].toUpperCase() + w.slice(1))
-      .join("");
-  const tier: "MOLECULE" | "ORGANISM" = elementCount >= 10 ? "ORGANISM" : "MOLECULE";
-
-  const customNames: string[] = [];
-  for (const m of canonicalSignature.matchAll(/(?:^|[(,>])([A-Z][A-Za-z0-9]*(?:\.[A-Za-z0-9]+)?)/g)) {
-    const n = m[1].replace(/\./g, "");
-    if (!customNames.includes(n)) customNames.push(n);
-  }
-  if (customNames.length >= 2) {
-    return { name: customNames.slice(0, 3).join(""), tier, confidence: "medium" };
-  }
-
-  const classMatch = rootTag.match(/\.([a-zA-Z0-9_-]+)/);
-  if (classMatch?.[1]) {
-    const clean = pascal(classMatch[1].split("__")[0].split("--")[0]);
-    if (clean) return { name: clean, tier, confidence: "medium" };
-  }
-  if (/^[A-Z]/.test(rootTag)) {
-    return { name: `${pascal(rootTag.split("[")[0])}Block`, tier, confidence: "medium" };
-  }
-  const roleMatch = rootTag.match(/\[role=([a-z]+)\]/);
-  if (roleMatch) {
-    return { name: `${pascal(roleMatch[1])}Block`, tier, confidence: "low" };
-  }
-  return { name: `Extracted${pascal(rootTag.split("[")[0])}Block`, tier, confidence: "low" };
-}
-
-function matchesDynamicPrefix(cls: string, dynamicPrefixes: Set<string>): boolean {
-  for (const prefixPattern of dynamicPrefixes) {
-    const cleanPrefix = prefixPattern.replace(/\*$/, "");
-    if (cleanPrefix && cls.startsWith(cleanPrefix)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-export interface AnalyzeDesignSystemOptions {
-  /** Pre-resolved config. Default: loaded from `<repoPath>/chomp.config.json` (`designSystem` key). */
-  resolvedConfig?: ResolvedDesignSystemConfig;
-  /** Partial overrides merged over the file config and defaults (tests, programmatic use). */
-  configOverrides?: Partial<DesignSystemConfig>;
-}
-
-/** Resolves the effective atom catalog from config (`defaults` + declared definitions, `extend`, or `replace`). */
-export function resolveAtomCatalog(config: DesignSystemConfig): AtomDefinition[] {
-  const declared = config.atoms.definitions;
-  if (config.atoms.catalog === "replace") return [...declared];
-  const declaredNames = new Set(declared.map((d) => d.name.toLowerCase()));
-  return [
-    ...declared,
-    ...DEFAULT_ATOM_CATALOG.filter((d) => !declaredNames.has(d.name.toLowerCase())),
-  ];
-}
-
-const UNSUPPORTED_UI_EXTENSIONS = [".sass", ".styl"];
+} from "./designSystem/color.js";
+import {
+  compileRegexes,
+  detectFrontendScope,
+  globToRegExp,
+  resolveDesignSystemConfig,
+  type AtomDefinition,
+  type DesignSystemConfig,
+  type ResolvedDesignSystemConfig,
+} from "./designSystem/config.js";
+import {
+  CANVAS_TOKEN_PROBES,
+  evaluateContrast,
+  evaluateThemeContrastPairs,
+  normalizeBareHsl,
+  parseColorWithAlphaSyntax,
+  resolveThemeTokenColor,
+  substituteVars,
+  type ContrastEvaluation,
+  type ContrastEvaluationOptions,
+  type TailwindClassPairCandidate,
+} from "./designSystem/contrast.js";
+import {
+  classifyTokenTier,
+  parseCssStylesheet,
+  type ParseCssOptions,
+  type ParsedCssRule,
+  type ParsedCssStylesheet,
+} from "./designSystem/cssParser.js";
+import { readMergeDecisions } from "./designSystem/merges.js";
+import {
+  deriveComponentNameFromPath,
+  detectStylesheetSyntax,
+  extractEmbeddedStyleBlocks,
+  isPreprocessedUiComponentFile,
+  isSupportedStylesheetFile,
+  preprocessUiComponentToTsx,
+} from "./designSystem/preprocessors.js";
+import { attachDesignSystemPresentations } from "./designSystem/presentation.js";
+import {
+  buildTokenLookupMaps,
+  computeStyleVectorDeltas,
+  resolveComponentStyleVector,
+} from "./designSystem/styleVectors.js";
+import {
+  analyzeTokenLineageAndSymmetry,
+  computeLiveReferencedTokens,
+  deriveTokenTiers,
+  isScaleStepTokenName,
+} from "./designSystem/tokens.js";
+import {
+  UNSUPPORTED_UI_EXTENSIONS,
+  classifyAtomicTier,
+  cleanNodeDisplayLabel,
+  computeSubtreeHealth,
+  getPrimaryNodeEvidence,
+  inferSuggestedComponentName,
+  matchUiRoleConvention,
+  matchesDynamicPrefix,
+  resolveAtomCatalog,
+  type AnalyzeDesignSystemOptions,
+  type DirectHealthNode,
+} from "./designSystem/topology.js";
+import { analyzeTypographyAndContextualOverrides } from "./designSystem/typography.js";
+import {
+  analyzeUiShapesAndSiblingOverlaps,
+  isAuthorizedAtomOwner,
+  resolveCanonicalAtomsByTarget,
+} from "./designSystem/uiShapes.js";
+import {
+  clusterLiteralValues,
+  extractColorLiterals,
+  extractLengthLiterals,
+  parseCssLengthToPx,
+  type DerivedTokenProposal,
+  type LiteralValueOccurrence,
+  type ResolvedTokenValue,
+} from "./designSystem/valueClusters.js";
+import type {
+  AgentExtendabilityMeasures,
+  AgentExtendabilitySection,
+  AlignmentAuditSection,
+  ArbitraryTailwindOccurrence,
+  AtomicConsolidationCandidate,
+  AtomicHierarchySummary,
+  AtomicTier,
+  BypassedAtomFinding,
+  CallSiteOverrideFinding,
+  CanvasLiteralOccurrence,
+  ComponentDesignProfile,
+  ComponentHealthSummary,
+  ComponentPropSignature,
+  ComposabilityIssue,
+  CompositeTypeTuple,
+  ContextualStyleOverrideFinding,
+  ContrastAuditItem,
+  ContrastUnresolvedItem,
+  CoverageSection,
+  CssTokenDeclaration,
+  DesignSystemAnalysisReport,
+  DesignSystemSourceInfo,
+  DryAuditSection,
+  DuplicateTokenDiagnostic,
+  InboundCallSiteRecord,
+  InlineStyleLiteralOccurrence,
+  InvariantViolation,
+  JsxCallSiteRecord,
+  JsxSkeletonOccurrence,
+  MagicSpacingOccurrence,
+  NestedInteractiveFinding,
+  ParallelTwinGroup,
+  PrimitiveScaleSkipOccurrence,
+  PropApiDriftGroup,
+  RawDomPrimitiveOccurrence,
+  RouteCompositionItem,
+  RouteCompositionTreeNode,
+  SiblingAtomOverlapFinding,
+  SimilarComponentMatch,
+  StructuralJsxCloneGroup,
+  StylePropertyVector,
+  StylingConvention,
+  ThemeContext,
+  ThemeSymmetryFinding,
+  TokenCategory,
+  TokenReferenceOccurrence,
+  TokenRegistryEntry,
+  TokenRegistryUsage,
+  TokenSimilarMatch,
+  TokenThemeResolvedValue,
+  TokenTier,
+  TypographyRoleCluster,
+  TypographySubCategory,
+  UnbackedSemanticTokenDiagnostic,
+  UndefinedCssClassDiagnostic,
+  UndefinedTokenDiagnostic,
+  UnextractedUiShapeFinding,
+} from "./designSystem/types.js";
+
+export * from "./designSystem/types.js";
+export {
+  classifyTokenTier,
+  parseCssStylesheet,
+  type ParseCssOptions,
+  type ParsedCssRule,
+  type ParsedCssStylesheet,
+} from "./designSystem/cssParser.js";
+export {
+  computeRelativeLuminance,
+  computeWcagContrastRatio,
+  evaluateContrast,
+  evaluateThemeContrastPairs,
+  parseCssColorString,
+  type ContrastEvaluation,
+  type ContrastEvaluationOptions,
+  type RgbaColor,
+  type TailwindClassPairCandidate,
+} from "./designSystem/contrast.js";
+export {
+  scanTsxOrTsFile,
+  type ScanOptions,
+  type ScannedFileAstResult,
+} from "./designSystem/astScanner.js";
+export {
+  classifyAtomicTier,
+  computeSubtreeHealth,
+  matchUiRoleConvention,
+  resolveAtomCatalog,
+  type AnalyzeDesignSystemOptions,
+} from "./designSystem/topology.js";
+export {
+  buildTokenLookupMaps,
+  computeStyleVectorDeltas,
+  resolveComponentStyleVector,
+} from "./designSystem/styleVectors.js";
+export { analyzeTypographyAndContextualOverrides } from "./designSystem/typography.js";
+export {
+  analyzeUiShapesAndSiblingOverlaps,
+  isAuthorizedAtomOwner,
+  resolveCanonicalAtomsByTarget,
+} from "./designSystem/uiShapes.js";
+export {
+  analyzeTokenLineageAndSymmetry,
+  computeLiveReferencedTokens,
+  deriveTokenTiers,
+  isScaleStepTokenName,
+} from "./designSystem/tokens.js";
 
 function isBareColorOrScaleValue(value: string): boolean {
   return parseCssColorString(value) !== null;
@@ -3848,13 +358,48 @@ export function analyzeRepositoryDesignSystem(
     }
   }
 
-  // Class names defined in the repo's own stylesheets (derived; replaces hardcoded prefixes)
+  // Class names & Tailwind v4 `@theme` surface metadata derived from the repo's stylesheets
   const knownCssClasses = new Set<string>();
+  const definedCssClasses = new Set<string>();
+  const knownThemeColorSlugs = new Set<string>();
+  const bridgeTextSizeCandidates = new Set<string>();
+  const knownThemeSpacingSteps = new Set<string>();
+
   for (const sheet of parsedCssList) {
+    for (const cls of sheet.definedClasses) {
+      knownCssClasses.add(cls);
+      definedCssClasses.add(cls);
+    }
     for (const rule of sheet.styleRules) {
-      for (const cls of rule.classesInSelector) knownCssClasses.add(cls);
+      for (const cls of rule.classesInSelector) {
+        knownCssClasses.add(cls);
+        definedCssClasses.add(cls);
+      }
+    }
+    for (const decl of sheet.tokenDeclarations) {
+      if (decl.scope === "scoped") continue;
+      if (decl.name.startsWith("--text-color-")) {
+        knownThemeColorSlugs.add(decl.name.slice("--text-color-".length));
+      } else if (decl.name.startsWith("--background-color-")) {
+        knownThemeColorSlugs.add(decl.name.slice("--background-color-".length));
+      } else if (decl.name.startsWith("--color-")) {
+        knownThemeColorSlugs.add(decl.name.slice("--color-".length));
+      } else if (decl.themeContext === "theme-bridge" && decl.name.startsWith("--text-")) {
+        bridgeTextSizeCandidates.add(decl.name.slice("--text-".length));
+      } else if (decl.name.startsWith("--spacing-")) {
+        knownThemeSpacingSteps.add(decl.name.slice("--spacing-".length));
+      } else if (
+        decl.name.startsWith("--") &&
+        (isBareColorOrScaleValue(decl.value) || decl.referencedVars.length > 0) &&
+        !/font|text-size|leading|tracking|radius|space|spacing|geom|width|height|shadow|z-/.test(decl.name)
+      ) {
+        knownThemeColorSlugs.add(decl.name.slice(2));
+      }
     }
   }
+  const nonColorThemeTextSlugs = new Set<string>(
+    [...bridgeTextSizeCandidates].filter((slug) => !knownThemeColorSlugs.has(slug))
+  );
 
   // 3. Scan all in-scope TS/TSX and preprocessed `.vue`/`.svelte`/`.astro`/`.mdx` files via AST
   const scanOpts: ScanOptions = {
@@ -3865,6 +410,9 @@ export function analyzeRepositoryDesignSystem(
     canvasSlotRecorderFactories: config.styling.canvas.slotRecorderFactories,
     canvasCssValueHelpers: config.styling.canvas.cssValueHelpers,
     canvasTokenReaderHelpers: config.styling.canvas.tokenReaderHelpers,
+    knownThemeColorSlugs,
+    nonColorThemeTextSlugs,
+    knownThemeSpacingSteps,
   };
   const scannedFiles = new Map<string, ScannedFileAstResult>();
   for (const file of codeFiles) {
@@ -3886,7 +434,7 @@ export function analyzeRepositoryDesignSystem(
     for (const fv of scanned.definedFontVars) {
       allTokenDecls.push({
         name: fv.name,
-        value: "js-css-variable",
+        value: fv.fontFamily ?? "runtime-font",
         tier: fv.scope === "scoped" ? "component" : "primitive",
         themeContext: "root",
         selector: "js-variable",
@@ -3911,6 +459,9 @@ export function analyzeRepositoryDesignSystem(
     const t = derivedTiers.get(d.name);
     if (t) d.tier = t.tier;
   }
+
+  const tokenLineage = analyzeTokenLineageAndSymmetry(allTokenDecls, derivedTiers);
+  const tokenMaps = buildTokenLookupMaps(allTokenDecls);
 
   const definedTokenNames = new Set<string>(allTokenDecls.map((d) => d.name));
   const primitiveTokens = new Set<string>();
@@ -3967,11 +518,15 @@ export function analyzeRepositoryDesignSystem(
   const primitiveColorTokenNames = new Set<string>();
   for (const d of allTokenDecls) {
     if (d.scope === "scoped" || d.tier !== "primitive") continue;
-    if (!aliasedByHigherTier.has(d.name)) continue;
-    if (isBareColorOrScaleValue(d.value) || isScaleStepTokenName(d.name)) {
-      primitiveColorTokenNames.add(d.name);
+    const isExplicitScale = isScaleStepTokenName(d.name);
+    if (!aliasedByHigherTier.has(d.name) && !isExplicitScale) continue;
+    if (isBareColorOrScaleValue(d.value) || isExplicitScale) {
       const m = d.name.match(/^--(?:color-)?([a-z][a-z-]*?)-(\d{1,4})$/i);
-      if (m && isBareColorOrScaleValue(d.value)) rawPalettes.add(m[1].toLowerCase());
+      const isColorScale = isBareColorOrScaleValue(d.value);
+      if (isColorScale || aliasedByHigherTier.has(d.name)) {
+        primitiveColorTokenNames.add(d.name);
+      }
+      if (m && isColorScale) rawPalettes.add(m[1].toLowerCase());
     }
   }
   for (const p of config.styling.tailwind.rawPalettes) rawPalettes.add(p.toLowerCase());
@@ -3988,13 +543,111 @@ export function analyzeRepositoryDesignSystem(
       : undefined;
   };
 
-  // 5. Aggregate all token references across CSS and TS/TSX
+  // 5. Aggregate all token references across CSS and TS/TSX (+ Tailwind v4 `@theme` utilities)
+  const themeBridgeColorSlugs = new Map<string, string[]>();
+  const themeBridgeTextColorSlugs = new Map<string, string[]>();
+  const themeBridgeTextSizeSlugs = new Map<string, string[]>();
+  const themeBridgeFontSlugs = new Map<string, string[]>();
+  const themeBridgeRadiusSlugs = new Map<string, string[]>();
+  const themeBridgeSpacingSlugs = new Map<string, string[]>();
+  const themeBridgeShadowSlugs = new Map<string, string[]>();
+  const addBridgeSlug = (map: Map<string, string[]>, slug: string, decl: CssTokenDeclaration) => {
+    const tokens = [decl.name, ...decl.referencedVars.filter((r) => definedTokenNames.has(r))];
+    const prev = map.get(slug) ?? [];
+    for (const t of tokens) {
+      if (!prev.includes(t)) prev.push(t);
+    }
+    map.set(slug, prev);
+  };
+  for (const decl of allTokenDecls) {
+    if (decl.themeContext !== "theme-bridge") continue;
+    if (decl.name.startsWith("--text-color-")) {
+      addBridgeSlug(themeBridgeTextColorSlugs, decl.name.slice("--text-color-".length), decl);
+    } else if (decl.name.startsWith("--text-")) {
+      addBridgeSlug(themeBridgeTextSizeSlugs, decl.name.slice("--text-".length), decl);
+    } else if (decl.name.startsWith("--color-")) {
+      addBridgeSlug(themeBridgeColorSlugs, decl.name.slice("--color-".length), decl);
+    } else if (decl.name.startsWith("--font-")) {
+      addBridgeSlug(themeBridgeFontSlugs, decl.name.slice("--font-".length), decl);
+    } else if (decl.name.startsWith("--radius-")) {
+      addBridgeSlug(themeBridgeRadiusSlugs, decl.name.slice("--radius-".length), decl);
+    } else if (decl.name.startsWith("--spacing-")) {
+      addBridgeSlug(themeBridgeSpacingSlugs, decl.name.slice("--spacing-".length), decl);
+    } else if (decl.name.startsWith("--shadow-")) {
+      addBridgeSlug(themeBridgeShadowSlugs, decl.name.slice("--shadow-".length), decl);
+    }
+  }
+
+  const resolveTailwindUtilityTokens = (rawClass: string): string[] => {
+    const base = (rawClass.split(":").pop() ?? rawClass).split("/")[0];
+    if (!base) return [];
+    if (base.startsWith("text-")) {
+      const slug = base.slice("text-".length);
+      const tcHit = themeBridgeTextColorSlugs.get(slug);
+      if (tcHit) return tcHit;
+      const tsHit = themeBridgeTextSizeSlugs.get(slug);
+      if (tsHit) return tsHit;
+    }
+    const colorMatch = base.match(
+      /^(?:bg|text|border|border-[trblxy]|ring|outline|fill|stroke|from|via|to|divide|placeholder|caret|accent|decoration)-([a-z0-9-]+)$/
+    );
+    if (colorMatch) {
+      const hit = themeBridgeColorSlugs.get(colorMatch[1]);
+      if (hit) return hit;
+    }
+    if (base.startsWith("font-")) {
+      const hit = themeBridgeFontSlugs.get(base.slice("font-".length));
+      if (hit) return hit;
+    }
+    const radiusMatch = base.match(/^rounded(?:-[trblxy]|-[tb][lr])?-([a-z0-9-]+)$/);
+    if (radiusMatch) {
+      const hit = themeBridgeRadiusSlugs.get(radiusMatch[1]);
+      if (hit) return hit;
+    }
+    const spaceMatch = base.match(
+      /^(?:(?:min|max)-)?(?:p|px|py|pt|pr|pb|pl|m|mx|my|mt|mr|mb|ml|gap|gap-x|gap-y|space-x|space-y|w|h|size|inset|top|right|bottom|left)-([a-z0-9-]+)$/
+    );
+    if (spaceMatch) {
+      const hit = themeBridgeSpacingSlugs.get(spaceMatch[1]);
+      if (hit) return hit;
+    }
+    if (base.startsWith("shadow-")) {
+      const hit = themeBridgeShadowSlugs.get(base.slice("shadow-".length));
+      if (hit) return hit;
+    }
+    return [];
+  };
+
+  const bridgedTokensByBucket = new Map<string, Set<string>>();
   const allTokenRefs: TokenReferenceOccurrence[] = [];
   for (const sheet of parsedCssList) {
     allTokenRefs.push(...sheet.varReferences);
   }
   for (const scanned of scannedFiles.values()) {
     allTokenRefs.push(...scanned.tokenReferences);
+    for (const bucket of scanned.functionsAndClasses.values()) {
+      const bucketKey = `${scanned.filePath}::${bucket.name}`;
+      let bSet = bridgedTokensByBucket.get(bucketKey);
+      for (const tw of bucket.tailwindClassesUsed) {
+        const matchedTokens = resolveTailwindUtilityTokens(tw.className);
+        if (matchedTokens.length === 0) continue;
+        if (!bSet) {
+          bSet = new Set();
+          bridgedTokensByBucket.set(bucketKey, bSet);
+        }
+        for (const tokName of matchedTokens) {
+          bSet.add(tokName);
+          allTokenRefs.push({
+            name: tokName,
+            filePath: scanned.filePath,
+            lineNumber: tw.lineNumber,
+            snippet: tw.snippet,
+            kind: "tailwind-theme",
+            consumerLabel: bucket.name === "__module__" ? undefined : bucket.name,
+          });
+        }
+      }
+    }
   }
 
   const externalPrefixes = config.tokens.externalPrefixes;
@@ -4102,8 +755,19 @@ export function analyzeRepositoryDesignSystem(
       a.name.localeCompare(b.name)
   );
 
-  // 8. Compute Unused Tokens
-  const referencedTokenNames = new Set<string>(allTokenRefs.map((r) => r.name));
+  // 8. Compute Unused Tokens via transitive liveness from actual consumer roots only
+  const consumerRootTokenNames = new Set<string>();
+  for (const sheet of parsedCssList) {
+    for (const ref of sheet.styleRuleTokenRefs) consumerRootTokenNames.add(ref);
+  }
+  for (const ref of allTokenRefs) {
+    if (ref.kind !== "css-var") consumerRootTokenNames.add(ref.name);
+  }
+  const { liveTokens: liveReferencedTokens } = computeLiveReferencedTokens(
+    consumerRootTokenNames,
+    allTokenDecls
+  );
+
   const unusedTokens: DesignSystemAnalysisReport["diagnostics"]["unusedTokens"] =
     [];
   const seenUnused = new Set<string>();
@@ -4112,7 +776,7 @@ export function analyzeRepositoryDesignSystem(
     if (seenUnused.has(d.name)) continue;
     if (d.themeContext === "theme-bridge") continue;
     if (d.selector === "js-variable") continue;
-    if (!referencedTokenNames.has(d.name)) {
+    if (!liveReferencedTokens.has(d.name)) {
       seenUnused.add(d.name);
       unusedTokens.push({
         name: d.name,
@@ -4145,8 +809,9 @@ export function analyzeRepositoryDesignSystem(
     ...contrastUnresolved.map((u) => u.pairId),
   ]).size;
 
-  // 10. Map CSS classes to the tokens they consume
+  // 10. Map CSS classes to the tokens they consume & index rules by class for StylePropertyVector resolution
   const tokensByCssClass = new Map<string, Set<string>>();
+  const cssRulesByClass = new Map<string, ParsedCssRule[]>();
   for (const rule of allStyleRules) {
     for (const cls of rule.classesInSelector) {
       let set = tokensByCssClass.get(cls);
@@ -4157,6 +822,12 @@ export function analyzeRepositoryDesignSystem(
       for (const tok of rule.tokensConsumed) {
         set.add(tok);
       }
+      let ruleList = cssRulesByClass.get(cls);
+      if (!ruleList) {
+        ruleList = [];
+        cssRulesByClass.set(cls, ruleList);
+      }
+      ruleList.push(rule);
     }
   }
 
@@ -4295,10 +966,19 @@ export function analyzeRepositoryDesignSystem(
   const compositionFactsById = new Map<
     string,
     {
-      root?: NonNullable<ScannedFileAstResult["functionsAndClasses"] extends Map<string, infer B> ? B : never>["rootElement"];
+      root?: ScannedComponentBucket["rootElement"];
       imports: string[];
     }
   >();
+  const combinedBucketByEntityId = new Map<string, ScannedComponentBucket>();
+  const undefinedCssByClassName = new Map<
+    string,
+    Array<{ filePath: string; lineNumber: number; snippet: string; componentName?: string }>
+  >();
+  const allTailwindTypographyGroups: Array<{
+    componentName: string;
+    group: TailwindTypographyUsageGroup;
+  }> = [];
   /** Primary contract per file (page/layout/first exported function) for path-convention matching. */
   const primaryContractIdByFile = new Map<string, string>();
 
@@ -4367,9 +1047,16 @@ export function analyzeRepositoryDesignSystem(
         });
         return conv?.role === "ROUTE" || conv?.role === "TEMPLATE";
       };
+      const contractHasJsx = (c: StructuralNode) =>
+        (matchedBucketsByNodeId.get(c.id) ?? []).some(
+          (b) => b.jsxDomElementCount > 0 || b.jsxCustomComponentCount > 0
+        );
+      const isPascalCaseContract = (c: StructuralNode) =>
+        /^[A-Z]/.test(cleanNodeDisplayLabel(c.name));
       const fileStem = basename(filePath).replace(/\.[^.]+$/, "").toLowerCase();
       // Prefer a contract the extractor already typed as a page/layout; then the one named like the
-      // file; only then fall back to file-path conventions (so helpers in `page.tsx` are not pages).
+      // file; then a PascalCase JSX component over lowercase non-JSX utilities; never let a pure utility
+      // absorb private JSX helpers in multi-export component files.
       const primaryContract =
         fileContracts.find((c) => isStructural(c, false)) ??
         fileContracts.find(
@@ -4378,6 +1065,11 @@ export function analyzeRepositoryDesignSystem(
             cleanNodeDisplayLabel(c.name).toLowerCase() === fileStem
         ) ??
         fileContracts.find((c) => isStructural(c, true)) ??
+        fileContracts.find((c) => contractHasJsx(c) && isPascalCaseContract(c)) ??
+        fileContracts.find((c) => contractHasJsx(c)) ??
+        fileContracts.find(
+          (c) => c.entityType === "EXPORTED_FUNCTION" && isPascalCaseContract(c)
+        ) ??
         fileContracts.find((c) => c.entityType === "EXPORTED_FUNCTION") ??
         fileContracts[0];
       primaryContractIdByFile.set(filePath, primaryContract.id);
@@ -4390,7 +1082,17 @@ export function analyzeRepositoryDesignSystem(
 
       for (const b of buckets) {
         if (!assignedBucketNames.has(b.name)) {
-          primaryList.push(b);
+          // If a specific contract renders this private helper directly, attribute it there first.
+          const directCaller = fileContracts.find((c) =>
+            (matchedBucketsByNodeId.get(c.id) ?? []).some((cb) =>
+              cb.renderedComponents.has(b.name)
+            )
+          );
+          if (directCaller) {
+            matchedBucketsByNodeId.get(directCaller.id)!.push(b);
+          } else {
+            primaryList.push(b);
+          }
           assignedBucketNames.add(b.name);
         }
       }
@@ -4411,6 +1113,9 @@ export function analyzeRepositoryDesignSystem(
       const cssClassesUsed = new Set<string>();
       const dynamicClassPrefixes = new Set<string>();
       const tokensConsumed = new Set<string>();
+      const bridgedTokensConsumed = new Set<string>();
+      const directTokensConsumed = new Set<string>();
+      const rawBridgedTokens = new Set<string>();
       const arbitraryTailwind: ArbitraryTailwindOccurrence[] = [];
       const primitiveScaleSkips: PrimitiveScaleSkipOccurrence[] = [];
       const inlineStyleLiterals: InlineStyleLiteralOccurrence[] = [];
@@ -4420,6 +1125,13 @@ export function analyzeRepositoryDesignSystem(
       let canvasLiteralCount = 0;
       const canvasLiterals: CanvasLiteralOccurrence[] = [];
       const rawDomPrimitives: RawDomPrimitiveOccurrence[] = [];
+      const rawDomOffsets: number[] = [];
+      const magicSpacingUtilities: MagicSpacingOccurrence[] = [];
+      const nestedInteractive: NestedInteractiveFinding[] = [];
+      const cssClassOccurrences: ScannedComponentBucket["cssClassOccurrences"] = [];
+      const uiShapeCandidates: ScannedComponentBucket["uiShapeCandidates"] = [];
+      const elementStyleSnapshots: ElementStyleSnapshot[] = [];
+      const tailwindTypographyGroups: TailwindTypographyUsageGroup[] = [];
       const renderedComponents = new Set<string>();
       const domTags = new Set<string>();
       const literalValues: LiteralValueOccurrence[] = [];
@@ -4432,6 +1144,12 @@ export function analyzeRepositoryDesignSystem(
         for (const t of b.domTags) domTags.add(t);
         literalValues.push(...b.literalValues);
         invariantViolations.push(...b.invariantViolations);
+        magicSpacingUtilities.push(...b.magicSpacingUtilities);
+        nestedInteractive.push(...b.nestedInteractive);
+        cssClassOccurrences.push(...b.cssClassOccurrences);
+        uiShapeCandidates.push(...b.uiShapeCandidates);
+        elementStyleSnapshots.push(...b.elementStyleSnapshots);
+        tailwindTypographyGroups.push(...b.tailwindTypographyGroups);
         for (const c of b.paletteClassCandidates) {
           if (!rawPalettes.has(c.palette.toLowerCase())) continue;
           const prim = [`--${c.palette}-${c.step}`, `--color-${c.palette}-${c.step}`].find((n) =>
@@ -4476,11 +1194,24 @@ export function analyzeRepositoryDesignSystem(
           cssClassesUsed.add(cls);
           const clsTokens = tokensByCssClass.get(cls);
           if (clsTokens) {
-            for (const t of clsTokens) tokensConsumed.add(t);
+            for (const t of clsTokens) {
+              tokensConsumed.add(t);
+              directTokensConsumed.add(t);
+            }
           }
         }
         for (const p of b.dynamicClassPrefixes) dynamicClassPrefixes.add(p);
-        for (const t of b.tokensConsumed) tokensConsumed.add(t);
+        for (const t of b.tokensConsumed) {
+          tokensConsumed.add(t);
+          directTokensConsumed.add(t);
+        }
+        const bridgedSet = bridgedTokensByBucket.get(`${scanned.filePath}::${b.name}`);
+        if (bridgedSet) {
+          for (const bt of bridgedSet) {
+            rawBridgedTokens.add(bt);
+            tokensConsumed.add(bt);
+          }
+        }
         arbitraryTailwind.push(...b.arbitraryTailwind);
         primitiveScaleSkips.push(...b.primitiveScaleSkips);
         inlineStyleLiterals.push(...b.inlineStyleLiterals);
@@ -4490,7 +1221,14 @@ export function analyzeRepositoryDesignSystem(
         canvasLiteralCount += b.canvasLiteralCount;
         canvasLiterals.push(...b.canvasLiterals);
         rawDomPrimitives.push(...b.rawDomPrimitives);
+        rawDomOffsets.push(...b.rawDomOffsets);
         for (const rc of b.renderedComponents) renderedComponents.add(rc);
+      }
+
+      for (const bt of rawBridgedTokens) {
+        if (!directTokensConsumed.has(bt)) {
+          bridgedTokensConsumed.add(bt);
+        }
       }
 
       const ev = getPrimaryNodeEvidence(contract);
@@ -4526,6 +1264,51 @@ export function analyzeRepositoryDesignSystem(
         /^(?:__(?:VueSfc|Astro|Mdx)(?:Component|Template)__|default)$/i.test(rawCleanLabel)
           ? deriveComponentNameFromPath(resolvedFilePath)
           : rawCleanLabel;
+
+      const compUndefinedCssSet = new Set<string>();
+      for (const occ of cssClassOccurrences) {
+        const cls = occ.className;
+        if (
+          (!cls.includes("-") && !cls.includes("_")) ||
+          definedCssClasses.has(cls) ||
+          config.styling.cssClassPrefixes.some((p) => cls.startsWith(p)) ||
+          matchesDynamicPrefix(cls, dynamicClassPrefixes) ||
+          isTailwindUtilityToken(cls) ||
+          cls.includes("[") ||
+          cls.startsWith("--")
+        ) {
+          continue;
+        }
+        compUndefinedCssSet.add(cls);
+        let list = undefinedCssByClassName.get(cls);
+        if (!list) {
+          list = [];
+          undefinedCssByClassName.set(cls, list);
+        }
+        if (
+          !list.some(
+            (x) => x.filePath === resolvedFilePath && x.lineNumber === occ.lineNumber
+          )
+        ) {
+          list.push({
+            filePath: resolvedFilePath,
+            lineNumber: occ.lineNumber,
+            snippet: occ.snippet,
+            componentName: profileLabel,
+          });
+        }
+      }
+
+      for (const tg of tailwindTypographyGroups) {
+        allTailwindTypographyGroups.push({ componentName: profileLabel, group: tg });
+      }
+
+      const resolvedStyleVector = resolveComponentStyleVector(
+        elementStyleSnapshots,
+        cssRulesByClass,
+        tokenMaps
+      );
+
       const profile: ComponentDesignProfile = {
         entityId: contract.id,
         name: contract.name,
@@ -4535,9 +1318,12 @@ export function analyzeRepositoryDesignSystem(
         filePath: resolvedFilePath,
         lineNumber: ev.lineNumber,
         atomicTier: "MOLECULE", // Finalized in Stage 1 after RENDERS graph topology resolution
+        uiKind: "component",
         classificationSource: "ast-footprint",
         rendersInDegree: 0,
         rendersOutDegree: 0,
+        usageCount: 0,
+        inboundCallSites: [],
         jsxDomElementCount,
         jsxCustomComponentCount,
         stateHookCount,
@@ -4547,10 +1333,13 @@ export function analyzeRepositoryDesignSystem(
         usedInRoutes: [],
         stylingConventions: [...stylingConventions],
         cssClassesUsed: [...cssClassesUsed].sort(),
+        undefinedCssClasses: [...compUndefinedCssSet].sort(),
         dynamicClassPrefixes: [...dynamicClassPrefixes].sort(),
         tokensConsumed: [...tokensConsumed].sort(),
+        bridgedTokensConsumed: [...bridgedTokensConsumed].sort(),
         undefinedTokens: compUndefinedTokens,
         arbitraryTailwind,
+        magicSpacingUtilities,
         primitiveScaleSkips,
         inlineStyleLiterals,
         canvasProvenance: {
@@ -4561,6 +1350,10 @@ export function analyzeRepositoryDesignSystem(
           literals: canvasLiterals,
         },
         rawDomPrimitives,
+        siblingAtomOverlaps: [],
+        nestedInteractive,
+        unextractedShapes: [],
+        ...(resolvedStyleVector ? { styleVector: resolvedStyleVector } : {}),
         atomicCandidates,
         renderedComponents: [...renderedComponents].sort(),
         domTags: [...domTags].sort(),
@@ -4569,8 +1362,45 @@ export function analyzeRepositoryDesignSystem(
         literalValues,
         invariantViolations,
         composabilityIssues: [],
+        health: {
+          score: 100,
+          status: "healthy",
+          issueCount: 0,
+          subtreeScore: 100,
+          subtreeStatus: "healthy",
+          subtreeIssueCount: 0,
+          descendantOffenders: [],
+          tokenAdherence: null,
+          breakdown: {
+            arbitraryTailwind: 0,
+            magicSpacing: 0,
+            primitiveSkips: 0,
+            hardcodedLiterals: 0,
+            rawDomBypasses: 0,
+            siblingAtomOverlaps: 0,
+            nestedInteractive: 0,
+            composabilityIssues: 0,
+            undefinedTokens: 0,
+            undefinedCssClasses: 0,
+            duplicateClones: 0,
+            callSiteOverrides: 0,
+          },
+        },
+        observedStates: ["rest"],
+        similarComponents: [],
       };
 
+      const primaryBucket = nodeBuckets[0]!;
+      combinedBucketByEntityId.set(contract.id, {
+        ...primaryBucket,
+        rawDomPrimitives,
+        rawDomOffsets,
+        uiShapeCandidates,
+        renderedComponents,
+        domTags,
+        elementStyleSnapshots,
+        tailwindTypographyGroups,
+      });
       compositionFactsById.set(contract.id, {
         root: rootElement,
         imports: scanned.importedModules,
@@ -4771,7 +1601,7 @@ export function analyzeRepositoryDesignSystem(
     return out;
   };
 
-  // Build unified `RENDERS` adjacency list combining `@chomp/core` `RENDERS` edges and import-resolved `renderedComponents`
+  // Build unified `RENDERS` adjacency list combining `@getchomp/core` `RENDERS` edges and import-resolved `renderedComponents`
   const rendersChildrenById = new Map<string, Set<string>>();
   const rendersParentsById = new Map<string, Set<string>>();
   const graphRendersTargetsBySrc = new Map<string, ComponentDesignProfile[]>();
@@ -4905,6 +1735,7 @@ export function analyzeRepositoryDesignSystem(
       stateHookCount: p.stateHookCount,
       rendersInDegree: p.rendersInDegree,
       rendersOutDegree: p.rendersOutDegree,
+      domTags: new Set(p.domTags),
       isPrimaryInFile:
         primaryContractIdByFile.get(
           getPrimaryNodeEvidence(contract).filePath ?? p.filePath
@@ -4912,6 +1743,19 @@ export function analyzeRepositoryDesignSystem(
     });
     p.atomicTier = classified.atomicTier;
     p.classificationSource = classified.classificationSource;
+    const isCanvasRenderer =
+      p.canvasProvenance.usesSlotRecorder ||
+      (p.stylingConventions.includes("pixi-canvas") && p.jsxDomElementCount === 0);
+    p.uiKind =
+      p.atomicTier === "ROUTE"
+        ? "route"
+        : p.atomicTier === "TEMPLATE"
+          ? "template"
+          : isCanvasRenderer
+            ? "canvas-renderer"
+            : p.atomicTier === "UTILITY" || /^[a-z]/.test(p.label)
+              ? "utility"
+              : "component";
     if (classified.convention) {
       p.conventionId = classified.convention.id;
       const existing = conventionMatchMap.get(classified.convention.id);
@@ -4947,6 +1791,46 @@ export function analyzeRepositoryDesignSystem(
     conventionsMatched: [...conventionMatchMap.values()],
     byTier,
   };
+
+  // Populate inbound call sites and real usage counts per component
+  for (const caller of componentProfiles) {
+    for (const cs of caller.jsxCallSites) {
+      const target = resolveTargetProfile(caller, cs.targetComponent);
+      if (target && target.entityId !== caller.entityId) {
+        target.inboundCallSites.push({
+          callerEntityId: caller.entityId,
+          callerLabel: caller.label,
+          callerTier: caller.atomicTier,
+          filePath: cs.filePath,
+          lineNumber: cs.lineNumber,
+          passedProps: cs.passedProps,
+          snippet: cs.snippet,
+        });
+      }
+    }
+  }
+  for (const target of componentProfiles) {
+    const parentIds = rendersParentsById.get(target.entityId);
+    if (parentIds) {
+      for (const pid of parentIds) {
+        if (target.inboundCallSites.some((c) => c.callerEntityId === pid)) continue;
+        const caller = profileById.get(pid);
+        if (!caller) continue;
+        target.inboundCallSites.push({
+          callerEntityId: caller.entityId,
+          callerLabel: caller.label,
+          callerTier: caller.atomicTier,
+          filePath: caller.filePath,
+          lineNumber: caller.lineNumber,
+          passedProps: [],
+        });
+      }
+    }
+    target.usageCount =
+      target.atomicTier === "ROUTE" || target.atomicTier === "TEMPLATE"
+        ? Math.max(1, target.inboundCallSites.length)
+        : target.inboundCallSites.length;
+  }
 
   // -------------------------------------------------------------------------
   // 13. Stage 2 — Route Composition Trees (`Route → Template → Organism → Molecule → Atom`)
@@ -5137,6 +2021,70 @@ export function analyzeRepositoryDesignSystem(
   }
 
   // -------------------------------------------------------------------------
+  // 13b. Canonical Atom Ownership, Sibling Overlaps & Stateful UI Shapes
+  // -------------------------------------------------------------------------
+  const canonicalAtomsByTarget = resolveCanonicalAtomsByTarget(
+    componentProfiles.map((p) => ({
+      name: p.name,
+      label: p.label,
+      entityId: p.entityId,
+      atomicTier: p.atomicTier,
+      usageCount: p.usageCount,
+      filePath: p.filePath,
+      domTags: new Set(p.domTags),
+      jsxDomElementCount: p.jsxDomElementCount,
+    })),
+    atomDefinitions
+  );
+  const canonicalAtomNameByTarget = new Map<string, string>();
+  for (const [k, v] of canonicalAtomsByTarget.entries()) {
+    canonicalAtomNameByTarget.set(k, v.name);
+  }
+
+  const uiShapesAudit = analyzeUiShapesAndSiblingOverlaps({
+    components: componentProfiles.map((p) => ({
+      entityId: p.entityId,
+      name: p.name,
+      label: p.label,
+      filePath: p.filePath,
+      lineNumber: p.lineNumber,
+      atomicTier: p.atomicTier,
+      usageCount: p.usageCount,
+      bucket: combinedBucketByEntityId.get(p.entityId)!,
+    })),
+    canonicalAtomsByTarget,
+    cssRulesByClass,
+    tokenMaps,
+  });
+
+  // Absorb inner raw `<button>` primitives into detected Tabs/SegmentedControl shapes before Stage 14+15
+  for (const p of componentProfiles) {
+    const suppressed = uiShapesAudit.suppressedRawDomIndicesByEntity.get(p.entityId);
+    if (suppressed && suppressed.size > 0) {
+      p.rawDomPrimitives = p.rawDomPrimitives.filter((_, idx) => !suppressed.has(idx));
+      p.atomicCandidates = Array.from(new Set(p.rawDomPrimitives.map((r) => r.atomicTarget)));
+    }
+    p.unextractedShapes = uiShapesAudit.unextractedShapesByEntity.get(p.entityId) ?? [];
+    p.siblingAtomOverlaps = uiShapesAudit.siblingAtomOverlapsByEntity.get(p.entityId) ?? [];
+  }
+
+  const isCompAuthorizedForAtom = (p: ComponentDesignProfile, atomTarget: string): boolean => {
+    if (
+      isAuthorizedAtomOwner({
+        componentName: p.label,
+        atomicTier: p.atomicTier,
+        atomTarget,
+        jsxDomElementCount: p.jsxDomElementCount,
+        jsxCustomComponentCount: p.jsxCustomComponentCount,
+        canonicalAtomsByTarget: canonicalAtomNameByTarget,
+      })
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  // -------------------------------------------------------------------------
   // 14. Atom adoption & consolidation (driven by the configurable / derived atom catalog)
   // -------------------------------------------------------------------------
   const sharedNamesFor = (def: AtomDefinition): Set<string> =>
@@ -5192,9 +2140,23 @@ export function analyzeRepositoryDesignSystem(
   let totalAdopters = 0;
   let totalReportedRaw = 0;
 
+  const exportedBucketCountByFile = new Map<string, number>();
+  for (const [tsPath, tsAudit] of scannedFiles.entries()) {
+    let count = 0;
+    for (const [, bucket] of tsAudit.functionsAndClasses.entries()) {
+      if (bucket.isExported && bucket.name !== "__module__") count++;
+    }
+    exportedBucketCountByFile.set(tsPath, count);
+  }
+
   for (const def of atomDefinitions) {
     const names = sharedNamesByAtom.get(def.name)!;
     const existingShared = existingSharedByAtom.get(def.name);
+    const isMultiExportSharedFile = Boolean(
+      existingShared &&
+        ((exportedBucketCountByFile.get(existingShared.filePath) ?? 0) > 1 ||
+          (contractsByFile.get(existingShared.filePath)?.length ?? 0) > 1)
+    );
     const raw: Array<{
       componentName: string;
       filePath: string;
@@ -5203,9 +2165,15 @@ export function analyzeRepositoryDesignSystem(
     }> = [];
     let adopters = 0;
     for (const comp of componentProfiles) {
+      const isSelfAtomComponent =
+        (existingShared &&
+          existingShared.filePath === comp.filePath &&
+          existingShared.name.toLowerCase() === comp.label.toLowerCase()) ||
+        (isOwnAtomImplementation(comp.label, def.name) &&
+          (comp.atomicTier === "ATOM" || isUiLibraryPath(comp.filePath)));
       for (const rawDom of comp.rawDomPrimitives) {
         if (rawDom.atomicTarget !== def.name) continue;
-        if (isOwnAtomImplementation(comp.label, def.name)) continue;
+        if (isCompAuthorizedForAtom(comp, def.name) || isSelfAtomComponent) continue;
         raw.push({
           componentName: comp.label,
           filePath: rawDom.filePath,
@@ -5217,12 +2185,25 @@ export function analyzeRepositoryDesignSystem(
         const resolvedTarget = resolveTargetProfile(comp, cs.targetComponent);
         if (existingShared) {
           if (resolvedTarget && resolvedTarget.filePath === existingShared.filePath) {
-            adopters++;
+            if (!isMultiExportSharedFile || names.has(resolvedTarget.label.toLowerCase())) {
+              adopters++;
+            }
             continue;
           }
           const rootIdent = cs.targetComponent.split(".")[0];
           const binding = scannedFiles.get(comp.filePath)?.importedBindings.get(rootIdent);
           if (binding) {
+            const matchesImportedName =
+              !isMultiExportSharedFile ||
+              names.has(
+                (binding.importedName &&
+                binding.importedName !== "default" &&
+                binding.importedName !== "*"
+                  ? binding.importedName
+                  : cs.targetComponent
+                ).toLowerCase()
+              );
+            if (!matchesImportedName) continue;
             const targetFiles = resolveSpecifierToFiles(comp.filePath, binding.specifier);
             if (targetFiles.includes(existingShared.filePath)) {
               adopters++;
@@ -5278,11 +2259,9 @@ export function analyzeRepositoryDesignSystem(
   // -------------------------------------------------------------------------
   const bypassedAtoms: BypassedAtomFinding[] = [];
   for (const comp of componentProfiles) {
-    // Only flag non-Atom components (`ROUTE`, `TEMPLATE`, `ORGANISM`, `MOLECULE`) that inline raw DOM primitives
-    if (comp.atomicTier === "ATOM") continue;
     for (const rawDom of comp.rawDomPrimitives) {
       if (!reportedAtomNames.has(rawDom.atomicTarget)) continue;
-      if (isOwnAtomImplementation(comp.label, rawDom.atomicTarget)) continue;
+      if (isCompAuthorizedForAtom(comp, rawDom.atomicTarget)) continue;
       const existingShared = existingSharedByAtom.get(rawDom.atomicTarget);
       bypassedAtoms.push({
         atomTarget: rawDom.atomicTarget,
@@ -5319,11 +2298,14 @@ export function analyzeRepositoryDesignSystem(
   };
   const signatureOf = (p: ComponentDesignProfile): Set<string> => {
     const sig = new Set<string>();
+    const bridged = new Set(p.bridgedTokensConsumed);
     for (const prop of p.propContract) {
       if (!BOILERPLATE_PROP_NAMES.has(prop.name)) sig.add(`prop:${prop.name}`);
     }
     for (const t of p.domTags) sig.add(`tag:${t}`);
-    for (const t of p.tokensConsumed) sig.add(`tok:${t}`);
+    for (const t of p.tokensConsumed) {
+      if (!bridged.has(t)) sig.add(`tok:${t}`);
+    }
     return sig;
   };
   const jaccard = (a: Set<string>, b: Set<string>): number => {
@@ -5353,13 +2335,15 @@ export function analyzeRepositoryDesignSystem(
   )) {
     if (profiles.length < config.concepts.minGroupSize) continue;
     const memberIds = new Set(profiles.map((m) => m.entityId));
-    // Exclude direct wrapper pairs (a member that already composes another member by import-resolved entityId)
-    const nonTrivial = profiles.filter(
-      (p) =>
-        ![...(rendersChildrenById.get(p.entityId) ?? [])].some(
-          (cid) => memberIds.has(cid) && cid !== p.entityId
-        )
-    );
+    // Exclude only trivial direct wrappers (single-child passthroughs), keeping sibling organisms
+    // that happen to compose a shared atom sharing the concept suffix (e.g. multiple *Drawers using <Drawer>).
+    const nonTrivial = profiles.filter((p) => {
+      const composesSibling = [...(rendersChildrenById.get(p.entityId) ?? [])].some(
+        (cid) => memberIds.has(cid) && cid !== p.entityId
+      );
+      if (!composesSibling) return true;
+      return !(p.jsxDomElementCount <= 2 && p.rendersOutDegree === 1);
+    });
     if (nonTrivial.length < config.concepts.minGroupSize) continue;
 
     const sigs = nonTrivial.map(signatureOf);
@@ -5421,6 +2405,22 @@ export function analyzeRepositoryDesignSystem(
       .slice(0, 6)
       .map((p) => `${p.name}${p.required ? "" : "?"}`)
       .join(", ");
+    const styleVectorDeltas: ParallelTwinGroup["styleVectorDeltas"] = [];
+    for (let i = 0; i < nonTrivial.length; i++) {
+      for (let j = i + 1; j < nonTrivial.length; j++) {
+        const left = nonTrivial[i]!;
+        const right = nonTrivial[j]!;
+        const deltas = computeStyleVectorDeltas(left.styleVector, right.styleVector);
+        if (deltas.length > 0) {
+          styleVectorDeltas.push({
+            leftLabel: left.label,
+            rightLabel: right.label,
+            deltas,
+          });
+        }
+      }
+    }
+
     parallelTwins.push({
       concept: `${display} family`,
       components: nonTrivial.map((p) => ({
@@ -5434,6 +2434,7 @@ export function analyzeRepositoryDesignSystem(
       similarity,
       proposedProps,
       observedVariants,
+      ...(styleVectorDeltas.length > 0 ? { styleVectorDeltas } : {}),
       recommendation: existingShared
         ? `Fold ${nonTrivial.map((p) => p.label).join(", ")} into the existing <${existingShared.name}> (${existingShared.filePath}) as variants${topProps ? ` (observed props: ${topProps})` : ""}.`
         : `Merge ${nonTrivial.map((p) => p.label).join(", ")} into a single <${display}> with variants${topProps ? `; proposed props { ${topProps} }` : ""}.`,
@@ -5589,6 +2590,10 @@ export function analyzeRepositoryDesignSystem(
   }
   const forbiddenImports = config.composability.forbiddenImports;
   const isZeroLike = (v: string) => /^(?:0|0px|0rem|0em|auto|inherit|initial|unset)$/i.test(v.trim());
+  const isExtrinsicFixedWidthValue = (raw: string): boolean => {
+    const parsed = parseCssLengthToPx(raw.trim());
+    return parsed !== null && parsed.px >= 96;
+  };
   const composabilityIssues: ComposabilityIssue[] = [];
   for (const comp of componentProfiles) {
     if (comp.atomicTier !== "ATOM" && comp.atomicTier !== "MOLECULE") continue;
@@ -5625,18 +2630,25 @@ export function analyzeRepositoryDesignSystem(
         }
       }
       if (config.composability.flagFixedWidth) {
+        const rootDecls = classTokens.flatMap((t) => cssDeclsByClass.get(t) ?? []);
+        const isFloatingRoot = rootDecls.some(
+          (d) => d.prop === "position" && /^(?:absolute|fixed)$/i.test(d.value.trim())
+        );
         const widthClass = classTokens.find((t) => {
           const base = t.split(":").pop() ?? t;
-          if (/^(?:min-|max-)?w-\[\d+(?:\.\d+)?(?:px|rem|em)\]$/.test(base)) return true;
+          const bracketMatch = base.match(/^(?:min-|max-)?w-\[(\d+(?:\.\d+)?(?:px|rem|em))\]$/);
+          if (bracketMatch) return isExtrinsicFixedWidthValue(bracketMatch[1]);
           const numeric = base.match(/^w-(\d+)$/);
           return numeric !== null && Number(numeric[1]) >= 24;
         });
         const widthStyle = Object.entries(root.styleProps).find(
-          ([k, v]) => /^(?:width|minWidth)$/.test(k) && /^\d+(?:px)?$/.test(v)
+          ([k, v]) => /^(?:width|minWidth)$/.test(k) && isExtrinsicFixedWidthValue(v)
         );
-        const widthCss = classTokens
-          .flatMap((t) => cssDeclsByClass.get(t) ?? [])
-          .find((d) => /^(?:width|min-width)$/.test(d.prop) && /^\d*\.?\d+(?:px|rem)$/.test(d.value.trim()));
+        const widthCss = isFloatingRoot
+          ? undefined
+          : rootDecls.find(
+              (d) => /^(?:width|min-width)$/.test(d.prop) && isExtrinsicFixedWidthValue(d.value)
+            );
         if (widthClass || widthStyle || widthCss) {
           issues.push({
             kind: "fixed-width",
@@ -5671,8 +2683,34 @@ export function analyzeRepositoryDesignSystem(
     composabilityIssues.push(...issues);
   }
 
+  const siblingAtomOverlaps = uiShapesAudit.allSiblingAtomOverlaps;
+  const nestedInteractive = componentProfiles.flatMap((p) => p.nestedInteractive);
+  const unextractedShapes = uiShapesAudit.allUnextractedShapes;
+
+  const typographyAudit = analyzeTypographyAndContextualOverrides({
+    styleRules: allStyleRules,
+    tailwindGroups: allTailwindTypographyGroups,
+    tokenMaps,
+  });
+
+  const undefinedCssClasses: UndefinedCssClassDiagnostic[] = [
+    ...undefinedCssByClassName.entries(),
+  ]
+    .map(([className, occurrences]) => ({
+      className,
+      occurrenceCount: occurrences.length,
+      occurrences,
+    }))
+    .sort(
+      (a, b) =>
+        b.occurrenceCount - a.occurrenceCount || a.className.localeCompare(b.className)
+    );
+
   const alignmentAudit: AlignmentAuditSection = {
     bypassedAtoms,
+    siblingAtomOverlaps,
+    nestedInteractive,
+    unextractedShapes,
     parallelTwins,
     callSiteOverrides,
     propApiDrift,
@@ -5792,6 +2830,7 @@ export function analyzeRepositoryDesignSystem(
   // 17. Stage 5 — Measured pillars, bottom-up token derivation & Paved-Road Blueprint
   // -------------------------------------------------------------------------
   let arbitraryTailwindCount = 0;
+  let magicSpacingCount = 0;
   let primitiveScaleSkipCount = 0;
   let inlineStyleLiteralCount = 0;
   let canvasCssSlotCount = 0;
@@ -5812,6 +2851,7 @@ export function analyzeRepositoryDesignSystem(
       conventionBreakdown[conv] = (conventionBreakdown[conv] ?? 0) + 1;
     }
     arbitraryTailwindCount += comp.arbitraryTailwind.length;
+    magicSpacingCount += comp.magicSpacingUtilities.length;
     primitiveScaleSkipCount += comp.primitiveScaleSkips.length;
     inlineStyleLiteralCount += comp.inlineStyleLiterals.length;
     canvasCssSlotCount += comp.canvasProvenance.cssCount;
@@ -5857,7 +2897,7 @@ export function analyzeRepositoryDesignSystem(
   const rootDeclMap = new Map<string, CssTokenDeclaration>();
   const emptyDeclMap = new Map<string, CssTokenDeclaration>();
   for (const d of allTokenDecls) {
-    if (d.scope === "global" && d.themeContext === "root" && d.selector !== "js-variable") {
+    if (d.scope === "global" && d.themeContext === "root") {
       rootDeclMap.set(d.name, d);
     }
   }
@@ -5883,12 +2923,14 @@ export function analyzeRepositoryDesignSystem(
     for (const p of profiles) {
       hardcoded +=
         p.arbitraryTailwind.length +
+        p.magicSpacingUtilities.length +
         p.primitiveScaleSkips.length +
         p.inlineStyleLiterals.length +
         p.canvasProvenance.literalCount +
         p.literalValues.filter((l) => !BOILERPLATE_LIT_SURFACES.has(l.surface)).length;
+      const directTokenCount = p.tokensConsumed.length - p.bridgedTokensConsumed.length;
       tokenized +=
-        p.tokensConsumed.length + p.tailwindUtilityCount + p.canvasProvenance.cssCount;
+        directTokenCount + p.tailwindUtilityCount + p.canvasProvenance.cssCount;
     }
     if (includeStylesheetLiterals) {
       hardcoded += parsedCssList.reduce((n, sheet) => n + sheet.literals.length, 0);
@@ -6089,11 +3131,14 @@ export function analyzeRepositoryDesignSystem(
       profile.tokensConsumed.length === 0 &&
       !profile.canvasProvenance.usesSlotRecorder &&
       profile.undefinedTokens.length === 0 &&
+      profile.undefinedCssClasses.length === 0 &&
       profile.arbitraryTailwind.length === 0 &&
+      profile.magicSpacingUtilities.length === 0 &&
       profile.primitiveScaleSkips.length === 0 &&
       profile.inlineStyleLiterals.length === 0 &&
       profile.canvasProvenance.literalCount === 0 &&
       profile.rawDomPrimitives.length === 0 &&
+      profile.nestedInteractive.length === 0 &&
       compCloneGroups.length === 0;
     if (isNonUiUtility) {
       continue;
@@ -6671,6 +3716,973 @@ export function analyzeRepositoryDesignSystem(
     })(),
   };
 
+  // 18b. Enrich per-component `observedStates`, `health`, and `similarComponents`
+  const STATE_ORDER = [
+    "rest",
+    "active",
+    "passive",
+    "disabled",
+    "loading",
+    "added",
+    "modified",
+    "removed",
+    "warning",
+  ] as const;
+
+  const cloneCountForComp = (p: ComponentDesignProfile): number => {
+    let n = 0;
+    for (const g of structuralJsxClones) {
+      if (g.occurrences.some((o) => o.componentName === p.label && o.filePath === p.filePath)) {
+        n++;
+      }
+    }
+    return n;
+  };
+
+  const overrideCountByParent = new Map<string, number>();
+  for (const ov of alignmentAudit.callSiteOverrides) {
+    overrideCountByParent.set(
+      ov.parentComponent,
+      (overrideCountByParent.get(ov.parentComponent) ?? 0) + 1
+    );
+  }
+
+  const directNodesById = new Map<string, DirectHealthNode>();
+
+  for (const p of componentProfiles) {
+    const detectedStates = new Set<string>(["rest"]);
+    const propNamesLower = p.propContract.map((pr) => pr.name.toLowerCase());
+    const variantValuesLower = [
+      ...p.propContract.flatMap((pr) => pr.variants ?? []),
+      ...Object.values(p.variantAxes).flat(),
+    ].map((v) => v.toLowerCase());
+    const styleSignalsLower = [
+      ...p.tokensConsumed,
+      ...p.cssClassesUsed,
+      ...p.dynamicClassPrefixes,
+    ].map((s) => s.toLowerCase());
+    const renderedLower = [p.label, ...p.renderedComponents].map((s) => s.toLowerCase());
+
+    const hasPropMatching = (re: RegExp) => propNamesLower.some((n) => re.test(n));
+    const hasVariantMatching = (re: RegExp) => variantValuesLower.some((v) => re.test(v));
+    const hasStyleMatching = (re: RegExp) => styleSignalsLower.some((s) => re.test(s));
+    const hasRenderedMatching = (re: RegExp) => renderedLower.some((s) => re.test(s));
+
+    if (
+      hasPropMatching(/^(?:active|isactive|selected|isselected|open|isopen|checked|pressed|expanded)$/) ||
+      hasVariantMatching(/^(?:active|selected|open|pressed|expanded)$/) ||
+      hasStyleMatching(/(?:--active|-active|selected|--open|aria-selected|interactive-active)/)
+    ) {
+      detectedStates.add("active");
+    }
+    if (
+      hasPropMatching(/^(?:passive|ispassive|muted|dimmed|subtle|inactive|secondary)$/) ||
+      hasVariantMatching(/^(?:passive|muted|subtle|inactive|secondary)$/) ||
+      hasStyleMatching(/(?:passive|muted|subtle|inactive|dimmed|secondary)/)
+    ) {
+      detectedStates.add("passive");
+    }
+    if (
+      hasPropMatching(/^(?:disabled|isdisabled|readonly)$/) ||
+      hasStyleMatching(/(?:disabled|readonly)/)
+    ) {
+      detectedStates.add("disabled");
+    }
+    if (
+      hasPropMatching(/^(?:loading|isloading|pending|busy|progress|fetching)$/) ||
+      hasStyleMatching(/(?:loading|skeleton|spinner|progress|pulse)/) ||
+      hasRenderedMatching(/(?:loading|progress|skeleton|spinner)/)
+    ) {
+      detectedStates.add("loading");
+    }
+    const hasDiffAtom = renderedLower.some((r) => r.includes("diffbadge"));
+    const hasGenericDiffProp = hasPropMatching(/^(?:diffstatus|changetype|changekind|diff)$/);
+    if (
+      hasDiffAtom ||
+      hasGenericDiffProp ||
+      hasPropMatching(/^added$/) ||
+      hasVariantMatching(/^added$/) ||
+      hasStyleMatching(/--status-added|--diff-added|\badded\b/)
+    ) {
+      detectedStates.add("added");
+    }
+    if (
+      hasDiffAtom ||
+      hasGenericDiffProp ||
+      hasPropMatching(/^modified$/) ||
+      hasVariantMatching(/^modified$/) ||
+      hasStyleMatching(/--status-modified|--diff-modified|\bmodified\b/)
+    ) {
+      detectedStates.add("modified");
+    }
+    if (
+      hasDiffAtom ||
+      hasGenericDiffProp ||
+      hasPropMatching(/^removed$/) ||
+      hasVariantMatching(/^removed$/) ||
+      hasStyleMatching(/--status-removed|--diff-removed|\bremoved\b/)
+    ) {
+      detectedStates.add("removed");
+    }
+    if (
+      hasPropMatching(/^(?:error|warning|invalid|danger|severity|tone)$/) ||
+      hasVariantMatching(/^(?:warn|warning|error|danger|critical)$/) ||
+      hasStyleMatching(/--status-warning|--status-removed|--danger|warning|danger|critical|alert|banner/) ||
+      hasRenderedMatching(/banner|warning|alert/)
+    ) {
+      detectedStates.add("warning");
+    }
+    p.observedStates = STATE_ORDER.filter((s) => detectedStates.has(s));
+
+    const rawDomBypasses = p.rawDomPrimitives.filter(
+      (r) => !isCompAuthorizedForAtom(p, r.atomicTarget)
+    ).length;
+    const siblingAtomOverlapsComp = p.siblingAtomOverlaps.length;
+    const nestedInteractiveComp = p.nestedInteractive.length;
+    const magicSpacingComp = p.magicSpacingUtilities.length;
+    const undefinedCssComp = p.undefinedCssClasses.length;
+    const warnShapesComp = p.unextractedShapes.filter((s) => s.tone === "warn").length;
+    const duplicateClones = cloneCountForComp(p);
+    const callSiteOverrides =
+      (overrideCountByParent.get(p.label) ?? 0) + p.invariantViolations.length;
+    const hardcodedLiterals =
+      p.inlineStyleLiterals.length +
+      p.canvasProvenance.literalCount +
+      p.literalValues.filter((l) => !BOILERPLATE_LIT_SURFACES.has(l.surface)).length;
+    const arbitraryTailwindCountComp = p.arbitraryTailwind.length;
+    const primitiveSkipsComp = p.primitiveScaleSkips.length;
+    const composabilityCountComp = p.composabilityIssues.length;
+    const undefinedTokensComp = p.undefinedTokens.length;
+
+    const directTokenCount = Math.max(
+      0,
+      p.tokensConsumed.length - p.bridgedTokensConsumed.length
+    );
+    const tokenized =
+      directTokenCount + p.tailwindUtilityCount + p.canvasProvenance.cssCount;
+    const hardcodedForAdherence =
+      arbitraryTailwindCountComp + magicSpacingComp + primitiveSkipsComp + hardcodedLiterals;
+    const tokenAdherence =
+      tokenized + hardcodedForAdherence > 0
+        ? Math.round((tokenized / (tokenized + hardcodedForAdherence)) * 100)
+        : null;
+
+    const issueCount =
+      arbitraryTailwindCountComp +
+      magicSpacingComp +
+      primitiveSkipsComp +
+      hardcodedLiterals +
+      rawDomBypasses +
+      siblingAtomOverlapsComp +
+      nestedInteractiveComp +
+      warnShapesComp +
+      composabilityCountComp +
+      undefinedTokensComp +
+      undefinedCssComp +
+      duplicateClones +
+      callSiteOverrides;
+    const penalty =
+      undefinedTokensComp * 15 +
+      undefinedCssComp * 10 +
+      nestedInteractiveComp * 10 +
+      rawDomBypasses * 8 +
+      siblingAtomOverlapsComp * 8 +
+      Math.min(24, duplicateClones * 8) +
+      primitiveSkipsComp * 6 +
+      warnShapesComp * 6 +
+      arbitraryTailwindCountComp * 4 +
+      magicSpacingComp * 4 +
+      hardcodedLiterals * 4 +
+      composabilityCountComp * 6 +
+      callSiteOverrides * 5;
+    const healthScore = Math.max(0, Math.min(100, 100 - penalty));
+    const healthStatus: ComponentHealthSummary["status"] =
+      undefinedTokensComp > 0 || undefinedCssComp > 0 || healthScore < 60
+        ? "critical"
+        : issueCount > 0 || healthScore < 85
+          ? "warn"
+          : "healthy";
+
+    directNodesById.set(p.entityId, {
+      entityId: p.entityId,
+      label: p.label,
+      filePath: p.filePath,
+      directScore: healthScore,
+      directStatus: healthStatus,
+      directIssueCount: issueCount,
+    });
+
+    p.health = {
+      score: healthScore,
+      status: healthStatus,
+      issueCount,
+      subtreeScore: healthScore,
+      subtreeStatus: healthStatus,
+      subtreeIssueCount: 0,
+      descendantOffenders: [],
+      tokenAdherence,
+      breakdown: {
+        arbitraryTailwind: arbitraryTailwindCountComp,
+        magicSpacing: magicSpacingComp,
+        primitiveSkips: primitiveSkipsComp,
+        hardcodedLiterals,
+        rawDomBypasses,
+        siblingAtomOverlaps: siblingAtomOverlapsComp,
+        nestedInteractive: nestedInteractiveComp,
+        composabilityIssues: composabilityCountComp,
+        undefinedTokens: undefinedTokensComp,
+        undefinedCssClasses: undefinedCssComp,
+        duplicateClones,
+        callSiteOverrides,
+      },
+    };
+  }
+
+  const subtreeHealthById = computeSubtreeHealth(directNodesById, rendersChildrenById);
+  for (const p of componentProfiles) {
+    const sub = subtreeHealthById.get(p.entityId);
+    if (!sub) continue;
+    p.health.subtreeScore = sub.subtreeScore;
+    p.health.subtreeStatus = sub.subtreeStatus;
+    p.health.subtreeIssueCount = sub.subtreeIssueCount;
+    p.health.descendantOffenders = sub.descendantOffenders;
+  }
+
+  // 18c. Similar Component Matches (drives side-by-side comparison & merge recommendations)
+  const twinPairKeys = new Set<string>();
+  for (const tw of alignmentAudit.parallelTwins) {
+    for (let i = 0; i < tw.components.length; i++) {
+      for (let j = i + 1; j < tw.components.length; j++) {
+        const pair = [tw.components[i].entityId, tw.components[j].entityId].sort().join("::");
+        twinPairKeys.add(pair);
+      }
+    }
+  }
+  const clonePairKeys = new Set<string>();
+  const profilesByLabelExact = new Map<string, ComponentDesignProfile[]>();
+  for (const p of componentProfiles) {
+    const arr = profilesByLabelExact.get(p.label) ?? [];
+    arr.push(p);
+    profilesByLabelExact.set(p.label, arr);
+  }
+  for (const cg of structuralJsxClones) {
+    const occIds = new Set<string>();
+    for (const occ of cg.occurrences) {
+      for (const p of profilesByLabelExact.get(occ.componentName) ?? []) {
+        if (p.filePath === occ.filePath) occIds.add(p.entityId);
+      }
+    }
+    const arr = [...occIds];
+    for (let i = 0; i < arr.length; i++) {
+      for (let j = i + 1; j < arr.length; j++) {
+        clonePairKeys.add([arr[i], arr[j]].sort().join("::"));
+      }
+    }
+  }
+
+  const splitCamelWords = (label: string): Set<string> =>
+    new Set(
+      label
+        .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+        .split(/[\s_-]+/)
+        .map((w) => w.trim().toLowerCase())
+        .filter((w) => w.length >= 2)
+    );
+
+  const compCompareCandidates = componentProfiles.filter(
+    (p) => p.uiKind === "component" && p.atomicTier !== "ROUTE"
+  );
+  const featureByEntityId = new Map<
+    string,
+    {
+      props: Set<string>;
+      domTags: Set<string>;
+      renderedAndSkel: Set<string>;
+      styleVocab: Set<string>;
+      nameWords: Set<string>;
+    }
+  >();
+  for (const p of compCompareCandidates) {
+    const bridged = new Set(p.bridgedTokensConsumed);
+    featureByEntityId.set(p.entityId, {
+      props: new Set(
+        p.propContract.map((pr) => pr.name).filter((n) => !BOILERPLATE_PROP_NAMES.has(n))
+      ),
+      domTags: new Set(p.domTags),
+      renderedAndSkel: new Set([
+        ...p.renderedComponents,
+        ...p.jsxSkeletons.map((s) => `skel:${s.skeletonHash}`),
+      ]),
+      styleVocab: new Set([
+        ...p.tokensConsumed.filter((t) => !bridged.has(t)),
+        ...p.cssClassesUsed,
+      ]),
+      nameWords: splitCamelWords(p.label),
+    });
+  }
+
+  const setIntersection = (a: Set<string>, b: Set<string>): string[] => {
+    const out: string[] = [];
+    for (const item of a) {
+      if (b.has(item)) out.push(item);
+    }
+    return out;
+  };
+  const pickRecommendedSource = (a: ComponentDesignProfile, b: ComponentDesignProfile): string => {
+    if (a.usageCount !== b.usageCount) {
+      return a.usageCount < b.usageCount ? a.entityId : b.entityId;
+    }
+    if (a.health.score !== b.health.score) {
+      return a.health.score < b.health.score ? a.entityId : b.entityId;
+    }
+    return a.entityId.localeCompare(b.entityId) > 0 ? a.entityId : b.entityId;
+  };
+
+  for (let i = 0; i < compCompareCandidates.length; i++) {
+    const a = compCompareCandidates[i];
+    const fa = featureByEntityId.get(a.entityId)!;
+    const matches: SimilarComponentMatch[] = [];
+
+    for (let j = 0; j < compCompareCandidates.length; j++) {
+      if (i === j) continue;
+      const b = compCompareCandidates[j];
+      const fb = featureByEntityId.get(b.entityId)!;
+
+      const dims: Array<{ a: Set<string>; b: Set<string>; w: number }> = [
+        { a: fa.props, b: fb.props, w: 0.22 },
+        { a: fa.domTags, b: fb.domTags, w: 0.16 },
+        { a: fa.renderedAndSkel, b: fb.renderedAndSkel, w: 0.27 },
+        { a: fa.styleVocab, b: fb.styleVocab, w: 0.20 },
+      ];
+      let weightedSum = 0;
+      let activeWeight = 0;
+      for (const dim of dims) {
+        if (dim.a.size === 0 && dim.b.size === 0) continue;
+        activeWeight += dim.w;
+        weightedSum += dim.w * jaccard(dim.a, dim.b);
+      }
+      const nameJaccard =
+        fa.nameWords.size > 0 || fb.nameWords.size > 0
+          ? jaccard(fa.nameWords, fb.nameWords)
+          : 0;
+      const roleDim =
+        nameJaccard * 0.75 + (a.atomicTier === b.atomicTier ? 0.25 : 0);
+      activeWeight += 0.15;
+      weightedSum += 0.15 * roleDim;
+
+      const sharedProps = setIntersection(fa.props, fb.props);
+      const sharedDom = setIntersection(fa.domTags, fb.domTags);
+      const sharedRendered = setIntersection(
+        new Set(a.renderedComponents),
+        new Set(b.renderedComponents)
+      );
+      const sharedSkels = setIntersection(
+        new Set(a.jsxSkeletons.map((s) => s.skeletonHash)),
+        new Set(b.jsxSkeletons.map((s) => s.skeletonHash))
+      );
+      const sharedStyles = setIntersection(fa.styleVocab, fb.styleVocab);
+      const sharedWords = setIntersection(fa.nameWords, fb.nameWords);
+
+      const pairKey = [a.entityId, b.entityId].sort().join("::");
+      const isTwin = twinPairKeys.has(pairKey);
+      const isClone = clonePairKeys.has(pairKey);
+      const concreteOverlapCount =
+        sharedProps.length +
+        sharedDom.length +
+        sharedRendered.length +
+        sharedSkels.length +
+        sharedStyles.length +
+        sharedWords.length;
+
+      let similarity = activeWeight > 0 ? Math.round((weightedSum / activeWeight) * 100) : 0;
+      if (isTwin || isClone) {
+        similarity = Math.max(similarity, 65);
+      }
+      if (!isTwin && !isClone && (similarity < 22 || concreteOverlapCount < 2)) {
+        continue;
+      }
+
+      const sharedSignals: string[] = [];
+      if (isTwin) sharedSignals.push("parallel twin");
+      if (isClone) sharedSignals.push("shared JSX skeleton");
+      if (sharedRendered.length > 0) {
+        sharedSignals.push(`renders ${sharedRendered.slice(0, 3).join(", ")}`);
+      }
+      if (sharedProps.length > 0) {
+        sharedSignals.push(`props: ${sharedProps.slice(0, 3).join(", ")}`);
+      }
+      if (sharedDom.length > 0) {
+        sharedSignals.push(`dom: ${sharedDom.slice(0, 3).join(", ")}`);
+      }
+      if (sharedStyles.length > 0) {
+        sharedSignals.push(`style: ${sharedStyles.slice(0, 2).join(", ")}`);
+      }
+      if (sharedWords.length > 0 && sharedSignals.length < 6) {
+        sharedSignals.push(`concept: ${sharedWords.slice(0, 3).join(" ")}`);
+      }
+
+      const divergentSignals: string[] = [];
+      if (a.usageCount !== b.usageCount) {
+        divergentSignals.push(`usage ${a.usageCount} vs ${b.usageCount}`);
+      }
+      if (a.atomicTier !== b.atomicTier) {
+        divergentSignals.push(`tier ${a.atomicTier} vs ${b.atomicTier}`);
+      }
+      const onlyAProps = [...fa.props].filter((pName) => !fb.props.has(pName));
+      const onlyBProps = [...fb.props].filter((pName) => !fa.props.has(pName));
+      if (onlyAProps.length > 0) {
+        divergentSignals.push(`only ${a.label}: ${onlyAProps.slice(0, 2).join(", ")}`);
+      }
+      if (onlyBProps.length > 0) {
+        divergentSignals.push(`only ${b.label}: ${onlyBProps.slice(0, 2).join(", ")}`);
+      }
+
+      const svDeltas = computeStyleVectorDeltas(a.styleVector, b.styleVector);
+      matches.push({
+        entityId: b.entityId,
+        label: b.label,
+        atomicTier: b.atomicTier,
+        filePath: b.filePath,
+        ...(b.lineNumber !== undefined ? { lineNumber: b.lineNumber } : {}),
+        usageCount: b.usageCount,
+        healthScore: b.health.score,
+        subtreeScore: b.health.subtreeScore,
+        similarity,
+        sharedSignals: sharedSignals.slice(0, 6),
+        divergentSignals: divergentSignals.slice(0, 4),
+        ...(svDeltas.length > 0 ? { styleVectorDeltas: svDeltas } : {}),
+        recommendedMergeSourceId: pickRecommendedSource(a, b),
+      });
+    }
+
+    matches.sort(
+      (x, y) =>
+        y.similarity - x.similarity ||
+        y.usageCount - x.usageCount ||
+        x.label.localeCompare(y.label)
+    );
+    a.similarComponents = matches.slice(0, 6);
+  }
+
+  // 18d. Rich `tokenRegistry` (Colors, Typography, Spacing, Radii, Shadows & Usage Graph)
+  const regRootMap = new Map<string, CssTokenDeclaration>();
+  const regDarkMap = new Map<string, CssTokenDeclaration>();
+  const regLightMap = new Map<string, CssTokenDeclaration>();
+  const regBridgeMap = new Map<string, CssTokenDeclaration>();
+  const declsByNameAll = new Map<string, CssTokenDeclaration[]>();
+  const globalDeclLocToVar = new Map<string, Set<string>>();
+
+  for (const decl of allTokenDecls) {
+    if (decl.selector === "js-variable" && decl.scope === "scoped") continue;
+    const list = declsByNameAll.get(decl.name) ?? [];
+    list.push(decl);
+    declsByNameAll.set(decl.name, list);
+
+    if (decl.scope === "global") {
+      if (decl.themeContext === "root") regRootMap.set(decl.name, decl);
+      else if (decl.themeContext === "dark") regDarkMap.set(decl.name, decl);
+      else if (decl.themeContext === "light") regLightMap.set(decl.name, decl);
+      else if (decl.themeContext === "theme-bridge") regBridgeMap.set(decl.name, decl);
+
+      if (decl.referencedVars.length > 0) {
+        const locKey = `${decl.filePath}:${decl.lineNumber}`;
+        const set = globalDeclLocToVar.get(locKey) ?? new Set<string>();
+        for (const r of decl.referencedVars) set.add(r);
+        globalDeclLocToVar.set(locKey, set);
+      }
+    }
+  }
+
+  const canvasProbeTokens = [config.contrast.canvasToken, ...CANVAS_TOKEN_PROBES].filter(
+    (t): t is string => Boolean(t)
+  );
+  const resolveRegCanvas = (themeMap: Map<string, CssTokenDeclaration>): RgbaColor | null => {
+    for (const t of canvasProbeTokens) {
+      const res = resolveThemeTokenColor(t, themeMap, regRootMap, regBridgeMap);
+      if (res.ok && res.color.a >= 0.999) return res.color;
+    }
+    return null;
+  };
+  const rootCanvasColor = resolveRegCanvas(regRootMap);
+  const darkCanvasColor = resolveRegCanvas(regDarkMap) ?? rootCanvasColor;
+  const lightCanvasColor = resolveRegCanvas(regLightMap) ?? rootCanvasColor;
+
+  const parseResolvedColorForRegistry = (resolved: string | null): RgbaColor | null =>
+    parseColorWithAlphaSyntax(resolved);
+
+  const parseCssPx = (resolved: string | null): number | undefined => {
+    if (!resolved) return undefined;
+    const trimmed = resolved.trim();
+    const pxMatch = trimmed.match(/^(-?\d*\.?\d+)px$/i);
+    if (pxMatch) return Math.round(Number(pxMatch[1]) * 100) / 100;
+    const remMatch = trimmed.match(/^(-?\d*\.?\d+)r?em$/i);
+    if (remMatch) return Math.round(Number(remMatch[1]) * 16 * 100) / 100;
+    return undefined;
+  };
+
+  const resolveThemeSlot = (
+    decl: CssTokenDeclaration | undefined,
+    themeMap: Map<string, CssTokenDeclaration>,
+    canvasColor: RgbaColor | null
+  ): TokenThemeResolvedValue | undefined => {
+    if (!decl) return undefined;
+    const resolved = substituteVars(decl.value, themeMap, regRootMap, regBridgeMap);
+    const parsedColor = parseResolvedColorForRegistry(resolved);
+    let hex: string | undefined;
+    let alpha: number | undefined;
+    if (parsedColor) {
+      alpha = Math.round(parsedColor.a * 1000) / 1000;
+      const displayColor =
+        parsedColor.a < 0.999 && canvasColor
+          ? compositeOver(parsedColor, canvasColor)
+          : parsedColor;
+      hex = rgbaToHex(displayColor);
+    }
+    const px = parseCssPx(resolved);
+    return {
+      raw: decl.value,
+      resolved,
+      ...(hex !== undefined ? { hex } : {}),
+      ...(alpha !== undefined ? { alpha } : {}),
+      ...(px !== undefined ? { px } : {}),
+    };
+  };
+
+  const unusedTokenNameSet = new Set(unusedTokens.map((u) => u.name));
+  const duplicateByTokenName = new Map(duplicateTokens.map((d) => [d.name, d]));
+  const derivedByTokenName = new Map<string, DerivedTokenProposal>();
+  for (const dt of derivedTokens) {
+    const matchName = dt.existingTokenMatch?.name;
+    if (!matchName) continue;
+    const prev = derivedByTokenName.get(matchName);
+    if (!prev || dt.occurrenceCount > prev.occurrenceCount) {
+      derivedByTokenName.set(matchName, dt);
+    }
+  }
+
+  const contrastByTokenName = new Map<string, TokenRegistryEntry["contrastPairs"]>();
+  for (const ca of contrastAudits) {
+    const baseEntry = {
+      pairId: ca.pairId,
+      contextLabel: ca.contextLabel,
+      ...(ca.dark ? { darkRatio: ca.dark.ratio } : {}),
+      ...(ca.light ? { lightRatio: ca.light.ratio } : {}),
+      ...(ca.root ? { rootRatio: ca.root.ratio } : {}),
+      passesAll: ca.passesAll,
+    };
+    const fgArr = contrastByTokenName.get(ca.foregroundToken) ?? [];
+    fgArr.push({ ...baseEntry, role: "fg", peerToken: ca.backgroundToken });
+    contrastByTokenName.set(ca.foregroundToken, fgArr);
+
+    const bgArr = contrastByTokenName.get(ca.backgroundToken) ?? [];
+    bgArr.push({ ...baseEntry, role: "bg", peerToken: ca.foregroundToken });
+    contrastByTokenName.set(ca.backgroundToken, bgArr);
+  }
+
+  // Build reverse alias edges: targetVar -> Set<declaringVar>
+  const aliasedByMap = new Map<string, Set<string>>();
+  const aliasUsagesByTarget = new Map<string, TokenRegistryUsage[]>();
+  for (const [declName, decls] of declsByNameAll.entries()) {
+    for (const d of decls) {
+      if (d.scope !== "global") continue;
+      for (const refVar of d.referencedVars) {
+        if (refVar === declName) continue;
+        const set = aliasedByMap.get(refVar) ?? new Set<string>();
+        set.add(declName);
+        aliasedByMap.set(refVar, set);
+
+        const arr = aliasUsagesByTarget.get(refVar) ?? [];
+        if (
+          !arr.some((u) => u.filePath === d.filePath && u.lineNumber === d.lineNumber)
+        ) {
+          arr.push({
+            filePath: d.filePath,
+            lineNumber: d.lineNumber,
+            kind: "css-alias",
+            consumerLabel: declName,
+            snippet: `${declName}: ${d.value}`,
+          });
+          aliasUsagesByTarget.set(refVar, arr);
+        }
+      }
+    }
+  }
+
+  // Direct consumer usages per token (excluding token declaration alias lines)
+  const directUsagesByToken = new Map<string, TokenRegistryUsage[]>();
+  const directKeysByToken = new Map<string, Set<string>>();
+  for (const ref of allTokenRefs) {
+    const locKey = `${ref.filePath}:${ref.lineNumber}`;
+    if (ref.kind === "css-var" && globalDeclLocToVar.get(locKey)?.has(ref.name)) {
+      continue;
+    }
+    const keys = directKeysByToken.get(ref.name) ?? new Set<string>();
+    const usageKey = `${locKey}:${ref.kind}:${ref.consumerLabel ?? ""}`;
+    if (keys.has(`${locKey}`)) {
+      // Allow adding usage sample if kind differs while deduplicating location key count
+      const arr = directUsagesByToken.get(ref.name) ?? [];
+      if (
+        !arr.some(
+          (u) =>
+            u.filePath === ref.filePath &&
+            u.lineNumber === ref.lineNumber &&
+            u.kind === ref.kind
+        )
+      ) {
+        arr.push({
+          filePath: ref.filePath,
+          lineNumber: ref.lineNumber,
+          kind: ref.kind,
+          ...(ref.consumerLabel ? { consumerLabel: ref.consumerLabel } : {}),
+          snippet: ref.snippet,
+        });
+        directUsagesByToken.set(ref.name, arr);
+      }
+      continue;
+    }
+    keys.add(locKey);
+    directKeysByToken.set(ref.name, keys);
+    const arr = directUsagesByToken.get(ref.name) ?? [];
+    if (
+      !arr.some((u) => `${u.filePath}:${u.lineNumber}:${u.kind}:${u.consumerLabel ?? ""}` === usageKey)
+    ) {
+      arr.push({
+        filePath: ref.filePath,
+        lineNumber: ref.lineNumber,
+        kind: ref.kind,
+        ...(ref.consumerLabel ? { consumerLabel: ref.consumerLabel } : {}),
+        snippet: ref.snippet,
+      });
+      directUsagesByToken.set(ref.name, arr);
+    }
+  }
+
+  const classifyRegistryCategory = (
+    name: string,
+    valuesByTheme: TokenRegistryEntry["valuesByTheme"]
+  ): { category: TokenCategory; subCategory?: TypographySubCategory } => {
+    const hasColor = Boolean(
+      valuesByTheme.root?.hex ||
+        valuesByTheme.dark?.hex ||
+        valuesByTheme.light?.hex ||
+        valuesByTheme.themeBridge?.hex
+    );
+    const hasPx = Boolean(
+      valuesByTheme.root?.px !== undefined ||
+        valuesByTheme.dark?.px !== undefined ||
+        valuesByTheme.light?.px !== undefined ||
+        valuesByTheme.themeBridge?.px !== undefined
+    );
+
+    if (/font-size|text-size/i.test(name)) {
+      return { category: "typography", subCategory: "font-size" };
+    }
+    if (/line-height|leading/i.test(name)) {
+      return { category: "typography", subCategory: "line-height" };
+    }
+    if (/letter-spacing|tracking/i.test(name)) {
+      return { category: "typography", subCategory: "letter-spacing" };
+    }
+    if (/^--font-/i.test(name) && !hasColor) {
+      return /weight/i.test(name)
+        ? { category: "typography" }
+        : { category: "typography", subCategory: "font-family" };
+    }
+    if (hasColor) {
+      return { category: "color" };
+    }
+    if (/^--text-(?:2xs|xs|sm|base|md|lg|xl|\d+xl)$/i.test(name) || (/^--text-/i.test(name) && hasPx)) {
+      return { category: "typography", subCategory: "font-size" };
+    }
+    if (/shadow|elevation|glow/i.test(name)) return { category: "shadow" };
+    if (/radius|rounded/i.test(name)) return { category: "radius" };
+    if (/space|gap|pad|margin/i.test(name)) return { category: "spacing" };
+    if (/^--z-|z-index|width|height|size|stroke-width|border-width/i.test(name)) {
+      return { category: "geometry" };
+    }
+    return { category: "other" };
+  };
+
+  const tokenRegistry: TokenRegistryEntry[] = [];
+  const tokenColorLabByName = new Map<
+    string,
+    { lab: ReturnType<typeof toOklab>; hexDark?: string; hexLight?: string }
+  >();
+
+  for (const [name, decls] of [...declsByNameAll.entries()].sort((a, b) =>
+    a[0].localeCompare(b[0])
+  )) {
+    const firstDecl = decls[0];
+    const allDeclsBridge = decls.every((d) => d.themeContext === "theme-bridge");
+    const allDeclsScoped = decls.every((d) => d.scope === "scoped");
+
+    const rootDecl =
+      regRootMap.get(name) ?? decls.find((d) => d.themeContext === "root");
+    const darkDecl =
+      regDarkMap.get(name) ?? decls.find((d) => d.themeContext === "dark");
+    const lightDecl =
+      regLightMap.get(name) ?? decls.find((d) => d.themeContext === "light");
+    const bridgeDecl =
+      regBridgeMap.get(name) ?? decls.find((d) => d.themeContext === "theme-bridge");
+
+    const valuesByTheme: TokenRegistryEntry["valuesByTheme"] = {};
+    const vRoot = resolveThemeSlot(rootDecl, regRootMap, rootCanvasColor);
+    const vDark = resolveThemeSlot(darkDecl, regDarkMap, darkCanvasColor);
+    const vLight = resolveThemeSlot(lightDecl, regLightMap, lightCanvasColor);
+    const vBridge = resolveThemeSlot(bridgeDecl, regBridgeMap, darkCanvasColor ?? rootCanvasColor);
+    if (vRoot) valuesByTheme.root = vRoot;
+    if (vDark) valuesByTheme.dark = vDark;
+    if (vLight) valuesByTheme.light = vLight;
+    if (vBridge) valuesByTheme.themeBridge = vBridge;
+
+    const { category, subCategory } = classifyRegistryCategory(name, valuesByTheme);
+    const referencedVars = [
+      ...new Set(decls.flatMap((d) => d.referencedVars)),
+    ].sort();
+    const aliasedBy = [...(aliasedByMap.get(name) ?? [])].sort();
+
+    const directUsages = directUsagesByToken.get(name) ?? [];
+    const directKeys = directKeysByToken.get(name) ?? new Set<string>();
+    const transitiveKeys = new Set<string>();
+    const bfsQueue = [...aliasedBy];
+    const visitedAliases = new Set<string>([name]);
+    while (bfsQueue.length > 0) {
+      const aliasName = bfsQueue.shift()!;
+      if (visitedAliases.has(aliasName)) continue;
+      visitedAliases.add(aliasName);
+      for (const dk of directKeysByToken.get(aliasName) ?? []) {
+        if (!directKeys.has(dk)) transitiveKeys.add(dk);
+      }
+      for (const nextAlias of aliasedByMap.get(aliasName) ?? []) {
+        if (!visitedAliases.has(nextAlias)) bfsQueue.push(nextAlias);
+      }
+    }
+
+    const directUsageCount = directKeys.size;
+    const transitiveUsageCount = transitiveKeys.size;
+    const usageCount = directUsageCount + transitiveUsageCount;
+    const usagesCombined: TokenRegistryUsage[] = [
+      ...directUsages,
+      ...(aliasUsagesByTarget.get(name) ?? []),
+    ].slice(0, 25);
+
+    const contrastPairs = contrastByTokenName.get(name) ?? [];
+    const contrastFailCount = contrastPairs.filter((cp) => !cp.passesAll).length;
+    const dupDiag = duplicateByTokenName.get(name);
+    const isDuplicate = Boolean(dupDiag);
+    const isForked = Boolean(dupDiag?.isForkedValue);
+    const unused = !allDeclsBridge
+      ? unusedTokenNameSet.has(name) || usageCount === 0
+      : usageCount === 0;
+    const matchingDerived = derivedByTokenName.get(name);
+    const matchingHardcodedCount = matchingDerived?.occurrenceCount ?? 0;
+
+    const tokPenalty =
+      (isForked ? 30 : isDuplicate ? 10 : 0) +
+      contrastFailCount * 25 +
+      (!allDeclsBridge && unused ? 20 : 0) +
+      (matchingHardcodedCount > 0 ? Math.min(20, matchingHardcodedCount * 2) : 0);
+    const tokScore = Math.max(0, Math.min(100, 100 - tokPenalty));
+    const tokIssueCount =
+      (isForked || isDuplicate ? 1 : 0) +
+      contrastFailCount +
+      (!allDeclsBridge && unused ? 1 : 0) +
+      (matchingHardcodedCount > 0 ? 1 : 0);
+    const tokStatus: "healthy" | "warn" | "critical" =
+      isForked || contrastFailCount > 0 || tokScore < 60
+        ? "critical"
+        : tokIssueCount > 0 || tokScore < 85
+          ? "warn"
+          : "healthy";
+
+    const uniqueDecls = [];
+    const seenDeclKeyReg = new Set<string>();
+    for (const d of decls) {
+      const k = `${d.filePath}:${d.lineNumber}:${d.themeContext}`;
+      if (seenDeclKeyReg.has(k)) continue;
+      seenDeclKeyReg.add(k);
+      uniqueDecls.push({
+        filePath: d.filePath,
+        lineNumber: d.lineNumber,
+        selector: d.selector,
+        themeContext: d.themeContext,
+        value: d.value,
+      });
+    }
+
+    const lineageRole = tokenLineage.lineageRoleByName.get(name);
+    const backing = tokenLineage.backingByName.get(name);
+    const isUnbackedLiteral = backing === "unbacked-literal";
+
+    const entry: TokenRegistryEntry = {
+      name,
+      tier: firstDecl.tier,
+      ...(lineageRole ? { lineageRole } : {}),
+      ...(backing ? { backing } : {}),
+      category,
+      ...(subCategory ? { subCategory } : {}),
+      themeBridge: allDeclsBridge,
+      scope: allDeclsScoped ? "scoped" : "global",
+      filePath: firstDecl.filePath,
+      lineNumber: firstDecl.lineNumber,
+      declarations: uniqueDecls,
+      valuesByTheme,
+      referencedVars,
+      aliasedBy,
+      directUsageCount,
+      transitiveUsageCount,
+      usageCount,
+      usages: usagesCombined,
+      contrastPairs,
+      ...(matchingDerived
+        ? {
+            matchingDerivedCluster: {
+              representative: matchingDerived.representative,
+              occurrenceCount: matchingDerived.occurrenceCount,
+              distinctFileCount: matchingDerived.distinctFileCount,
+              members: matchingDerived.members,
+            },
+          }
+        : {}),
+      health: {
+        status: tokStatus,
+        score: tokScore,
+        issueCount: tokIssueCount,
+        unused,
+        isDuplicate,
+        isForked,
+        ...(isUnbackedLiteral ? { isUnbackedLiteral } : {}),
+        contrastFailures: contrastFailCount,
+        matchingHardcodedCount,
+      },
+      similarTokens: [],
+    };
+    tokenRegistry.push(entry);
+
+    if (category === "color") {
+      const primaryColorStr =
+        valuesByTheme.dark?.resolved ??
+        valuesByTheme.root?.resolved ??
+        valuesByTheme.light?.resolved ??
+        valuesByTheme.themeBridge?.resolved ??
+        null;
+      const rgba = parseResolvedColorForRegistry(primaryColorStr);
+      if (rgba) {
+        tokenColorLabByName.set(name, {
+          lab: toOklab(rgba),
+          hexDark: valuesByTheme.dark?.hex ?? valuesByTheme.root?.hex,
+          hexLight: valuesByTheme.light?.hex,
+        });
+      }
+    }
+  }
+
+  // Compute `similarTokens` for color (OKLab) and typography (px / font stack) entries
+  const colorEntries = tokenRegistry.filter((t) => t.category === "color");
+  for (const a of colorEntries) {
+    const aLab = tokenColorLabByName.get(a.name);
+    if (!aLab) continue;
+    const sims: TokenSimilarMatch[] = [];
+    for (const b of colorEntries) {
+      if (a.name === b.name) continue;
+      if (!a.themeBridge && b.themeBridge) continue;
+      if (a.referencedVars.includes(b.name) || b.referencedVars.includes(a.name)) continue;
+      const bLab = tokenColorLabByName.get(b.name);
+      if (!bLab) continue;
+      const dist = oklabDistance(aLab.lab, bLab.lab);
+      if (dist > 0.045) continue;
+      const distRounded = Math.round(dist * 1000) / 1000;
+      sims.push({
+        name: b.name,
+        tier: b.tier,
+        themeContext: b.declarations[0]?.themeContext,
+        distance: distRounded,
+        reason:
+          distRounded === 0
+            ? "Identical resolved color value"
+            : `Near-identical OKLab color (ΔE ${distRounded})`,
+        usageCount: b.usageCount,
+        ...(bLab.hexDark ? { hexDark: bLab.hexDark } : {}),
+        ...(bLab.hexLight ? { hexLight: bLab.hexLight } : {}),
+      });
+    }
+    sims.sort(
+      (x, y) =>
+        (x.distance ?? 1) - (y.distance ?? 1) ||
+        y.usageCount - x.usageCount ||
+        x.name.localeCompare(y.name)
+    );
+    a.similarTokens = sims.slice(0, 5);
+  }
+
+  const typographyEntries = tokenRegistry.filter((t) => t.category === "typography");
+  const primaryValueOf = (t: TokenRegistryEntry): TokenThemeResolvedValue | undefined =>
+    t.valuesByTheme.root ??
+    t.valuesByTheme.dark ??
+    t.valuesByTheme.light ??
+    t.valuesByTheme.themeBridge;
+  for (const a of typographyEntries) {
+    const aVal = primaryValueOf(a);
+    if (!aVal) continue;
+    const sims: TokenSimilarMatch[] = [];
+    for (const b of typographyEntries) {
+      if (a.name === b.name) continue;
+      if (!a.themeBridge && b.themeBridge) continue;
+      if (a.referencedVars.includes(b.name) || b.referencedVars.includes(a.name)) continue;
+      if (a.subCategory !== b.subCategory) continue;
+      const bVal = primaryValueOf(b);
+      if (!bVal) continue;
+      if (a.subCategory === "font-size" && aVal.px !== undefined && bVal.px !== undefined) {
+        const pxDiff = Math.round(Math.abs(aVal.px - bVal.px) * 100) / 100;
+        if (pxDiff > 2) continue;
+        sims.push({
+          name: b.name,
+          tier: b.tier,
+          themeContext: b.declarations[0]?.themeContext,
+          pxDiff,
+          reason:
+            pxDiff === 0
+              ? `Identical size (${bVal.px}px)`
+              : `Within ${pxDiff}px (${bVal.px}px vs ${aVal.px}px)`,
+          usageCount: b.usageCount,
+        });
+      } else {
+        const aNorm = (aVal.resolved ?? aVal.raw).replace(/\s+/g, " ").trim().toLowerCase();
+        const bNorm = (bVal.resolved ?? bVal.raw).replace(/\s+/g, " ").trim().toLowerCase();
+        const aNum = Number.parseFloat(aNorm);
+        const bNum = Number.parseFloat(bNorm);
+        const sameNumeric =
+          Number.isFinite(aNum) &&
+          Number.isFinite(bNum) &&
+          Math.abs(aNum - bNum) <= 0.12 &&
+          !/family/i.test(a.subCategory ?? "");
+        const aHead = aNorm.split(",")[0]?.trim() ?? "";
+        const bHead = bNorm.split(",")[0]?.trim() ?? "";
+        if (aNorm === bNorm || (aHead && aHead === bHead) || sameNumeric) {
+          sims.push({
+            name: b.name,
+            tier: b.tier,
+            themeContext: b.declarations[0]?.themeContext,
+            reason:
+              aNorm === bNorm
+                ? "Identical resolved typography value"
+                : `Shared ${a.subCategory ?? "typography"} base (${bNorm})`,
+            usageCount: b.usageCount,
+          });
+        }
+      }
+    }
+    sims.sort(
+      (x, y) =>
+        (x.pxDiff ?? 0) - (y.pxDiff ?? 0) ||
+        y.usageCount - x.usageCount ||
+        x.name.localeCompare(y.name)
+    );
+    a.similarTokens = sims.slice(0, 5);
+  }
+
+  const mergeDecisions = readMergeDecisions(ctx.repoPath);
+
   const report: DesignSystemAnalysisReport = {
     repoId: ctx.repoId,
     repoName: ctx.repoName,
@@ -6694,6 +4706,9 @@ export function analyzeRepositoryDesignSystem(
       utilityCount: tierCounts.UTILITY,
       structuralJsxCloneCount: structuralJsxClones.length,
       bypassedAtomCount: bypassedAtoms.length,
+      siblingAtomOverlapCount: siblingAtomOverlaps.length,
+      nestedInteractiveCount: nestedInteractive.length,
+      unextractedShapeCount: unextractedShapes.length,
       parallelTwinGroupCount: parallelTwins.length,
       callSiteOverrideCount: callSiteOverrides.length,
       propApiDriftGroupCount: propApiDrift.length,
@@ -6704,7 +4719,10 @@ export function analyzeRepositoryDesignSystem(
       semanticTokenCount: semanticTokens.size,
       componentTokenCount: componentTokens.size,
       themeBridgeTokenCount: themeBridgeTokens.size,
+      unbackedSemanticTokenCount: tokenLineage.unbackedSemanticTokens.length,
+      themeSymmetryIssueCount: tokenLineage.themeSymmetryIssues.length,
       undefinedTokenCount: undefinedTokens.length,
+      undefinedCssClassCount: undefinedCssClasses.length,
       duplicateTokenCount: duplicateTokens.length,
       forkedTokenCount: duplicateTokens.filter((d) => d.isForkedValue).length,
       unusedTokenCount: unusedTokens.length,
@@ -6719,6 +4737,7 @@ export function analyzeRepositoryDesignSystem(
       frontendPackageCount: scope.includedDirs.length,
       unsupportedFileCount,
       arbitraryTailwindCount,
+      magicSpacingCount,
       primitiveScaleSkipCount,
       inlineStyleLiteralCount,
       canvasCssSlotCount,
@@ -6728,6 +4747,9 @@ export function analyzeRepositoryDesignSystem(
       atomicConsolidationGroupCount: atomicConsolidation.length,
       dynamicClassPrefixCount: allDynamicClassPrefixes.size,
       unusedCssSelectorCount: unusedCssSelectors.length,
+      typographyTupleCount: typographyAudit.typographyTuples.length,
+      typographyDriftRoleCount: typographyAudit.typographyRoleClusters.length,
+      contextualOverrideCount: typographyAudit.contextualStyleOverrides.length,
       conventionBreakdown,
     },
     routeComposition,
@@ -6741,10 +4763,18 @@ export function analyzeRepositoryDesignSystem(
       component: [...componentTokens].sort(),
       themeBridge: [...themeBridgeTokens].sort(),
     },
+    tokenRegistry,
+    mergeDecisions,
     diagnostics: {
       undefinedTokens,
+      undefinedCssClasses,
       duplicateTokens,
       unusedTokens,
+      unbackedSemanticTokens: tokenLineage.unbackedSemanticTokens,
+      themeSymmetryIssues: tokenLineage.themeSymmetryIssues,
+      typographyTuples: typographyAudit.typographyTuples,
+      typographyRoleClusters: typographyAudit.typographyRoleClusters,
+      contextualStyleOverrides: typographyAudit.contextualStyleOverrides,
       contrastFailures,
       contrastAudits,
       unusedCssSelectors,
@@ -6797,7 +4827,7 @@ export function createDesignSystemPlugin(
     layer: "L1_DESIGN_SYSTEM",
     legacySources: ["design-audit"],
     description:
-      "Repo-agnostic frontend design-system audit: derives (extract mode) or enforces (adhere mode) token tiers, theme contrast (hex/rgb/hsl/oklch), styling conventions, hardcoded-value clusters → candidate tokens, atom adoption, parallel-twin merge proposals, compositional JSX clones, prop-literal invariants and atom composability, scoped to frontend packages.",
+      "Audits design tokens, color contrast, styling conventions, and shared components.",
     accepts: (filePath: string) =>
       isSupportedStylesheetFile(filePath) ||
       isPreprocessedUiComponentFile(filePath) ||
@@ -6849,7 +4879,50 @@ export function collectDesignSystemFindings(report: DesignSystemAnalysisReport):
     }
   }
 
+  for (const uc of report.diagnostics.undefinedCssClasses ?? []) {
+    for (const occ of uc.occurrences) {
+      records.push({
+        category: "undefinedToken",
+        key: findingKey("undefinedToken", occ.filePath, occ.componentName ?? "", `class:${uc.className}`),
+        filePath: occ.filePath,
+        lineNumber: occ.lineNumber,
+        label: `.${uc.className}`,
+        snippet: occ.snippet,
+      });
+    }
+  }
+
   for (const comp of report.components) {
+    for (const ms of comp.magicSpacingUtilities ?? []) {
+      records.push({
+        category: "arbitraryTailwind",
+        key: findingKey("arbitraryTailwind", ms.filePath, comp.label, ms.className),
+        filePath: ms.filePath,
+        lineNumber: ms.lineNumber,
+        label: ms.className,
+        snippet: ms.snippet,
+      });
+    }
+    for (const ni of comp.nestedInteractive ?? []) {
+      records.push({
+        category: "composability",
+        key: findingKey("composability", ni.filePath, comp.label, `nested:${ni.outerTag}>${ni.innerTag}`),
+        filePath: ni.filePath,
+        lineNumber: ni.lineNumber,
+        label: `nested ${ni.innerTag} inside ${ni.outerTag}`,
+        snippet: ni.snippet,
+      });
+    }
+    for (const ov of comp.siblingAtomOverlaps ?? []) {
+      records.push({
+        category: "rawPrimitive",
+        key: findingKey("rawPrimitive", ov.filePath, comp.label, `overlap:${ov.atomTarget}`),
+        filePath: ov.filePath,
+        lineNumber: ov.lineNumber,
+        label: `overlapping ${ov.atomTarget} atom in ${comp.label}`,
+        snippet: ov.snippet,
+      });
+    }
     for (const tw of comp.arbitraryTailwind) {
       records.push({
         category: "arbitraryTailwind",
@@ -6998,6 +5071,8 @@ export interface AuditDesignSystemOptions {
    * Explicit `setBaseline` always pins and records `workingTreeDirty`.
    */
   requireCleanTree?: boolean;
+  /** When true (default), automatically pins a missing baseline if the working tree is clean. */
+  autoPinCleanBaseline?: boolean;
   /** Injectable working-tree check (tests). Default: `git status` over the in-scope frontend directories. */
   workingTreeCheck?: (repoPath: string, dirs: string[]) => WorkingTreeCheck;
   configOverrides?: Partial<DesignSystemConfig>;
@@ -7042,7 +5117,7 @@ function buildBaselineSnapshot(
 export async function auditDesignSystem(
   options: AuditDesignSystemOptions
 ) {
-  const maxItems = Math.max(1, Math.min(options.limit ?? 25, 100));
+  const maxItems = Math.max(1, Math.min(options.limit ?? 25, 1000));
   const plugin = createDesignSystemPlugin(options.configOverrides);
   const pluginResult = await runChompPlugin(plugin, {
     repoPath: options.repoPath,
@@ -7054,7 +5129,7 @@ export async function auditDesignSystem(
   });
 
   const fullReport = pluginResult.summary.report as DesignSystemAnalysisReport;
-  const pkgFilter = options.packageName?.trim().toLowerCase();
+  const pkgFilter = options.packageName?.trim();
   const searchFilter = options.searchTerm?.trim().toLowerCase();
 
   // Pinned diff baseline: created if absent, replaced only on explicit request
@@ -7068,7 +5143,9 @@ export async function auditDesignSystem(
     ...new Set(fullReport.system.packages.filter((p) => p.frontend).map((p) => p.dir)),
   ];
   const explicit = options.setBaseline === true;
-  const needsBootstrap = existingBaseline === null && !explicit;
+  const dsSettings = loadPluginSettings(repoPath, "design-system");
+  const autoPinClean = options.autoPinCleanBaseline ?? (dsSettings.autoPinCleanBaseline !== false);
+  const needsBootstrap = existingBaseline === null && !explicit && autoPinClean;
   const requireClean = options.requireCleanTree !== false;
   // Only inspect the tree when we are about to pin something
   const tree: WorkingTreeCheck | null =
@@ -7117,15 +5194,23 @@ export async function auditDesignSystem(
             ? "No baseline existed; pinned from a clean working tree."
             : "Baseline replaced from a clean working tree on explicit request.",
     };
+  } else if (existingBaseline === null) {
+    baselineStatus = {
+      path: baselinePath,
+      exists: false,
+      bootstrapped: false,
+      written: false,
+      note: "Auto-pinning clean baseline is disabled in design-system settings; pin explicitly with set_baseline or `chomp plugin baseline`.",
+    };
   } else {
     baselineStatus = {
       path: baselinePath,
       exists: true,
       bootstrapped: false,
       written: false,
-      createdAt: existingBaseline!.createdAt,
-      ...(existingBaseline!.commitSha ? { commitSha: existingBaseline!.commitSha } : {}),
-      ...(existingBaseline!.workingTreeDirty
+      createdAt: existingBaseline.createdAt,
+      ...(existingBaseline.commitSha ? { commitSha: existingBaseline.commitSha } : {}),
+      ...(existingBaseline.workingTreeDirty
         ? { note: "The pinned baseline was cut from a dirty working tree (workingTreeDirty)." }
         : {}),
     };
@@ -7133,10 +5218,8 @@ export async function auditDesignSystem(
 
   let filteredComponents = fullReport.components;
   if (pkgFilter) {
-    filteredComponents = filteredComponents.filter(
-      (c) =>
-        c.packageName.toLowerCase().includes(pkgFilter) ||
-        c.filePath.toLowerCase().includes(pkgFilter)
+    filteredComponents = filteredComponents.filter((c) =>
+      packageMatchesFilter(c.packageName, c.filePath, pkgFilter)
     );
   }
   if (searchFilter) {
@@ -7182,6 +5265,9 @@ export async function auditDesignSystem(
     atomicHierarchy: fullReport.atomicHierarchy,
     alignmentAudit: {
       bypassedAtoms: fullReport.alignmentAudit.bypassedAtoms.slice(0, maxItems),
+      siblingAtomOverlaps: fullReport.alignmentAudit.siblingAtomOverlaps.slice(0, maxItems),
+      nestedInteractive: fullReport.alignmentAudit.nestedInteractive.slice(0, maxItems),
+      unextractedShapes: fullReport.alignmentAudit.unextractedShapes.slice(0, maxItems),
       parallelTwins: fullReport.alignmentAudit.parallelTwins.slice(0, maxItems),
       callSiteOverrides: fullReport.alignmentAudit.callSiteOverrides.slice(
         0,
@@ -7205,11 +5291,19 @@ export async function auditDesignSystem(
     derivedTokens: fullReport.derivedTokens.slice(0, maxItems),
     agentExtendability: fullReport.agentExtendability,
     tokenCatalog: fullReport.tokenCatalog,
+    tokenRegistry: fullReport.tokenRegistry,
+    mergeDecisions: readMergeDecisions(repoPath),
     atomicConsolidation: fullReport.atomicConsolidation,
     diagnostics: {
       undefinedTokens: fullReport.diagnostics.undefinedTokens.slice(0, maxItems),
+      undefinedCssClasses: fullReport.diagnostics.undefinedCssClasses.slice(0, maxItems),
       duplicateTokens: fullReport.diagnostics.duplicateTokens.slice(0, maxItems),
       unusedTokens: fullReport.diagnostics.unusedTokens.slice(0, maxItems),
+      unbackedSemanticTokens: fullReport.diagnostics.unbackedSemanticTokens.slice(0, maxItems),
+      themeSymmetryIssues: fullReport.diagnostics.themeSymmetryIssues.slice(0, maxItems),
+      typographyTuples: fullReport.diagnostics.typographyTuples.slice(0, maxItems),
+      typographyRoleClusters: fullReport.diagnostics.typographyRoleClusters.slice(0, maxItems),
+      contextualStyleOverrides: fullReport.diagnostics.contextualStyleOverrides.slice(0, maxItems),
       contrastFailures: fullReport.diagnostics.contrastFailures.slice(0, maxItems),
       contrastAudits: fullReport.diagnostics.contrastAudits.slice(0, maxItems),
       dynamicClassPrefixes: fullReport.diagnostics.dynamicClassPrefixes,
@@ -7230,6 +5324,219 @@ export async function auditDesignSystem(
         ? [`COVERAGE: ${fullReport.coverage.notes.join(" ")}`]
         : []),
     ],
+  };
+}
+
+export function formatCompactDesignSystemAudit(
+  report: Awaited<ReturnType<typeof auditDesignSystem>>,
+  options?: {
+    verbose?: boolean;
+    hasSearchTerm?: boolean;
+    maxSemanticTokens?: number;
+  },
+) {
+  if (options?.verbose) {
+    return report;
+  }
+
+  const maxSemanticTokens = options?.maxSemanticTokens ?? 60;
+  const hasSearchTerm = Boolean(options?.hasSearchTerm);
+
+  const valueByTokenName = new Map<string, string>();
+  for (const entry of report.tokenRegistry) {
+    const val =
+      entry.declarations[0]?.value ??
+      entry.valuesByTheme.root?.raw ??
+      entry.valuesByTheme.dark?.raw ??
+      entry.valuesByTheme.light?.raw ??
+      entry.valuesByTheme.themeBridge?.raw ??
+      "";
+    if (!valueByTokenName.has(entry.name)) {
+      valueByTokenName.set(entry.name, val);
+    }
+  }
+
+  const seenTokens = new Set<string>();
+  const semanticTokens: Array<{ name: string; value: string }> = [];
+  for (const name of [
+    ...report.tokenCatalog.semantic,
+    ...report.tokenCatalog.themeBridge,
+  ]) {
+    if (seenTokens.has(name)) continue;
+    seenTokens.add(name);
+    semanticTokens.push({ name, value: valueByTokenName.get(name) ?? "" });
+    if (semanticTokens.length >= maxSemanticTokens) break;
+  }
+
+  const stripSnippet = (item: any): any => {
+    if (!item || typeof item !== "object") return item;
+    if (Array.isArray(item)) return item.slice(0, 3).map(stripSnippet);
+    const {
+      snippet: _snippet,
+      occurrences,
+      instances,
+      declarations,
+      styleVectorDeltas: _deltas,
+      ...rest
+    } = item;
+    return {
+      ...rest,
+      ...(Array.isArray(occurrences)
+        ? { occurrences: occurrences.slice(0, 2).map(stripSnippet) }
+        : {}),
+      ...(Array.isArray(instances)
+        ? { instances: instances.slice(0, 2).map(stripSnippet) }
+        : {}),
+      ...(Array.isArray(declarations)
+        ? { declarations: declarations.slice(0, 2).map(stripSnippet) }
+        : {}),
+    };
+  };
+
+  const issueBuckets: Array<[string, number, any[]]> = [
+    [
+      "bypassedAtoms",
+      report.summary.bypassedAtomCount,
+      report.alignmentAudit.bypassedAtoms,
+    ],
+    [
+      "siblingAtomOverlaps",
+      report.summary.siblingAtomOverlapCount,
+      report.alignmentAudit.siblingAtomOverlaps,
+    ],
+    [
+      "nestedInteractive",
+      report.summary.nestedInteractiveCount,
+      report.alignmentAudit.nestedInteractive,
+    ],
+    [
+      "unextractedShapes",
+      report.summary.unextractedShapeCount,
+      report.alignmentAudit.unextractedShapes,
+    ],
+    [
+      "parallelTwins",
+      report.summary.parallelTwinGroupCount,
+      report.alignmentAudit.parallelTwins,
+    ],
+    [
+      "callSiteOverrides",
+      report.summary.callSiteOverrideCount,
+      report.alignmentAudit.callSiteOverrides,
+    ],
+    [
+      "invariantViolations",
+      report.summary.invariantViolationCount,
+      report.alignmentAudit.invariantViolations,
+    ],
+    [
+      "composabilityIssues",
+      report.summary.composabilityIssueCount,
+      report.alignmentAudit.composabilityIssues,
+    ],
+    [
+      "structuralJsxClones",
+      report.summary.structuralJsxCloneCount,
+      report.dryAudit.structuralJsxClones,
+    ],
+    [
+      "undefinedTokens",
+      report.summary.undefinedTokenCount,
+      report.diagnostics.undefinedTokens,
+    ],
+    [
+      "undefinedCssClasses",
+      report.summary.undefinedCssClassCount,
+      report.diagnostics.undefinedCssClasses,
+    ],
+    [
+      "unbackedSemanticTokens",
+      report.summary.unbackedSemanticTokenCount,
+      report.diagnostics.unbackedSemanticTokens,
+    ],
+    [
+      "themeSymmetryIssues",
+      report.summary.themeSymmetryIssueCount,
+      report.diagnostics.themeSymmetryIssues,
+    ],
+    [
+      "contrastFailures",
+      report.summary.contrastFailureCount,
+      report.diagnostics.contrastFailures,
+    ],
+  ];
+
+  const topIssuesSummary: Record<string, { count: number; examples: any[] }> = {};
+  for (const [key, totalCount, items] of issueBuckets) {
+    if (items.length === 0 && totalCount === 0) continue;
+    topIssuesSummary[key] = {
+      count: Math.max(totalCount, items.length),
+      examples: items.slice(0, 3).map(stripSnippet),
+    };
+  }
+
+  const compactAtomicConsolidation = report.atomicConsolidation.map((cand) => ({
+    atomName: cand.atomName,
+    description: cand.description,
+    instanceCount: cand.instanceCount,
+    adopterCount: cand.adopterCount,
+    adoptionRate: cand.adoptionRate,
+    ...(cand.existingSharedComponent
+      ? { existingSharedComponent: cand.existingSharedComponent }
+      : {}),
+    consolidationGuidance: cand.consolidationGuidance,
+    sampleInstances: cand.instances.slice(0, 3).map((inst) => ({
+      componentName: inst.componentName,
+      filePath: inst.filePath,
+      lineNumber: inst.lineNumber,
+    })),
+  }));
+
+  const compactComponents = hasSearchTerm
+    ? report.components.map((c) => ({
+        entityId: c.entityId,
+        label: c.label,
+        filePath: c.filePath,
+        ...(c.lineNumber ? { lineNumber: c.lineNumber } : {}),
+        atomicTier: c.atomicTier,
+        uiKind: c.uiKind,
+        stylingConventions: c.stylingConventions,
+        propContract: c.propContract,
+        tokensConsumed: c.tokensConsumed,
+        renderedComponents: c.renderedComponents,
+        variantAxes: c.variantAxes,
+        arbitraryTailwind: c.arbitraryTailwind.slice(0, 5).map(stripSnippet),
+        rawDomPrimitives: c.rawDomPrimitives.slice(0, 5).map(stripSnippet),
+        inlineStyleLiterals: c.inlineStyleLiterals.slice(0, 5).map(stripSnippet),
+        health: c.health,
+      }))
+    : report.components.map((c) => ({
+        entityId: c.entityId,
+        label: c.label,
+        filePath: c.filePath,
+        atomicTier: c.atomicTier,
+        uiKind: c.uiKind,
+        stylingConventions: c.stylingConventions,
+      }));
+
+  return {
+    plugin: report.plugin,
+    system: report.system,
+    baseline: report.baseline,
+    summary: report.summary,
+    agentExtendability: {
+      score: report.agentExtendability.overallScore,
+      overallScore: report.agentExtendability.overallScore,
+      grade: report.agentExtendability.grade,
+      measures: report.agentExtendability.measures,
+      pavedRoadBlueprint: report.agentExtendability.pavedRoadBlueprint,
+    },
+    atomicConsolidation: compactAtomicConsolidation,
+    semanticTokens,
+    components: compactComponents,
+    topIssuesSummary,
+    recommendedHighlightNodeIds: report.recommendedHighlightNodeIds,
+    agentGuidance: report.agentGuidance,
   };
 }
 

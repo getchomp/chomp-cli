@@ -199,79 +199,9 @@ export interface FrameworkCoverageReport {
   unextractedExports: UnextractedExportRecord[];
 }
 
-function parseDuAnalyzedFiles(meta: unknown): string[] {
-  if (!meta) return [];
-  let obj: any = meta;
-  if (typeof meta === 'string') {
-    try {
-      obj = JSON.parse(meta);
-    } catch {
-      return [];
-    }
-  }
-  if (obj && Array.isArray(obj.analyzedFiles)) {
-    return obj.analyzedFiles.filter((f: unknown): f is string => typeof f === 'string');
-  }
-  return [];
-}
+import { findDarkFiles, parseDuAnalyzedFiles } from './shapeResolution.js';
 
-/**
- * Signal 4 (Dark Files): returns sorted relative file paths of non-barrel USER-scope source files
- * that produced 0 extracted Contracts, 0 Class/Namespace boundaries, and 0 originating Relationships
- * (including `INIT_BLOCK` edges).
- *
- * Works both on in-memory graphs (`graph.analyzedFiles`) and on graphs loaded from SQLite
- * (`DEPLOYMENT_UNIT` boundary `metadata.analyzedFiles`), without introducing `FILE` nodes into `nodes`.
- */
-export function findDarkFiles(
-  graph: Pick<RepresentationGraph, 'nodes' | 'edges' | 'analyzedFiles'>
-): string[] {
-  const candidates = new Set<string>();
-  if (Array.isArray(graph.analyzedFiles) && graph.analyzedFiles.length > 0) {
-    for (const f of graph.analyzedFiles) {
-      candidates.add(f.replace(/\\/g, '/'));
-    }
-  } else {
-    for (const n of graph.nodes) {
-      if (n.type === 'BOUNDARY' && n.entityType === 'DEPLOYMENT_UNIT') {
-        for (const f of parseDuAnalyzedFiles(n.metadata)) {
-          candidates.add(f.replace(/\\/g, '/'));
-        }
-      }
-    }
-  }
-  if (candidates.size === 0) return [];
-
-  const activeFiles = new Set<string>();
-  for (const n of graph.nodes) {
-    if ((n.scope ?? 'USER') !== 'USER') continue;
-    const isContract = n.type === 'CONTRACT';
-    const isCodeBoundary =
-      n.type === 'BOUNDARY' && (n.entityType === 'CLASS' || n.entityType === 'NAMESPACE');
-    if (!isContract && !isCodeBoundary) continue;
-    for (const fp of getEntityFilePaths(n)) {
-      activeFiles.add(fp);
-    }
-  }
-
-  for (const e of graph.edges) {
-    if ((e.scope ?? 'USER') !== 'USER') continue;
-    const ev = e.evidence;
-    const list = Array.isArray(ev) ? ev : ev ? [ev] : [];
-    for (const rec of list) {
-      if (
-        rec &&
-        typeof rec.filePath === 'string' &&
-        rec.evidenceRole !== 'import-match' &&
-        rec.evidenceRole !== 'target-signature'
-      ) {
-        activeFiles.add(rec.filePath.replace(/\\/g, '/'));
-      }
-    }
-  }
-
-  return [...candidates].filter((f) => !activeFiles.has(f)).sort();
-}
+export { findDarkFiles };
 
 function unwrapTypeAssertions(expr: ts.Expression): ts.Expression {
   let cur = expr;

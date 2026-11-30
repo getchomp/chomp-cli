@@ -10,7 +10,7 @@ import {
   RepresentationGraph,
   StructuralNode,
   StructuralEdge,
-} from '@chomp/core';
+} from '@getchomp/core';
 
 import {
   EntityOverlayFilter,
@@ -289,6 +289,24 @@ export function getRepresentationGraph(
       evidenceMap.set(cleanEntityId, []);
     }
     evidenceMap.get(cleanEntityId)!.push(record);
+  }
+
+  const evidenceRoleRank = (role?: EvidenceRecord['evidenceRole']): number => {
+    if (role === 'syntax-call') return 0;
+    if (!role) return 1;
+    if (role === 'import-match') return 2;
+    if (role === 'target-signature') return 3;
+    return 4;
+  };
+  for (const list of evidenceMap.values()) {
+    if (list.length > 1) {
+      list.sort(
+        (a, b) =>
+          evidenceRoleRank(a.evidenceRole) - evidenceRoleRank(b.evidenceRole) ||
+          (a.filePath || '').localeCompare(b.filePath || '') ||
+          (a.lineNumber ?? 0) - (b.lineNumber ?? 0)
+      );
+    }
   }
 
   const nodes: StructuralNode[] = [];

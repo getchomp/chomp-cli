@@ -1,12 +1,19 @@
 {
-  "name": "@chomp/cli",
-  "version": "0.0.0",
-  "private": true,
+  "name": "@getchomp/cli",
+  "version": "0.2.47",
+  "description": "Chomp CLI and local server — map your codebase, check architecture health, and launch Chomp Map.",
+  "license": "MIT",
+  "homepage": "https://getchomp.dev",
   "type": "module",
+  "engines": {
+    "node": ">=18.18.0"
+  },
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "pnpm run build",
     "dev": "tsx src/index.ts",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/commands/diff.test.ts src/visualizer/rulesConfig.test.ts src/visualizer/pluginPresentationApi.test.ts src/visualizer/cloudLayoutClient.test.ts src/visualizer/sourceAccess.test.ts src/ports/portHydrator.test.ts src/visualizer/visualLinter.test.ts src/visualizer/headlessVisualizerCapture.test.ts"
+    "test": "tsx --test src/server/hostedUiProxy.test.ts src/server/routes/storiesRoutes.test.ts src/utils/branding.test.ts src/utils/masterContext.test.ts src/visualizer/layoutCache.test.ts src/visualizer/rulesConfig.test.ts src/visualizer/pluginPresentationApi.test.ts src/visualizer/cloudLayoutClient.test.ts src/visualizer/sourceAccess.test.ts src/ports/portHydrator.test.ts src/ports/portHydratorWorker.test.ts src/visualizer/visualLinter.test.ts"
   },
   "main": "./src/index.ts",
   "types": "./src/index.ts",
@@ -19,26 +26,34 @@
   "bin": {
     "chomp": "./src/index.ts"
   },
+  "publishConfig": {
+    "access": "public",
+    "main": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    },
+    "bin": {
+      "chomp": "./dist/index.js"
+    }
+  },
   "files": [
-    "src/index.ts",
-    "src/commands",
-    "src/ports",
-    "src/utils",
-    "src/visualizer",
-    "!src/**/*.test.ts",
-    "!src/visualizer/headlessVisualizerCapture.ts"
+    "dist",
+    "README.md",
+    "LICENSE"
   ],
   "dependencies": {
-    "@chomp/core": "workspace:*",
-    "@chomp/db": "workspace:*",
-    "@chomp/mcp": "workspace:^",
-    "@google/generative-ai": "^0.24.1",
+    "@getchomp/core": "workspace:*",
+    "@getchomp/db": "workspace:*",
+    "@getchomp/mcp": "workspace:*",
     "@modelcontextprotocol/sdk": "^1.30.0",
     "better-sqlite3": "^11.0.0",
     "commander": "^12.1.0",
     "cors": "^2.8.6",
     "dotenv": "^16.4.5",
-    "elkjs": "^0.12.0",
     "express": "^5.2.1",
     "typescript": "^5.3.0",
     "zod": "^3.23.8"

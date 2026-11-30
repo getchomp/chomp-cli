@@ -10,9 +10,11 @@
  * are skipped in `<2ms` without constructing a TypeScript `Program`.
  */
 
+import { fork, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import type {
   ContractPortValves,
@@ -24,12 +26,12 @@ import type {
   RepresentationGraph,
   StructuralEdge,
   StructuralNode,
-} from '@chomp/core';
+} from '@getchomp/core';
 import type {
   ChompStorage,
   EntityOverlayInput,
   OverlayInputDependency,
-} from '@chomp/db';
+} from '@getchomp/db';
 
 export const CHOMP_PORTS_LAYER = 'L1_PORTS';
 export const CHOMP_PORTS_SOURCE = 'chomp-ports';
@@ -477,6 +479,147 @@ function isInsideReturnOrConciseBody(
   return insideReturn;
 }
 
+const STDLIB_STATIC_RECEIVERS = new Set([
+  'Object',
+  'Array',
+  'JSON',
+  'Math',
+  'Number',
+  'String',
+  'Boolean',
+  'Promise',
+  'Reflect',
+  'Symbol',
+  'RegExp',
+  'Date',
+  'Error',
+  'Buffer',
+  'Map',
+  'Set',
+  'WeakMap',
+  'WeakSet',
+  'Intl',
+  'Atomics',
+  'WebAssembly',
+  'console',
+]);
+
+const STDLIB_GLOBAL_FUNCTIONS = new Set([
+  'parseInt',
+  'parseFloat',
+  'isNaN',
+  'isFinite',
+  'encodeURI',
+  'decodeURI',
+  'encodeURIComponent',
+  'decodeURIComponent',
+  'setTimeout',
+  'clearTimeout',
+  'setInterval',
+  'clearInterval',
+  'setImmediate',
+  'clearImmediate',
+  'queueMicrotask',
+  'structuredClone',
+]);
+
+type CallOrJsxNode =
+  | ts.CallExpression
+  | ts.NewExpression
+  | ts.JsxOpeningElement
+  | ts.JsxSelfClosingElement;
+
+function findInnermostCallOrJsxNode(
+  pos: number,
+  ownerAstNode: ts.Node,
+  sf: ts.SourceFile,
+): CallOrJsxNode | null {
+  let best: CallOrJsxNode | null = null;
+  const walk = (n: ts.Node): void => {
+    if (pos < n.getFullStart() || pos > n.getEnd()) return;
+    if (
+      ts.isCallExpression(n) ||
+      ts.isNewExpression(n) ||
+      ts.isJsxOpeningElement(n) ||
+      ts.isJsxSelfClosingElement(n)
+    ) {
+      const start = n.getStart(sf);
+      const end = n.getEnd();
+      if (pos >= start && pos <= end) {
+        if (!best || end - start <= best.getEnd() - best.getStart(sf)) {
+          best = n;
+        }
+      }
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(ownerAstNode);
+  return best;
+}
+
+function isStdlibOrGlobalCallNode(callNode: CallOrJsxNode): boolean {
+  if (ts.isJsxOpeningElement(callNode) || ts.isJsxSelfClosingElement(callNode)) {
+    return false;
+  }
+  const expr = callNode.expression;
+  if (ts.isIdentifier(expr)) {
+    return STDLIB_GLOBAL_FUNCTIONS.has(expr.text);
+  }
+  if (ts.isPropertyAccessExpression(expr) && ts.isIdentifier(expr.expression)) {
+    return STDLIB_STATIC_RECEIVERS.has(expr.expression.text);
+  }
+  return false;
+}
+
+function extractCalleeShortName(
+  callNode: CallOrJsxNode,
+  sf: ts.SourceFile,
+): string | null {
+  if (ts.isJsxOpeningElement(callNode) || ts.isJsxSelfClosingElement(callNode)) {
+    const raw = callNode.tagName.getText(sf).trim();
+    const parts = raw.split('.');
+    return parts[parts.length - 1] || null;
+  }
+  const expr = callNode.expression;
+  if (ts.isIdentifier(expr)) {
+    return expr.text;
+  }
+  if (ts.isPropertyAccessExpression(expr)) {
+    return expr.name.text;
+  }
+  return null;
+}
+
+/**
+ * Returns true when `<repoPath>/package.json` declares external `dependencies` or
+ * `devDependencies` while `<repoPath>/node_modules` is not installed on disk.
+ */
+export function hasUninstalledExternalDependencies(repoPath: string): boolean {
+  const absRepo = resolve(repoPath);
+  if (existsSync(resolve(absRepo, 'node_modules'))) {
+    return false;
+  }
+  const pkgJsonPath = resolve(absRepo, 'package.json');
+  if (!existsSync(pkgJsonPath)) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(pkgJsonPath, 'utf8')) as {
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+    };
+    const entries = [
+      ...Object.entries(parsed?.dependencies ?? {}),
+      ...Object.entries(parsed?.devDependencies ?? {}),
+    ];
+    return entries.some(
+      ([, ver]) => typeof ver === 'string' && !ver.trim().startsWith('workspace:'),
+    );
+  } catch {
+    return false;
+  }
+}
+
 function isInsideCallOrJsxExpression(pos: number, ownerAstNode: ts.Node): boolean {
   let matched = false;
   const walk = (n: ts.Node): void => {
@@ -551,7 +694,7 @@ function buildIncrementalProgramGroup(
     composite: false,
     ...(tsBuildInfoFile ? { tsBuildInfoFile } : {}),
     skipLibCheck: true,
-    skipDefaultLibCheck: false,
+    skipDefaultLibCheck: true,
   };
 
   return ts.createIncrementalProgram({
@@ -622,6 +765,13 @@ export async function hydrateRepositoryPortValves(
     };
   }
 
+  const contractNodeById = new Map<string, StructuralNode>();
+  for (const n of graph.nodes) {
+    if (n.type === 'CONTRACT') {
+      contractNodeById.set(n.id, n);
+    }
+  }
+
   const outEdgesBySource = new Map<string, StructuralEdge[]>();
   for (const edge of graph.edges) {
     if (!edge.sourceId) continue;
@@ -632,6 +782,9 @@ export async function hydrateRepositoryPortValves(
     }
     list.push(edge);
   }
+
+  const suppressDiagnosticsForMissingDeps =
+    hasUninstalledExternalDependencies(repoPath);
 
   const tsconfigCache = new Map<string, string | null>();
   const fileHashCache = new Map<string, string | null>();
@@ -652,8 +805,11 @@ export async function hydrateRepositoryPortValves(
 
   const overlaysToUpsert: EntityOverlayInput[] = [];
   let newDiagCount = 0;
+  const yieldEventLoop = () =>
+    new Promise<void>((resolveYield) => setImmediate(resolveYield));
 
   for (const [tsconfigPath, groupNodes] of contractsByGroup) {
+    await yieldEventLoop();
     const nodesByAbsFile = new Map<string, StructuralNode[]>();
     for (const n of groupNodes) {
       const ev = primaryEvidenceOf(n)!;
@@ -675,7 +831,11 @@ export async function hydrateRepositoryPortValves(
     const program = builder.getProgram();
     const checker = program.getTypeChecker();
 
+    let processedFilesInGroup = 0;
     for (const [absFile, fileContracts] of nodesByAbsFile) {
+      if (++processedFilesInGroup % 6 === 0) {
+        await yieldEventLoop();
+      }
       const sf = program.getSourceFile(absFile);
       if (!sf) continue;
 
@@ -701,9 +861,13 @@ export async function hydrateRepositoryPortValves(
         });
       }
 
-      // Collect semantic diagnostics for this dirty file and bind port mismatches to their owning contract
+      // Collect semantic diagnostics for this dirty file and bind port mismatches to their owning contract.
+      // When external npm dependencies are declared in package.json without an installed node_modules/
+      // directory, skip semantic mismatch diagnostics to avoid unresolved external unknown/any cascades.
       const diagsByContractId = new Map<string, PortDiagnostic[]>();
-      const fileDiagnostics = builder.getSemanticDiagnostics(sf);
+      const fileDiagnostics = suppressDiagnosticsForMissingDeps
+        ? []
+        : builder.getSemanticDiagnostics(sf);
 
       for (const d of fileDiagnostics) {
         if (d.start === undefined) continue;
@@ -753,19 +917,70 @@ export async function hydrateRepositoryPortValves(
 
         let peerEntityId: string | undefined;
         if (kind === 'TS_CALL_MISMATCH') {
+          const callNode = findInnermostCallOrJsxNode(
+            d.start,
+            bestOwner.ownerAstNode,
+            sf,
+          );
+          if (!callNode || isStdlibOrGlobalCallNode(callNode)) {
+            continue;
+          }
+
+          const callStartLine =
+            sf.getLineAndCharacterOfPosition(callNode.getStart(sf)).line + 1;
+          const callEndLine =
+            sf.getLineAndCharacterOfPosition(callNode.getEnd()).line + 1;
+          const calleeName = extractCalleeShortName(callNode, sf);
           const outEdges = outEdgesBySource.get(bestOwner.contract.id) ?? [];
-          const matchingEdge = outEdges.find((e) => {
-            if (!e.targetId) return false;
+
+          const edgeMentionsCallee = (e: StructuralEdge): boolean => {
+            if (!calleeName) return true;
+            if (e.name.includes(calleeName)) return true;
+            const targetContract = e.targetId
+              ? contractNodeById.get(e.targetId)
+              : undefined;
+            return Boolean(targetContract?.name.includes(calleeName));
+          };
+
+          const contractEdgesInFile = outEdges.filter((e) => {
+            if (!e.targetId || !contractNodeById.has(e.targetId)) return false;
             const eEvs = Array.isArray(e.evidence) ? e.evidence : [e.evidence];
-            return eEvs.some(
-              (ev) =>
-                ev &&
-                typeof ev.lineNumber === 'number' &&
-                Math.abs(ev.lineNumber - diagLine) <= 2
-            );
+            return eEvs.some((ev) => {
+              if (!ev || typeof ev.lineNumber !== 'number') return false;
+              if (
+                ev.filePath &&
+                normalizeSlash(ev.filePath.trim()) !== relFilePath
+              ) {
+                return false;
+              }
+              return (
+                ev.lineNumber >= callStartLine - 1 &&
+                ev.lineNumber <= callEndLine + 1
+              );
+            });
           });
-          if (matchingEdge?.targetId) {
-            peerEntityId = matchingEdge.targetId;
+
+          const exactLineMatch =
+            contractEdgesInFile.find((e) => {
+              const eEvs = Array.isArray(e.evidence) ? e.evidence : [e.evidence];
+              return (
+                eEvs.some((ev) => ev?.lineNumber === callStartLine) &&
+                edgeMentionsCallee(e)
+              );
+            }) ??
+            contractEdgesInFile.find((e) => {
+              const eEvs = Array.isArray(e.evidence) ? e.evidence : [e.evidence];
+              return eEvs.some((ev) => ev?.lineNumber === callStartLine);
+            }) ??
+            contractEdgesInFile.find((e) => edgeMentionsCallee(e));
+
+          if (exactLineMatch?.targetId) {
+            peerEntityId = exactLineMatch.targetId;
+          }
+
+          // Restrict TS_CALL_MISMATCH strictly to calls resolving to an extracted repository CONTRACT
+          if (!peerEntityId) {
+            continue;
           }
         }
 
@@ -986,5 +1201,203 @@ export async function hydrateRepositoryPortValves(
     prunedCount,
     diagnosticCount: totalDiagnostics,
     durationMs: Date.now() - t0,
+  };
+}
+
+export interface RunPortHydrationInChildProcessOptions {
+  dbPath: string;
+  repoPath?: string;
+  force?: boolean;
+  cacheDir?: string | false;
+  timeoutMs?: number;
+}
+
+export interface PortHydrationChildHandle {
+  promise: Promise<HydratePortValvesResult | null>;
+  cancel: () => void;
+}
+
+/**
+ * Filters `process.execArgv` down to safe loader/runtime flags (`--require`, `--import`,
+ * `--loader`, `--conditions`, `--max-old-space-size`, etc.) so forked child workers inherit
+ * `tsx` loaders in dev mode without inheriting `--test`, `--eval`, or `--inspect` flags.
+ */
+export function filterExecArgvForChild(
+  execArgv: readonly string[] = process.execArgv,
+): string[] {
+  const out: string[] = [];
+  const flagsWithValue = new Set([
+    '--require',
+    '-r',
+    '--import',
+    '--loader',
+    '--experimental-loader',
+    '--conditions',
+    '-C',
+    '--max-old-space-size',
+  ]);
+  const standaloneFlags = new Set([
+    '--no-warnings',
+    '--enable-source-maps',
+    '--experimental-vm-modules',
+  ]);
+  for (let i = 0; i < execArgv.length; i++) {
+    const arg = execArgv[i];
+    if (flagsWithValue.has(arg)) {
+      if (i + 1 < execArgv.length) {
+        out.push(arg, execArgv[i + 1]);
+        i++;
+      }
+      continue;
+    }
+    if (
+      arg.startsWith('--require=') ||
+      arg.startsWith('--import=') ||
+      arg.startsWith('--loader=') ||
+      arg.startsWith('--experimental-loader=') ||
+      arg.startsWith('--conditions=') ||
+      arg.startsWith('--max-old-space-size=') ||
+      standaloneFlags.has(arg)
+    ) {
+      out.push(arg);
+    }
+  }
+  return out;
+}
+
+function resolvePortHydratorWorkerPath(): string {
+  const currentFile = fileURLToPath(import.meta.url);
+  const dir = dirname(currentFile);
+  const ext = currentFile.endsWith('.ts') ? '.ts' : '.js';
+  const primary = resolve(dir, `portHydratorWorker${ext}`);
+  if (existsSync(primary)) return primary;
+  return resolve(dir, `portHydratorWorker${ext === '.ts' ? '.js' : '.ts'}`);
+}
+
+/**
+ * Runs Speed 2 Port Valve hydration inside an isolated forked child process so heavy
+ * TypeScript `Program` creation and semantic diagnostics never block the `chomp ui`
+ * main event loop, HTTP polling, or raw-mode terminal input (`[q]` / `Ctrl+C`).
+ */
+export function runPortHydrationInChildProcess(
+  options: RunPortHydrationInChildProcessOptions,
+): PortHydrationChildHandle {
+  if (!options.dbPath || !existsSync(options.dbPath)) {
+    return {
+      promise: Promise.resolve(null),
+      cancel: () => {},
+    };
+  }
+
+  const workerPath = resolvePortHydratorWorkerPath();
+  if (!existsSync(workerPath)) {
+    return {
+      promise: Promise.resolve(null),
+      cancel: () => {},
+    };
+  }
+
+  let settled = false;
+  let cancelled = false;
+  let child: ChildProcess | null = null;
+  let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+  let resolvePromise!: (value: HydratePortValvesResult | null) => void;
+
+  const finish = (value: HydratePortValvesResult | null) => {
+    if (settled) return;
+    settled = true;
+    if (timeoutHandle) {
+      clearTimeout(timeoutHandle);
+      timeoutHandle = null;
+    }
+    resolvePromise(value);
+  };
+
+  const terminateChild = () => {
+    if (!child || child.killed) return;
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // Ignore already-exited child
+    }
+    const doomed = child;
+    setTimeout(() => {
+      if (doomed.exitCode === null && doomed.signalCode === null) {
+        try {
+          doomed.kill('SIGKILL');
+        } catch {
+          // Ignore
+        }
+      }
+    }, 1500).unref();
+  };
+
+  const promise = new Promise<HydratePortValvesResult | null>((resolveFn) => {
+    resolvePromise = resolveFn;
+  });
+
+  try {
+    child = fork(workerPath, [], {
+      execArgv: filterExecArgvForChild(),
+      stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+    });
+  } catch {
+    finish(null);
+    return { promise, cancel: () => {} };
+  }
+
+  // Drain stderr so the pipe buffer can never stall the child process
+  child.stderr?.resume();
+
+  child.on('message', (msg: any) => {
+    if (cancelled) {
+      finish(null);
+      return;
+    }
+    if (msg && typeof msg === 'object' && msg.ok && 'result' in msg) {
+      finish((msg.result as HydratePortValvesResult | null) ?? null);
+    } else {
+      finish(null);
+    }
+  });
+
+  child.on('error', () => {
+    finish(null);
+  });
+
+  child.on('exit', () => {
+    finish(null);
+  });
+
+  const timeoutMs = options.timeoutMs ?? 120_000;
+  if (timeoutMs > 0) {
+    timeoutHandle = setTimeout(() => {
+      cancelled = true;
+      terminateChild();
+      finish(null);
+    }, timeoutMs);
+    timeoutHandle.unref();
+  }
+
+  try {
+    child.send({
+      dbPath: options.dbPath,
+      repoPath: options.repoPath,
+      force: Boolean(options.force),
+      ...(options.cacheDir !== undefined ? { cacheDir: options.cacheDir } : {}),
+    });
+  } catch {
+    terminateChild();
+    finish(null);
+  }
+
+  return {
+    promise,
+    cancel: () => {
+      if (cancelled) return;
+      cancelled = true;
+      terminateChild();
+      finish(null);
+    },
   };
 }

@@ -6,7 +6,7 @@
  *   1. Registers the plugin in the `ChompPlugin` runtime registry (`listChompPlugins`).
  *   2. Provisions `.chomp/plugins/<plugin-name>/` state & settings (`settings.json`).
  *   3. Exposes its `settingsSchema` in Explorer Settings -> Rules -> PLUGINS.
- *   4. Registers its `mcpTools` on the `@chomp/mcp` server and Settings -> Tools.
+ *   4. Registers its `mcpTools` on the `@getchomp/mcp` server and Settings -> Tools.
  *   5. Wires its `projectGraph`, `isStructuralOverlay`, `PluginPresentation` v1 sections,
  *      Active View lenses (`ctx.setActiveView` & `summary.views`), and `formatCliSummary`.
  */

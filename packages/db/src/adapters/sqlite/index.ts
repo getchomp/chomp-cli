@@ -23,7 +23,7 @@ import {
   updateNodeMetadataSync,
   checkGraphIntegritySync,
 } from './graphRepository.js';
-import type { RepresentationGraph } from '@chomp/core';
+import type { RepresentationGraph } from '@getchomp/core';
 
 export class SQLiteStorage implements ChompStorage {
   private db: Database.Database;

@@ -1,0 +1,19 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "declaration": true,
+    "rootDir": "src",
+    "outDir": "dist",
+    "paths": {
+      "@getchomp/core": ["../core/dist/index.d.ts"],
+      "@getchomp/core/types": ["../core/dist/types/index.d.ts"],
+      "@getchomp/core/layout": ["../core/dist/layout/index.d.ts"],
+      "@getchomp/core/*": ["../core/dist/*.d.ts"],
+      "@getchomp/db": ["../db/dist/index.d.ts"],
+      "@getchomp/mcp": ["../mcp/dist/index.d.ts"]
+    }
+  },
+  "include": ["src/**/*.ts"],
+  "exclude": ["src/**/*.test.ts", "src/**/headlessVisualizerCapture.ts"]
+}

@@ -8,7 +8,7 @@
  * 3. Parent Coverage: Proportion of contracts attached to parent boundaries.
  * 4. Scope Purity: Proportion of entities belonging to user/application scope.
  *
- * @module @chomp/cli/commands/health
+ * @module @getchomp/cli/commands/health
  */
 
 import { existsSync, statSync } from "node:fs";
@@ -21,8 +21,8 @@ import {
   computeStructuralHealthMetrics,
   StructuralNode,
   StructuralEdge,
-} from "@chomp/core";
-import { applyActivePluginProjections } from "@chomp/mcp";
+} from "@getchomp/core";
+import { applyActivePluginProjections } from "@getchomp/mcp";
 import { getGitInfo, resolveRepoName } from "../utils/git.js";
 import {
   loadExcludeWorkspaces,
@@ -71,29 +71,29 @@ export function runHealthCheck(targetPath: string): boolean {
   } = healthMetrics;
   const unprovableCount = callResolutionCounts.unprovableFallbackCount;
 
-  console.log("\n--- Structural Health Metrics ---\n");
+  console.log("\n--- Map Health Metrics ---\n");
 
   const metrics = [
     {
-      Metric: "Connectivity Rate",
+      Metric: "Wired calls",
       Value: `${connectivityRate.toFixed(1)}%`,
       Target: ">80%",
       Status: connectivityRate >= 80 ? "✅ PASS" : "❌ FAIL",
     },
     {
-      Metric: "Entity Type Coverage",
+      Metric: "Node classification",
       Value: `${entityTypeCoverage.toFixed(1)}%`,
       Target: "100%",
       Status: entityTypeCoverage === 100 ? "✅ PASS" : "❌ FAIL",
     },
     {
-      Metric: "Parent Coverage",
+      Metric: "Package & class ownership",
       Value: `${parentCoverage.toFixed(1)}%`,
       Target: "100%",
       Status: parentCoverage === 100 ? "✅ PASS" : "❌ FAIL",
     },
     {
-      Metric: "Scope Purity",
+      Metric: "Scope isolation",
       Value: `${scopePurity.toFixed(1)}%`,
       Target: ">95%",
       Status: scopePurity >= 95 ? "✅ PASS" : "❌ FAIL",
@@ -171,66 +171,66 @@ export function runHealthCheck(targetPath: string): boolean {
   });
 
   const counts = [
-    { Entity: "CALL Relationships", Count: callCount },
-    { Entity: "RENDERS Relationships", Count: rendersCount },
+    { Entity: "Function & method calls", Count: callCount },
+    { Entity: "Component renders", Count: rendersCount },
     ...(shimmedEdgeCount > 0
-      ? [{ Entity: "User-Defined Shims Bridged (L1_SHIMS)", Count: shimmedEdgeCount }]
+      ? [{ Entity: "Bridges active (chomp_local_shims)", Count: shimmedEdgeCount }]
       : []),
-    { Entity: "Unprovable Calls (excluded from gate)", Count: unprovableCount },
+    { Entity: "Dynamic calls (excluded from gate)", Count: unprovableCount },
     {
-      Entity: "Raw CALL-family Resolution (all edges)",
+      Entity: "Raw call resolution (all edges)",
       Count: `${rawConnectivityRate.toFixed(1)}%`,
     },
     {
-      Entity: "Knowable Connectivity Rate (RESOLVED / [RESOLVED + KNOWABLE_GAP])",
+      Entity: "Actionable call coverage",
       Count: `${knowableConnectivityRate.toFixed(1)}%`,
     },
     {
-      Entity: "Call Class: RESOLVED",
+      Entity: "Wired calls",
       Count: callResolutionCounts.resolvedCount,
     },
     {
-      Entity: "Call Class: KNOWABLE_GAP (actionable)",
+      Entity: "? Actionable unresolved calls",
       Count: callResolutionCounts.knowableGapCount,
     },
     {
-      Entity: "Call Class: DYNAMIC_BOUNDARY (Road Ends)",
+      Entity: "Dynamic boundary calls",
       Count: callResolutionCounts.dynamicBoundaryCount,
     },
     {
-      Entity: "Call Class: PLATFORM_PRIMITIVE (builtin)",
+      Entity: "Built-in / platform calls",
       Count: callResolutionCounts.platformPrimitiveCount,
     },
     {
-      Entity: "Orphan Contracts (Should Connect / Unlinked Import)",
+      Entity: "Uncalled exports (unlinked import)",
       Count: unlinkedImportedOrphans.length,
     },
     {
-      Entity: "Orphan Contracts (Imported, Never Invoked)",
+      Entity: "Uncalled exports (imported, never called)",
       Count: importedNeverInvokedOrphans.length,
     },
     {
-      Entity: "Orphan Contracts (Unreferenced Exports)",
+      Entity: "Uncalled exports (unreferenced)",
       Count: unreferencedExportOrphans.length,
     },
     {
-      Entity: "Dark Files (0 contracts / 0 init edges)",
+      Entity: "Unmapped files (0 extracted nodes)",
       Count: coverage.darkFiles.length,
     },
     {
-      Entity: "BOUNDARIES",
+      Entity: "Packages & boundaries",
       Count: graph.nodes.filter((n) => n.type === "BOUNDARY").length,
     },
     {
-      Entity: "CONTRACTS",
+      Entity: "Callable nodes",
       Count: graph.nodes.filter((n) => n.type === "CONTRACT").length,
     },
-    { Entity: "RELATIONSHIPS", Count: graph.edges.length },
+    { Entity: "Connections", Count: graph.edges.length },
     {
-      Entity: "OPEN CONNECTORS",
+      Entity: "External calls",
       Count: graph.nodes.filter((n) => n.type === "OPEN_CONNECTOR").length,
     },
-    { Entity: "TOTAL ENTITIES", Count: allEntities.length },
+    { Entity: "Total mapped items", Count: allEntities.length },
   ];
 
   console.table(counts);
@@ -247,7 +247,7 @@ export function runHealthCheck(targetPath: string): boolean {
     unlinkedImportedOrphans.length > 0 ||
     importedNeverInvokedOrphans.length > 0
   ) {
-    console.log("\n--- Unresolved Connections & Orphan Diagnostics ---\n");
+    console.log("\n--- Unresolved Connections & Uncalled Diagnostics ---\n");
     const diagRows: Array<{
       Kind: string;
       Entity: string;
@@ -257,7 +257,9 @@ export function runHealthCheck(targetPath: string): boolean {
     }> = [];
 
     for (const edge of unresolvedImportEdges.slice(0, 15)) {
-      const ev = Array.isArray(edge.evidence) ? edge.evidence[0] : edge.evidence;
+      const ev = Array.isArray(edge.evidence)
+        ? edge.evidence.find((item) => item?.evidenceRole === "syntax-call") ?? edge.evidence[0]
+        : edge.evidence;
       diagRows.push({
         Kind: `Unresolved ${edge.entityType}`,
         Entity: edge.name,

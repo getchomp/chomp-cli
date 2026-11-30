@@ -11,16 +11,54 @@
  *   - Owned CLI summary formatter (`formatCliSummary`)
  */
 
-import { existsSync } from "node:fs";
-import { basename } from "node:path";
+import { execSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { basename, resolve } from "node:path";
+import { CORE_EXTRACTOR_VERSION, analyzeTarget, type RepresentationGraph } from "@getchomp/core";
 import { z } from "zod";
 import {
   auditDesignSystem,
   createDesignSystemPlugin,
   diffDesignSystem,
+  formatCompactDesignSystemAudit,
   type DesignSystemAnalysisReport,
 } from "../../designSystemPlugin.js";
 import { defineChompPlugin } from "../../pluginRunner.js";
+
+function resolveLiveGraphIfDirty(
+  repoPath: string,
+  dbPath: string,
+): RepresentationGraph | undefined {
+  let needsLive = !existsSync(dbPath);
+  if (!needsLive) {
+    try {
+      const status = execSync("git status --porcelain", {
+        cwd: repoPath,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      needsLive = status.trim().length > 0;
+    } catch {
+      needsLive = false;
+    }
+  }
+  if (!needsLive) return undefined;
+
+  let excludeWorkspaces = ["fixtures/cloned-repos", "fixtures/test-repos", "fixtures/research"];
+  const cfgPath = resolve(repoPath, "chomp.config.json");
+  if (existsSync(cfgPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(cfgPath, "utf8")) as Record<string, unknown>;
+      const ex = parsed.excludeWorkspaces ?? parsed.exclude_workspaces;
+      if (Array.isArray(ex)) {
+        excludeWorkspaces = ex.map(String);
+      }
+    } catch {
+      // keep default exclusions on malformed config
+    }
+  }
+  return analyzeTarget(repoPath, CORE_EXTRACTOR_VERSION, undefined, excludeWorkspaces);
+}
 
 const baseDesignSystemPlugin = createDesignSystemPlugin();
 
@@ -31,16 +69,14 @@ export const designSystemPluginModule = defineChompPlugin({
     {
       key: "autoPinCleanBaseline",
       label: "Auto-pin clean baseline",
-      description:
-        "Create .chomp/plugins/design-system/baseline.json automatically on first audit when the frontend working tree is clean.",
+      description: "Save a baseline on first audit when the working tree is clean.",
       kind: "boolean",
       defaultValue: true,
     },
     {
       key: "maxDiagnosticsPerList",
-      label: "Default diagnostic limit",
-      description:
-        "Maximum items returned per diagnostic list in chomp_audit_design_system when limit is omitted.",
+      label: "Diagnostic limit",
+      description: "Max items returned per list in chomp_audit_design_system.",
       kind: "number",
       defaultValue: 25,
       min: 5,
@@ -116,18 +152,18 @@ export const designSystemPluginModule = defineChompPlugin({
     {
       name: "chomp_audit_design_system",
       description:
-        "QUERY BEFORE WRITE — DESIGN SYSTEM & FRONTEND AGENT HARNESS ([PAT-MCP-08], [PAT-MCP-09], [PAT-DB-05], [PAT-VIS-21]): Call this tool BEFORE authoring or refactoring frontend CSS, Tailwind, or React/TSX components. Deterministically extracts and returns: (1) the repository's CSS custom property token catalog across primitive, semantic, and component tiers (:root, [data-theme], @theme), (2) the 7-step atomic component consolidation benchmark (<Switch>, <Drawer>, <DiffBadge>, <Banner>, <Button>, <KeyValueList>, <Tooltip>), (3) undefined var(--*) leaks, duplicate/forked token declarations, unused tokens, and computed WCAG 2.1 contrast ratios across Dark and Light themes, and (4) per-component styling convention mix, arbitrary Tailwind bracket values, primitive scale skips, and PixiJS canvas literal provenance (makeSlotRecorder). Refreshes EXTRACTED L1_DESIGN_SYSTEM display overlays in .chomp/graph.db; the diff baseline (.chomp/plugins/design-system/baseline.json) is created if absent and clean, and replaced only with set_baseline.",
+        "QUERY BEFORE WRITE — DESIGN SYSTEM & FRONTEND AGENT HARNESS: Call this tool BEFORE authoring or refactoring frontend CSS, Tailwind, or React/TSX components. Deterministically extracts and returns: (1) the repository's CSS custom property token catalog across primitive, semantic, and component tiers (:root, [data-theme], @theme), (2) atomic component consolidation targets (<Switch>, <Drawer>, <Badge>, <Banner>, <Button>, <KeyValueList>, <Tooltip>), (3) undefined var(--*) leaks, duplicate/forked token declarations, unused tokens, and computed WCAG 2.1 contrast ratios across Dark and Light themes, and (4) per-component styling convention mix, arbitrary Tailwind bracket values, primitive scale skips, and canvas styling slot provenance. Refreshes EXTRACTED L1_DESIGN_SYSTEM display overlays in .chomp/graph.db; the diff baseline (.chomp/plugins/design-system/baseline.json) is created if absent and clean, and replaced only with set_baseline.",
       inputSchema: {
         packageName: z
           .string()
           .optional()
-          .describe("Optional filter by frontend package name (e.g., 'web', '@chomp/web')"),
+          .describe("Optional filter by frontend package name (e.g., 'web', '@acme/web')"),
         package_name: z.string().optional().describe("Alias for packageName (snake_case)"),
         search_term: z
           .string()
           .optional()
           .describe(
-            "Optional case-insensitive filter on component name, file path, or atomic primitive candidate (e.g., 'Drawer', 'Switch', 'RulesSettingsDrawer')"
+            "Optional case-insensitive filter on component name, file path, or atomic primitive candidate (e.g., 'Button', 'Dialog', 'Badge')"
           ),
         searchTerm: z.string().optional().describe("Alias for search_term (camelCase)"),
         limit: z
@@ -155,6 +191,12 @@ export const designSystemPluginModule = defineChompPlugin({
             "When true, updates .chomp/current_view.json with L1_DESIGN_SYSTEM Spotlight highlights. Leave false (default) during coding tasks; pass true only when answering user questions or visual walkthrough requests."
           ),
         createView: z.boolean().optional().describe("Alias for create_view (camelCase)"),
+        verbose: z
+          .boolean()
+          .optional()
+          .describe(
+            "When true, returns the full raw tokenRegistry, routeComposition, atomicHierarchy, and per-component AST profiles instead of the compact orientation summary (default: false)."
+          ),
       },
       handler: async (args, ctx) => {
         const persistOverlays =
@@ -163,16 +205,19 @@ export const designSystemPluginModule = defineChompPlugin({
           typeof ctx.settings.maxDiagnosticsPerList === "number"
             ? ctx.settings.maxDiagnosticsPerList
             : 25;
+        const liveGraph = resolveLiveGraphIfDirty(ctx.repoPath, ctx.dbPath);
         const report = await auditDesignSystem({
           repoPath: ctx.repoPath,
           repoId: ctx.repoId,
           repoName: ctx.repoName,
           dbPath: ctx.dbPath,
+          ...(liveGraph ? { graph: liveGraph } : {}),
           packageName: args.packageName ?? args.package_name,
           searchTerm: args.search_term ?? args.searchTerm,
           limit: args.limit ?? defaultLimit,
           persistOverlays,
           setBaseline: args.set_baseline ?? args.setBaseline,
+          autoPinCleanBaseline: ctx.settings.autoPinCleanBaseline !== false,
         });
         if (persistOverlays) {
           ctx.invalidateCache();
@@ -211,18 +256,21 @@ export const designSystemPluginModule = defineChompPlugin({
           });
         }
 
-        return report;
+        return formatCompactDesignSystemAudit(report, {
+          verbose: Boolean(args.verbose),
+          hasSearchTerm: Boolean(args.search_term ?? args.searchTerm),
+        });
       },
     },
     {
       name: "chomp_diff_design_system",
       description:
-        "VERIFY AFTER WRITE — CLOSED-LOOP FRONTEND DESIGN DIFF GATE ([PAT-MCP-02], [PAT-MCP-08], [PAT-MCP-09], [PAT-DB-05]): Call this tool AFTER modifying CSS or React/TSX components to compare your dirty working tree against the pinned baseline snapshot (default .chomp/plugins/design-system/baseline.json; created by chomp_audit_design_system, never moved by a re-audit). Flags newly introduced undefined var(--*) tokens, arbitrary Tailwind values, primitive skips, hardcoded color/length literals, prop-literal violations, raw elements bypassing shared atoms, composability issues, and WCAG 2.1 contrast regressions.",
+        "VERIFY AFTER WRITE — CLOSED-LOOP FRONTEND DESIGN DIFF GATE: Call this tool AFTER modifying CSS or React/TSX components to compare your dirty working tree against the pinned baseline snapshot (default .chomp/plugins/design-system/baseline.json; created by chomp_audit_design_system, never moved by a re-audit). Flags newly introduced undefined var(--*) tokens, arbitrary Tailwind values, primitive skips, hardcoded color/length literals, prop-literal violations, raw elements bypassing shared atoms, composability issues, and WCAG 2.1 contrast regressions.",
       inputSchema: {
         package_name: z
           .string()
           .optional()
-          .describe("Optional frontend package to focus the Active View on."),
+          .describe("Optional frontend package to focus the Spotlight view on."),
         packageName: z.string().optional().describe("Alias for package_name (camelCase)"),
         create_view: z
           .boolean()
@@ -233,11 +281,13 @@ export const designSystemPluginModule = defineChompPlugin({
         createView: z.boolean().optional().describe("Alias for create_view (camelCase)"),
       },
       handler: async (args, ctx) => {
+        const liveGraph = resolveLiveGraphIfDirty(ctx.repoPath, ctx.dbPath);
         const diffResult = await diffDesignSystem({
           repoPath: ctx.repoPath,
           repoId: ctx.repoId,
           repoName: ctx.repoName,
           dbPath: ctx.dbPath,
+          ...(liveGraph ? { graph: liveGraph } : {}),
         });
 
         if ((args.create_view ?? args.createView) && diffResult.componentDeltas.length > 0) {

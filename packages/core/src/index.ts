@@ -23,6 +23,7 @@ export * from './diagnostics/frameworkCoverage.js';
 export * from './diagnostics/unresolvedClassifier.js';
 export * from './diagnostics/scoutSanity.js';
 export * from './shims/applyShimOverlays.js';
+export * from './layout/index.js';
 export {
   CONVENTION_SETS,
   describeConventionSchema,

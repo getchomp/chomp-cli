@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.chomp/
+.turbo/
+*.tsbuildinfo
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+.DS_Store
