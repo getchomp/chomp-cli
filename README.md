@@ -42,6 +42,8 @@ Chomp extracts what static code can prove and organizes it cleanly into everyday
 - **`? N unresolved` (Incomplete Truth):** Calls too dynamic or custom for static analysis to prove. Chomp marks them honestly instead of guessing—and lets you wire them cleanly via **Bridges**.
 - **Guided Flows & `Hide inactive nodes`:** Curated, branch-aware step-by-step tours (`.chomp/stories.json`, git-ignored by default, or opt-in committed `chomp.stories.json` via `chomp_manage_stories`) with an isolated focus mode and shareable `?flow=` links for 60-second PR and system walkthroughs.
 
+<img width="1458" height="698" alt="Screenshot 2026-12-02 at 12 47 25 PM" src="https://github.com/user-attachments/assets/5762b9ec-8544-4131-924a-d04b5f37a4e8" />
+
 ---
 
 ## AI Coding Agent Integration (MCP)
