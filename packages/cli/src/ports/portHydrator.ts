@@ -887,7 +887,7 @@ export async function hydrateRepositoryPortValves(
             }
           }
         }
-        if (!bestOwner) continue;
+        if (!bestOwner || bestOwner.contract.metadata?.planned === true) continue;
 
         let kind: PortDiagnostic['kind'] | null = null;
         if (

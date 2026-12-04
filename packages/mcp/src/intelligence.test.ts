@@ -22,6 +22,7 @@ import {
   withMcpToolErrorBoundary,
   withStorage,
 } from "./index.js";
+import { getConventionsReference } from "./conventionsReference.js";
 
 function createSampleGraph(): RepresentationGraph {
   return {
@@ -1052,5 +1053,233 @@ describe("@getchomp/mcp Architectural Intelligence Engine", () => {
     assert.equal(packageMatchesFilter("", "packages/core/src/index.ts", "core"), true);
     assert.equal(packageMatchesFilter("", "apps/web/src/styleguide/adapterSandbox.ts", "db"), false);
     assert.equal(packageMatchesFilter("@acme/core", undefined, "@other/core"), false);
+  });
+
+  it("detects UNMODELED_FRAMEWORK, UNSPLIT_MULTI_RUNTIME, and INIT_BLOCK_GRAVITY_WELL on collapsed multi-runtime graphs and clears them on expo-supabase", () => {
+    const collapsedNodes: RepresentationGraph["nodes"] = [
+      {
+        id: "du-mono",
+        name: "Deployment Unit: viva-mono",
+        type: "BOUNDARY",
+        entityType: "DEPLOYMENT_UNIT",
+        patternId: "boundary.deployment-unit",
+        scope: "USER",
+        evidence: { filePath: "package.json" },
+        metadata: {
+          analyzedFiles: [
+            "frontend/App/app/events.tsx",
+            "frontend/App/services/api.ts",
+            "supabase/functions/fn-a/index.ts",
+            "supabase/functions/fn-b/index.ts",
+          ],
+        },
+      },
+      {
+        id: "init-mono",
+        name: "Init: viva-mono",
+        type: "BOUNDARY",
+        entityType: "INIT_BLOCK",
+        patternId: "boundary.init-block",
+        parentBoundaryId: "du-mono",
+        scope: "USER",
+        evidence: { filePath: "supabase/functions/fn-a/index.ts", lineNumber: 1 },
+      },
+      {
+        id: "pkg-nuxt",
+        name: "Package: nuxt",
+        type: "OPEN_CONNECTOR",
+        entityType: "EXTERNAL_PACKAGE",
+        patternId: "boundary.external-import",
+        scope: "USER",
+        evidence: { filePath: "frontend/App/services/api.ts", lineNumber: 1 },
+      },
+      {
+        id: "db-call",
+        name: "DB Call: supabase.from",
+        type: "OPEN_CONNECTOR",
+        entityType: "DB_QUERY",
+        patternId: "open-connector.db-call",
+        scope: "USER",
+        evidence: { filePath: "supabase/functions/fn-a/index.ts", lineNumber: 10 },
+      },
+    ];
+
+    const collapsedEdges: RepresentationGraph["edges"] = [];
+    for (let i = 0; i < 30; i++) {
+      const fnIdx = (i % 6) + 1;
+      collapsedEdges.push({
+        id: `init-edge-${i}`,
+        name: "Call: DB Call: supabase.from",
+        type: "RELATIONSHIP",
+        entityType: "CALL",
+        patternId: "generic.relationship",
+        sourceId: "init-mono",
+        targetId: "db-call",
+        status: "DETERMINISTIC",
+        confidence: "HIGH",
+        scope: "USER",
+        evidence: {
+          filePath: `supabase/functions/fn-${fnIdx}/index.ts`,
+          lineNumber: 10 + i,
+        },
+      });
+    }
+
+    const collapsedGraph: RepresentationGraph = {
+      extractorVersion: "0.2.46",
+      analyzedAt: "2026-12-03T00:00:00.000Z",
+      nodes: collapsedNodes,
+      edges: collapsedEdges,
+    };
+
+    const health = auditGraphHealth(collapsedGraph);
+    const kinds = health.modelWarnings.map((w) => w.kind);
+    assert.ok(kinds.includes("UNMODELED_FRAMEWORK"), "Must flag UNMODELED_FRAMEWORK");
+    assert.ok(kinds.includes("UNSPLIT_MULTI_RUNTIME"), "Must flag UNSPLIT_MULTI_RUNTIME");
+    assert.ok(kinds.includes("INIT_BLOCK_GRAVITY_WELL"), "Must flag INIT_BLOCK_GRAVITY_WELL");
+
+    const gravity = health.modelWarnings.find((w) => w.kind === "INIT_BLOCK_GRAVITY_WELL")!;
+    assert.equal(gravity.edgeCount, 30);
+    assert.equal(gravity.fileCount, 6);
+
+    const boundaries = checkGraphBoundaries(collapsedGraph);
+    assert.ok(
+      boundaries.boundaryViolations.some((v) => v.ruleId === "UNSPLIT_MULTI_RUNTIME")
+    );
+    assert.ok(
+      boundaries.boundaryViolations.some((v) => v.ruleId === "INIT_BLOCK_GRAVITY_WELL")
+    );
+
+    // Verify clean modelWarnings === 0 and installed convention detection on committed expo-supabase fixture
+    const expoSupabaseDir = resolve(
+      import.meta.dirname,
+      "../../../fixtures/test-repos/expo-supabase"
+    );
+    const modeledGraph = analyzeTarget(expoSupabaseDir, "0.2.46");
+    const modeledHealth = auditGraphHealth(modeledGraph, { repoPath: expoSupabaseDir });
+    assert.deepEqual(modeledHealth.modelWarnings, []);
+
+    const convReport = getConventionsReference({ repoPath: expoSupabaseDir });
+    const installedFw = convReport.builtInConventions
+      .filter((c) => c.installedInRepo)
+      .map((c) => c.framework);
+    assert.ok(installedFw.includes("expo"));
+    assert.ok(installedFw.includes("supabase"));
+  });
+
+  it("excludes EXTERNAL_PACKAGE setup calls, LOW-confidence builtins, and scripts/ utilities from INIT_BLOCK_GRAVITY_WELL ([PAT-VIS-15] & [PAT-VIS-39])", () => {
+    const setupNodes: RepresentationGraph["nodes"] = [
+      {
+        id: "du-mobile",
+        name: "Deployment Unit: mobileapp",
+        type: "BOUNDARY",
+        entityType: "DEPLOYMENT_UNIT",
+        patternId: "boundary.deployment-unit",
+        scope: "USER",
+        evidence: { filePath: "apps/mobile" },
+      },
+      {
+        id: "init-mobile",
+        name: "Init: mobileapp",
+        type: "BOUNDARY",
+        entityType: "INIT_BLOCK",
+        patternId: "boundary.init-block",
+        parentBoundaryId: "du-mobile",
+        scope: "USER",
+        evidence: { filePath: "apps/mobile/app/_layout.tsx", lineNumber: 1 },
+      },
+      {
+        id: "pkg-rn",
+        name: "Package: react-native",
+        type: "OPEN_CONNECTOR",
+        entityType: "EXTERNAL_PACKAGE",
+        patternId: "open-connector.external-package",
+        scope: "USER",
+        evidence: { filePath: "apps/mobile/app/index.tsx", lineNumber: 1 },
+      },
+      {
+        id: "fs-write",
+        name: "FS Write: fs.promises.writeFile",
+        type: "OPEN_CONNECTOR",
+        entityType: "FS_MUTATION",
+        patternId: "open-connector.fs-mutation",
+        scope: "USER",
+        evidence: { filePath: "apps/mobile/scripts/reset-project.js", lineNumber: 40 },
+      },
+    ];
+
+    const setupEdges: RepresentationGraph["edges"] = [];
+    // 30 StyleSheet.create() calls across 30 screen/component files -> EXTERNAL_PACKAGE (must not count)
+    for (let i = 0; i < 30; i++) {
+      const fp = `apps/mobile/components/Card${i}.tsx`;
+      setupNodes.push({
+        id: `comp-${i}`,
+        name: `React Component: Card${i}`,
+        type: "CONTRACT",
+        entityType: "REACT_COMPONENT",
+        patternId: "contract.react-component",
+        parentBoundaryId: "du-mobile",
+        scope: "USER",
+        evidence: { filePath: fp, lineNumber: 5 },
+      });
+      setupEdges.push({
+        id: `style-edge-${i}`,
+        name: "Call: StyleSheet.create()",
+        type: "RELATIONSHIP",
+        entityType: "CALL",
+        patternId: "relationship.inferred-method-call",
+        sourceId: "init-mobile",
+        targetId: "pkg-rn",
+        status: "INFERRED",
+        confidence: "MEDIUM",
+        scope: "USER",
+        evidence: { filePath: fp, lineNumber: 45, evidenceRole: "syntax-call" },
+      });
+    }
+    // 10 LOW-confidence JS built-ins across 10 util files (must not count)
+    for (let i = 0; i < 10; i++) {
+      setupEdges.push({
+        id: `builtin-edge-${i}`,
+        name: "Call: Date.getFullYear()",
+        type: "RELATIONSHIP",
+        entityType: "CALL",
+        patternId: "relationship.invoke-returned-function",
+        sourceId: "init-mobile",
+        status: "INFERRED",
+        confidence: "LOW",
+        scope: "USER",
+        evidence: { filePath: `apps/mobile/utils/date${i}.ts`, lineNumber: 3, evidenceRole: "syntax-call" },
+      });
+    }
+    // 6 FS_MUTATION calls inside standalone dev scripts/ directory (must not count)
+    for (let i = 0; i < 6; i++) {
+      setupEdges.push({
+        id: `script-fs-${i}`,
+        name: "Call: FS Write: fs.promises.writeFile",
+        type: "RELATIONSHIP",
+        entityType: "CALL",
+        patternId: "generic.relationship",
+        sourceId: "init-mobile",
+        targetId: "fs-write",
+        status: "DETERMINISTIC",
+        confidence: "HIGH",
+        scope: "USER",
+        evidence: { filePath: `apps/mobile/scripts/tool-${i}.js`, lineNumber: 20 },
+      });
+    }
+
+    const setupGraph: RepresentationGraph = {
+      extractorVersion: "0.2.50",
+      analyzedAt: "2026-12-03T00:00:00.000Z",
+      nodes: setupNodes,
+      edges: setupEdges,
+    };
+
+    const health = auditGraphHealth(setupGraph, { packageName: "mobileapp" });
+    assert.deepEqual(
+      health.modelWarnings.filter((w) => w.kind === "INIT_BLOCK_GRAVITY_WELL"),
+      [],
+      "EXTERNAL_PACKAGE setup calls, LOW-confidence JS built-ins, and scripts/ CLI utilities must not trigger false INIT_BLOCK_GRAVITY_WELL"
+    );
   });
 });

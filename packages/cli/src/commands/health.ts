@@ -143,6 +143,7 @@ export function runHealthCheck(targetPath: string): boolean {
     (n) =>
       n.type === "CONTRACT" &&
       (n.scope ?? "USER") === "USER" &&
+      !Boolean(n.metadata?.planned) &&
       !nonExecutableEntityTypes.has(n.entityType) &&
       !ingressEntityTypes.has(n.entityType) &&
       !incomingTargetIds.has(n.id),

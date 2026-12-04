@@ -16,6 +16,13 @@ import { visitContract } from './visitors/contractVisitor.js';
 import { visitRelationship, createUserEdgeTargetResolvers } from './visitors/relationshipVisitor.js';
 import { visitOpenConnector, stitchIntraRepoHttpCalls } from './visitors/openConnectorVisitor.js';
 import { extractDirectiveRuntime } from './visitors/directiveVisitor.js';
+import {
+  extractPlannedMarkerMetadata,
+  extractSpecMarkerPath,
+  readLightweightGitHeadBranch,
+  type PlannedMarkerMetadata,
+} from './visitors/plannedCommentVisitor.js';
+import { isPlanBranchName } from '../layout/planBranch.js';
 import { createInitBlock, findScopeOwnerId, isFunctionLikeNode, ownershipAnchors, propagateLocalHelperOwners, SCOPE_SOURCE_PLACEHOLDER } from './visitors/initBlockVisitor.js';
 import { clearTargetResolverCache, getCachedSourceFile, packageConnectorId } from './visitors/targetResolver.js';
 import { clearPathResolverCache } from './pathResolver.js';
@@ -54,12 +61,15 @@ import {
   attachDecomposedBoundaries,
   buildWorkspaceRegistry,
   getDecomposedBoundaryPlan,
+  hasSupabaseFunctionsRuntime,
   loadUserBoundaryRules,
   parseUserBoundaryRules,
+  readWorkspacePackageManifestMeta,
   resolveBoundaryForFile,
   type DecomposedBoundaryPlan,
   type DecomposedBoundaryRule,
   type ResolvedFileBoundary,
+  type WorkspacePackageManifestMeta,
   type WorkspaceRegistry,
 } from './workspaceResolver.js';
 import {
@@ -86,13 +96,19 @@ export {
   resolveLogicalBoundaryScope,
   attachDecomposedBoundaries,
   buildWorkspaceRegistry,
+  extractPlannedMarkerMetadata,
+  readLightweightGitHeadBranch,
   getDecomposedBoundaryPlan,
+  hasSupabaseFunctionsRuntime,
   loadUserBoundaryRules,
   parseUserBoundaryRules,
+  readWorkspacePackageManifestMeta,
   resolveBoundaryForFile,
   type DecomposedBoundaryPlan,
   type DecomposedBoundaryRule,
+  type PlannedMarkerMetadata,
   type ResolvedFileBoundary,
+  type WorkspacePackageManifestMeta,
   type WorkspaceRegistry,
   isStaticAssetPath,
   STATIC_ASSET_EXTENSIONS,
@@ -420,11 +436,25 @@ function isPureBarrelOrEmptyFile(sourceFile: ts.SourceFile): boolean {
  * @param targetPath  Path to a file or directory to analyze.
  * @returns A RepresentationGraph with all four primitive arrays populated.
  */
+export interface AnalyzeTargetOptions {
+  /**
+   * Optional git branch or ref name used to scope `planned` blueprint metadata.
+   * When omitted on a git repository root, `.git/HEAD` is inspected automatically.
+   */
+  branchName?: string;
+  /**
+   * Internal escape hatch for commit-SHA archive caches and graduation scanners
+   * that inspect raw `@chomp-planned` markers before projecting per-branch state.
+   */
+  allowPlannedOnAnyBranch?: boolean;
+}
+
 export function analyzeTarget(
   targetPath: string,
   extractorVersion: string = CORE_EXTRACTOR_VERSION,
   commitSha?: string,
-  excludeWorkspaces: string[] = []
+  excludeWorkspaces: string[] = [],
+  options?: AnalyzeTargetOptions
 ): RepresentationGraph {
   clearPathResolverCache();
   clearTargetResolverCache();
@@ -434,6 +464,16 @@ export function analyzeTarget(
   const repoRoot = path.resolve(targetPath);
   const isTargetFile = fs.statSync(repoRoot).isFile();
   const actualRepoRoot = isTargetFile ? path.dirname(repoRoot) : repoRoot;
+  const detectedBranchName =
+    options?.branchName !== undefined
+      ? options.branchName
+      : !isTargetFile
+        ? readLightweightGitHeadBranch(actualRepoRoot)
+        : undefined;
+  const allowPlannedState =
+    options?.allowPlannedOnAnyBranch === true ||
+    detectedBranchName === undefined ||
+    isPlanBranchName(detectedBranchName);
 
   // 1. Build Workspace Registry — then apply exclusions (by package name, short name, or relative path)
   const rawRegistry = buildWorkspaceRegistry(actualRepoRoot);
@@ -493,13 +533,31 @@ export function analyzeTarget(
     });
   }
 
-  // 2. Deployment units are emitted lazily — one per workspace package / sub-boundary, or one for the root.
+  // 2. Deployment units — eagerly emit registered USER-scope workspace packages (including 0-file
+  //    greenfield scaffolds), plus lazily emit root/decomposed deployment units as files are walked.
   const deploymentUnits = new Map<string, DeploymentUnitRef>();
-  const ensureDeploymentUnit = (label: string, evidencePath: string): DeploymentUnitRef => {
+  const ensureDeploymentUnit = (
+    label: string,
+    evidencePath: string,
+    explicitPkgDir?: string
+  ): DeploymentUnitRef => {
     let du = deploymentUnits.get(label);
     if (!du) {
       du = { id: stableEntityId(`deployment-unit:${label}`, 'BOUNDARY', `Deployment Unit: ${label}`), label };
       deploymentUnits.set(label, du);
+      const manifestDir =
+        explicitPkgDir ??
+        workspaceRegistry[label] ??
+        (evidencePath === '.' ? actualRepoRoot : path.resolve(actualRepoRoot, evidencePath));
+      const rawManifestMeta = !decomposedPlan
+        ? readWorkspacePackageManifestMeta(manifestDir, workspaceRegistry, label)
+        : {};
+      const manifestMeta = allowPlannedState
+        ? rawManifestMeta
+        : (() => {
+            const { planned: _p, planSummary: _s, ...restMeta } = rawManifestMeta;
+            return restMeta;
+          })();
       nodes.push({
         id: du.id,
         name: `Deployment Unit: ${label}`,
@@ -508,10 +566,39 @@ export function analyzeTarget(
         patternId: 'boundary.deployment-unit',
         scope: 'USER',
         evidence: { filePath: evidencePath },
+        ...(Object.keys(manifestMeta).length > 0 ? { metadata: { ...manifestMeta } } : {}),
       });
     }
     return du;
   };
+
+  if (!isTargetFile && !decomposedPlan) {
+    const wsEntries = Object.entries(workspaceRegistry).sort((a, b) => a[0].localeCompare(b[0]));
+    if (wsEntries.length > 0) {
+      for (const [pkgName, pkgPath] of wsEntries) {
+        const absPkgPath = path.resolve(pkgPath);
+        const relPkgDir = path.relative(actualRepoRoot, absPkgPath).replace(/\\/g, '/') || '.';
+        if (relPkgDir !== '.' && detectScope(relPkgDir) !== 'USER') {
+          continue;
+        }
+        ensureDeploymentUnit(pkgName, relPkgDir, absPkgPath);
+      }
+    } else if (files.length === 0) {
+      const rootPkgJson = path.join(actualRepoRoot, 'package.json');
+      if (fs.existsSync(rootPkgJson)) {
+        let singlePkgLabel = path.basename(actualRepoRoot);
+        try {
+          const parsed = JSON.parse(fs.readFileSync(rootPkgJson, 'utf8'));
+          if (parsed && typeof parsed.name === 'string' && parsed.name.trim()) {
+            singlePkgLabel = parsed.name.trim();
+          }
+        } catch {
+          // Ignore malformed package.json
+        }
+        ensureDeploymentUnit(singlePkgLabel, '.', actualRepoRoot);
+      }
+    }
+  }
 
   /** Creates (once per deployment unit) the INIT_BLOCK that owns module-evaluation-time execution. */
   const ensureInitBlock = (du: DeploymentUnitRef, triggerEvidence: EvidenceRecord | EvidenceRecord[], scope: StructuralNode['scope']): string => {
@@ -747,6 +834,9 @@ export function analyzeTarget(
     const directInitOwnerNodes = new Set<ts.Node>();
     const expressRouteOwnerNodes = new Set<ts.Node>();
     const directContractAstNodes = new Set<ts.Node>();
+    const plannedBoundaryIds = new Set<string>();
+    const planSummaryByBoundaryId = new Map<string, string>();
+    const planSpecPathByBoundaryId = new Map<string, string>();
     const addMultiOwners = (anchor: ts.Node, ids: readonly string[]): void => {
       for (const owned of ownershipAnchors(anchor)) {
         directContractAstNodes.add(owned);
@@ -820,6 +910,10 @@ export function analyzeTarget(
     function visit(node: ts.Node) {
       const logicalScope = formatLogicalBoundaryScope(unit.label, findEnclosingNamespaceScope(node));
 
+      const rawPlannedMeta = extractPlannedMarkerMetadata(node, sourceFile);
+      const nodePlannedMeta = allowPlannedState ? rawPlannedMeta : null;
+      const nodeSpecPath =
+        rawPlannedMeta?.planSpecPath ?? extractSpecMarkerPath(node, sourceFile);
       const boundaryResult = visitBoundary(node, sourceFile, getEvidence, () => '');
       const boundaryEntities = Array.isArray(boundaryResult) ? boundaryResult : (boundaryResult ? [boundaryResult] : []);
       for (const boundaryEntity of boundaryEntities) {
@@ -829,6 +923,22 @@ export function analyzeTarget(
             : stableEntityId(logicalScope, boundaryEntity.type, boundaryEntity.name);
         boundaryEntity.parentBoundaryId = unit.id;
         boundaryEntity.scope = scope;
+        if (nodePlannedMeta) {
+          boundaryEntity.metadata = { ...boundaryEntity.metadata, ...nodePlannedMeta };
+          plannedBoundaryIds.add(boundaryEntity.id);
+          if (nodePlannedMeta.planSummary) {
+            planSummaryByBoundaryId.set(boundaryEntity.id, nodePlannedMeta.planSummary);
+          }
+          if (nodePlannedMeta.planSpecPath) {
+            planSpecPathByBoundaryId.set(boundaryEntity.id, nodePlannedMeta.planSpecPath);
+          }
+        } else if (nodeSpecPath) {
+          boundaryEntity.metadata = {
+            ...boundaryEntity.metadata,
+            planSpecPath: nodeSpecPath,
+          };
+          planSpecPathByBoundaryId.set(boundaryEntity.id, nodeSpecPath);
+        }
         nodes.push(boundaryEntity as StructuralNode);
       }
       if (boundaryEntities.length === 1) registerOwner(node, boundaryEntities[0].id);
@@ -899,6 +1009,46 @@ export function analyzeTarget(
             contractEntity.patternId === 'contract.public-method'
               ? ownerByNode.get(node.parent) ?? unit.id
               : enclosingClassOwnerId ?? unit.id;
+          if (nodePlannedMeta) {
+            const inheritedSpec =
+              nodePlannedMeta.planSpecPath ??
+              (contractEntity.parentBoundaryId
+                ? planSpecPathByBoundaryId.get(contractEntity.parentBoundaryId)
+                : undefined);
+            contractEntity.metadata = {
+              ...contractEntity.metadata,
+              ...nodePlannedMeta,
+              ...(inheritedSpec ? { planSpecPath: inheritedSpec } : {}),
+            };
+          } else if (
+            contractEntity.parentBoundaryId &&
+            plannedBoundaryIds.has(contractEntity.parentBoundaryId)
+          ) {
+            const parentPlanSummary = planSummaryByBoundaryId.get(
+              contractEntity.parentBoundaryId
+            );
+            const parentSpecPath =
+              nodeSpecPath ??
+              planSpecPathByBoundaryId.get(contractEntity.parentBoundaryId);
+            contractEntity.metadata = {
+              ...contractEntity.metadata,
+              planned: true,
+              ...(parentPlanSummary ? { planSummary: parentPlanSummary } : {}),
+              ...(parentSpecPath ? { planSpecPath: parentSpecPath } : {}),
+            };
+          } else if (
+            nodeSpecPath ||
+            (contractEntity.parentBoundaryId &&
+              planSpecPathByBoundaryId.get(contractEntity.parentBoundaryId))
+          ) {
+            const resolvedSpec =
+              nodeSpecPath ??
+              planSpecPathByBoundaryId.get(contractEntity.parentBoundaryId!);
+            contractEntity.metadata = {
+              ...contractEntity.metadata,
+              ...(resolvedSpec ? { planSpecPath: resolvedSpec } : {}),
+            };
+          }
           recordContractAst(contractEntity.id, sourceFile, node);
           nodes.push(contractEntity as StructuralNode);
         }
@@ -1852,6 +2002,7 @@ export function analyzeTarget(
     extractorVersion,
     analyzedAt: new Date().toISOString(),
     commitSha,
+    ...(detectedBranchName ? { branchName: detectedBranchName } : {}),
     nodes,
     edges,
     analyzedFiles: [...analyzedFiles].sort(),

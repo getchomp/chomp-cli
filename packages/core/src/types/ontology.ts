@@ -164,9 +164,9 @@ export interface ContractPortValves {
 
 /**
  * Deployment-topology annotation attached to a node's `metadata.runtime`.
- * Replaces framework-directive CONTRACT nodes (e.g. 'use client' / 'use server').
+ * Replaces framework-directive CONTRACT nodes (e.g. 'use client' / 'use server') and marks non-Node runtimes ('deno').
  */
-export type RuntimeContext = 'client' | 'server';
+export type RuntimeContext = 'client' | 'server' | 'deno';
 
 /**
  * Well-known keys of `StructuralNode.metadata` (SR_ledger_5.0 Stackable Overlays).

@@ -16,8 +16,10 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   CONVENTION_SETS,
+  buildWorkspaceRegistry,
   describeConventionSchema,
   describeConventions,
+  hasSupabaseFunctionsRuntime,
   loadUserConventionSets,
   validateConventionSet,
   type ConventionCatalogRow,
@@ -111,6 +113,10 @@ const FRAMEWORK_DEP_MAP: Readonly<Record<string, readonly string[]>> = {
   mcp: ["@modelcontextprotocol/sdk"],
   drizzle: ["drizzle-orm"],
   payload: ["payload", "@payloadcms/next"],
+  astro: ["astro"],
+  sveltekit: ["@sveltejs/kit", "svelte"],
+  supabase: ["@supabase/supabase-js"],
+  expo: ["expo-router"],
 };
 
 const SIGNAL_PLAYBOOK: readonly SignalRemediationPlaybookEntry[] = [
@@ -202,18 +208,12 @@ function collectInstalledDepNames(repoPath: string): Set<string> {
   };
 
   readPkgJson(join(repoPath, "package.json"));
-  for (const subDir of ["packages", "apps"]) {
-    const absSub = join(repoPath, subDir);
-    try {
-      if (!existsSync(absSub)) continue;
-      for (const entry of readdirSync(absSub, { withFileTypes: true })) {
-        if (entry.isDirectory()) {
-          readPkgJson(join(absSub, entry.name, "package.json"));
-        }
-      }
-    } catch {
-      // Ignore unreadable workspace directories
-    }
+  const wsRegistry = buildWorkspaceRegistry(repoPath);
+  for (const pkgDir of Object.values(wsRegistry)) {
+    readPkgJson(join(pkgDir, "package.json"));
+  }
+  if (hasSupabaseFunctionsRuntime(repoPath)) {
+    deps.add("@supabase/supabase-js");
   }
   return deps;
 }
@@ -445,4 +445,108 @@ export function getConventionsReference(
       : {}),
     ...(includeSchema ? { schemaReference: describeConventionSchema() } : {}),
   };
+}
+
+export interface FormatCompactConventionsOptions {
+  verbose?: boolean;
+  hasExplicitFilter?: boolean;
+  includeSchema?: boolean;
+  maxChars?: number;
+}
+
+/**
+ * Formats a `ConventionsReferenceReport` for MCP transport so default responses
+ * stay comfortably under 15,000 characters (avoiding IDE 30k-char truncation),
+ * while preserving `verbose: true` for full raw `when` AST matchers and uninstalled catalogs.
+ */
+export function formatCompactConventionsReference(
+  report: ConventionsReferenceReport,
+  options?: FormatCompactConventionsOptions,
+): Record<string, unknown> {
+  if (options?.verbose) {
+    return report as unknown as Record<string, unknown>;
+  }
+
+  const hasExplicitFilter = Boolean(options?.hasExplicitFilter);
+  const includeSchema = Boolean(options?.includeSchema);
+  const maxChars = options?.maxChars ?? 14_000;
+
+  const compactRule = (row: ConventionCatalogRow) => ({
+    id: row.id,
+    produces: row.produces,
+    description: row.description,
+    ...(row.specRef ? { specRef: row.specRef } : {}),
+    ...(row.roles && row.roles.length > 0 ? { roles: row.roles } : {}),
+  });
+
+  const compactUserSets = report.activeUserConventions.sets.map((set) => ({
+    framework: set.framework,
+    ruleCount: set.ruleCount,
+    edgeRuleCount: set.edgeRuleCount,
+    fileRoleCount: set.fileRoleCount,
+    validationProblems: set.validationProblems,
+    rules: set.rules.map(compactRule),
+  }));
+
+  const compactBuiltIns: Array<Record<string, any>> = report.builtInConventions.map((cat) => {
+    if (!hasExplicitFilter && !cat.installedInRepo) {
+      return {
+        framework: cat.framework,
+        installedInRepo: false,
+        totalRules: cat.totalRules,
+        rules: [],
+        omittedRuleCount: cat.rules.length,
+        note: `Pass framework: "${cat.framework}" or verbose: true to inspect rules.`,
+      };
+    }
+    return {
+      framework: cat.framework,
+      installedInRepo: cat.installedInRepo,
+      totalRules: cat.totalRules,
+      rules: cat.rules.map(compactRule),
+    };
+  });
+
+  const out: Record<string, any> = {
+    summary: report.summary,
+    ...(report.shapeKeyAdvice ? { shapeKeyAdvice: report.shapeKeyAdvice } : {}),
+    decisionGuide: report.decisionGuide,
+    activeUserConventions: {
+      configPath: report.activeUserConventions.configPath,
+      exists: report.activeUserConventions.exists,
+      parseError: report.activeUserConventions.parseError,
+      sets: compactUserSets,
+    },
+    signalPlaybook: report.signalPlaybook,
+    builtInConventions: compactBuiltIns,
+    ...(includeSchema && report.schemaReference
+      ? { schemaReference: report.schemaReference }
+      : {}),
+  };
+
+  if (!includeSchema) {
+    while (JSON.stringify(out, null, 2).length > maxChars) {
+      let largestIdx = -1;
+      let largestLen = 0;
+      for (let i = 0; i < compactBuiltIns.length; i++) {
+        const len = Array.isArray(compactBuiltIns[i]?.rules)
+          ? compactBuiltIns[i].rules.length
+          : 0;
+        if (len > largestLen) {
+          largestLen = len;
+          largestIdx = i;
+        }
+      }
+      if (largestIdx === -1 || largestLen <= 2) break;
+      const target = compactBuiltIns[largestIdx]!;
+      const dropCount = Math.max(1, Math.ceil(largestLen * 0.25));
+      const nextLen = Math.max(2, largestLen - dropCount);
+      const removed = largestLen - nextLen;
+      if (removed <= 0) break;
+      target.rules = target.rules.slice(0, nextLen);
+      target.truncatedRuleCount = (target.truncatedRuleCount ?? 0) + removed;
+    }
+  }
+
+  return out;
 }

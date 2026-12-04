@@ -23,6 +23,8 @@ import {
 } from '../visitors/targetResolver.js';
 import { ASTRO_CONVENTIONS } from './astro.js';
 import { SVELTEKIT_CONVENTIONS, deriveSvelteComponentName } from './sveltekit.js';
+import { SUPABASE_CONVENTIONS } from './supabase.js';
+import { EXPO_CONVENTIONS } from './expo.js';
 import { applyConventionRules, classifyFileRole } from './engine.js';
 
 /** Standard HTTP method names recognized across route handler conventions. */
@@ -1717,7 +1719,7 @@ function getCachedSveltekitRole(sourceFile: ts.SourceFile, filePath: string): st
   return role;
 }
 
-export function extractAstroRouteContracts(
+function extractAstroRouteContracts(
   node: ts.Node,
   sourceFile: ts.SourceFile,
   filePath: string | undefined,
@@ -1759,7 +1761,7 @@ export function extractAstroRouteContracts(
  * @example
  * const contracts = extractSvelteKitContracts(stmt, sf, 'src/routes/+page.server.ts', getEvidence, nextId);
  */
-export function extractSvelteKitContracts(
+function extractSvelteKitContracts(
   node: ts.Node,
   sourceFile: ts.SourceFile,
   filePath: string | undefined,
@@ -2023,6 +2025,256 @@ export function collectReferencedSvgComponentNodes(
 }
 
 export { deriveSvelteComponentName };
+
+// ── Supabase / Deno Edge Functions (`[PAT-EXT-77]`) ──────────────────────────────────────────
+
+const supabaseRoleCache = new WeakMap<ts.SourceFile, Map<string, string | null>>();
+
+function getCachedSupabaseRole(sourceFile: ts.SourceFile, filePath: string): string | null {
+  let byPath = supabaseRoleCache.get(sourceFile);
+  if (!byPath) {
+    byPath = new Map();
+    supabaseRoleCache.set(sourceFile, byPath);
+  }
+  if (byPath.has(filePath)) return byPath.get(filePath) ?? null;
+
+  let role = classifyFileRole(SUPABASE_CONVENTIONS, filePath, [], {
+    sourceFilePath: sourceFile.fileName,
+  });
+  if (
+    !role &&
+    /^([^/_.][^/]*)\/index\.(?:ts|tsx|js|mjs)$/i.test(filePath.replace(/\\/g, '/')) &&
+    /(?:^|\/)supabase\/functions\//.test((sourceFile.fileName ?? '').replace(/\\/g, '/'))
+  ) {
+    role = 'EDGE_FUNCTION_ENTRY';
+  }
+  byPath.set(filePath, role);
+  return role;
+}
+
+/**
+ * Extracts Supabase / Deno Edge Function `HTTP_ENDPOINT` (`INGRESS`) contracts from top-level
+ * `serve(handler)` or `Deno.serve([opts,] handler)` calls in `supabase/functions/<name>/index.<ext>`
+ * via `SUPABASE_CONVENTIONS` (`[PAT-EXT-77]`).
+ *
+ * Files under `supabase/functions/_shared/**` are excluded from `EDGE_FUNCTION_ENTRY` role matching.
+ *
+ * @param node        - Candidate AST node.
+ * @param sourceFile  - Enclosing TypeScript SourceFile.
+ * @param filePath    - Repository-relative file path.
+ * @param getEvidence - Evidence builder callback.
+ * @param nextId      - Placeholder ID generator.
+ * @returns Extracted Edge Function contracts, or an empty array when inapplicable.
+ *
+ * @example
+ * extractSupabaseEdgeFunctionContracts(callNode, sf, 'supabase/functions/approve-event/index.ts', getEvidence, nextId);
+ */
+function extractSupabaseEdgeFunctionContracts(
+  node: ts.Node,
+  sourceFile: ts.SourceFile,
+  filePath: string | undefined,
+  getEvidence: (node: ts.Node) => EvidenceRecord,
+  nextId: () => string
+): StructuralEntity[] {
+  if (!filePath || !ts.isCallExpression(node) || !node.parent) {
+    return [];
+  }
+  const isTopLevelServeCall =
+    (ts.isExpressionStatement(node.parent) && ts.isSourceFile(node.parent.parent)) ||
+    (ts.isAwaitExpression(node.parent) &&
+      node.parent.parent &&
+      ts.isExpressionStatement(node.parent.parent) &&
+      ts.isSourceFile(node.parent.parent.parent));
+  if (!isTopLevelServeCall) return [];
+
+  const role = getCachedSupabaseRole(sourceFile, filePath);
+  if (!role) return [];
+
+  return applyConventionRules(
+    SUPABASE_CONVENTIONS,
+    ['supabase.edge-function-serve'],
+    node,
+    role,
+    filePath,
+    getEvidence,
+    nextId
+  );
+}
+
+/**
+ * Extracts `Supabase Function: <name>` (`HTTP_FETCH`) Open Connectors from `*.functions.invoke(...)`
+ * calls via `SUPABASE_CONVENTIONS` (`[PAT-EXT-77]`).
+ *
+ * Per the Principle of Incomplete Truth, when the first argument is dynamic (non-literal, producing
+ * `Supabase Function: Unknown`), `urlPath` is stripped so it never stitches to a guessed endpoint.
+ *
+ * @param node        - Candidate AST node.
+ * @param getEvidence - Evidence builder callback.
+ * @param nextId      - Placeholder ID generator.
+ * @returns An `OPEN_CONNECTOR` entity if matched, or `null`.
+ *
+ * @example
+ * extractSupabaseOpenConnectors(callNode, getEvidence, nextId);
+ */
+export function extractSupabaseOpenConnectors(
+  node: ts.Node,
+  getEvidence: (node: ts.Node) => EvidenceRecord,
+  nextId: () => string
+): StructuralEntity | null {
+  const results = applyConventionRules(
+    SUPABASE_CONVENTIONS,
+    ['supabase.functions-invoke'],
+    node,
+    null,
+    '',
+    getEvidence,
+    nextId
+  );
+  if (results.length === 0) return null;
+  const entity = results[0];
+  if (entity.name === 'Supabase Function: Unknown' && entity.metadata) {
+    const cleanMeta = { ...entity.metadata };
+    delete cleanMeta.urlPath;
+    entity.metadata = cleanMeta;
+  }
+  return entity;
+}
+
+/**
+ * Computes the canonical stitched edge `entityType`, `patternId`, and `name` when an `HTTP_FETCH`
+ * Open Connector call site resolves to an intra-repository `HTTP_ENDPOINT` / `API_ENDPOINT` contract.
+ *
+ * Preserves `REQUESTS` (`relationship.supabase-functions-invoke-bridge`) for `supabase.functions.invoke('<name>')`
+ * calls bridged to `Edge Function: <name>`, and `HTTP_FETCH` for generic HTTP client calls (`[PAT-EXT-26]`, `[PAT-EXT-77]`).
+ *
+ * @param connectorNode     - Stitched `HTTP_FETCH` Open Connector node.
+ * @param matchedEndpoint   - Target `HTTP_ENDPOINT` / `API_ENDPOINT` contract node.
+ * @param httpMethod        - Uppercase HTTP method (`POST`, `GET`, etc.).
+ * @param routeDisplayPath  - Canonical route path of the matched endpoint.
+ * @returns Stitched edge attributes (`entityType`, `patternId`, `name`).
+ */
+export function resolveStitchedHttpProtocolEdge(
+  connectorNode: StructuralNode,
+  matchedEndpoint: StructuralNode,
+  httpMethod: string,
+  routeDisplayPath: string
+): { entityType: string; patternId?: string; name: string } {
+  if (
+    matchedEndpoint.patternId === 'contract.supabase-deno-edge-function-serve' &&
+    connectorNode.name.startsWith('Supabase Function: ')
+  ) {
+    const fnName = connectorNode.name.slice('Supabase Function: '.length).trim();
+    return {
+      entityType: 'REQUESTS',
+      patternId: 'relationship.supabase-functions-invoke-bridge',
+      name: `Supabase Invoke: ${fnName}`,
+    };
+  }
+  return {
+    entityType: 'HTTP_FETCH',
+    name: `HTTP Fetch: ${httpMethod} ${routeDisplayPath}`,
+  };
+}
+
+// ── Expo Router Conventions (`[PAT-EXT-77]`) ─────────────────────────────────────────────────
+
+const expoRoleCache = new WeakMap<ts.SourceFile, Map<string, string | null>>();
+
+function getCachedExpoRole(sourceFile: ts.SourceFile, filePath: string): string | null {
+  let byPath = expoRoleCache.get(sourceFile);
+  if (!byPath) {
+    byPath = new Map();
+    expoRoleCache.set(sourceFile, byPath);
+  }
+  if (byPath.has(filePath)) return byPath.get(filePath) ?? null;
+
+  const hasDiskFile = Boolean(sourceFile.fileName && fs.existsSync(sourceFile.fileName));
+  if (!hasDiskFile) {
+    byPath.set(filePath, null);
+    return null;
+  }
+  const role = classifyFileRole(EXPO_CONVENTIONS, filePath, [], {
+    sourceFilePath: sourceFile.fileName,
+  });
+  byPath.set(filePath, role);
+  return role;
+}
+
+/**
+ * Extracts Expo Router layout (`_layout.<ext>`), screen (`app/**`), special (`+not-found`, `+html`),
+ * and API route (`*+api.<ext>`) contracts via `EXPO_CONVENTIONS` (`[PAT-EXT-77]`).
+ *
+ * Strictly gated on `expo-router` being declared in an ancestor `package.json` so Next.js and
+ * standard React `app/` directories are never matched.
+ *
+ * @param node        - Candidate AST statement node.
+ * @param sourceFile  - Enclosing TypeScript SourceFile.
+ * @param filePath    - Repository-relative file path.
+ * @param getEvidence - Evidence builder callback.
+ * @param nextId      - Placeholder ID generator.
+ * @returns Extracted Expo Router contracts, or an empty array when inapplicable.
+ *
+ * @example
+ * extractExpoRouteContracts(stmt, sf, 'frontend/DemoApp/app/(tabs)/events.tsx', getEvidence, nextId);
+ */
+function extractExpoRouteContracts(
+  node: ts.Node,
+  sourceFile: ts.SourceFile,
+  filePath: string | undefined,
+  getEvidence: (node: ts.Node) => EvidenceRecord,
+  nextId: () => string
+): StructuralEntity[] {
+  if (
+    !filePath ||
+    (!ts.isFunctionDeclaration(node) &&
+      !ts.isVariableStatement(node) &&
+      !ts.isExportAssignment(node)) ||
+    !node.parent ||
+    !ts.isSourceFile(node.parent)
+  ) {
+    return [];
+  }
+  const role = getCachedExpoRole(sourceFile, filePath);
+  if (!role) return [];
+  return applyConventionRules(
+    EXPO_CONVENTIONS,
+    ['expo.layout', 'expo.screen', 'expo.api-route'],
+    node,
+    role,
+    filePath,
+    getEvidence,
+    nextId
+  );
+}
+
+/**
+ * Canonical unified file-role convention contract workflow for Astro, SvelteKit, Supabase Edge Functions,
+ * and package-gated Expo Router (`[PAT-EXT-76]`, `[PAT-EXT-77]`).
+ *
+ * @param node        - Candidate AST statement or call node.
+ * @param sourceFile  - Enclosing TypeScript SourceFile.
+ * @param filePath    - Repository-relative file path.
+ * @param getEvidence - Evidence builder callback.
+ * @param nextId      - Placeholder ID generator.
+ * @returns Extracted framework route/entrypoint contracts, or an empty array when inapplicable.
+ */
+export function extractFrameworkRouteContracts(
+  node: ts.Node,
+  sourceFile: ts.SourceFile,
+  filePath: string | undefined,
+  getEvidence: (node: ts.Node) => EvidenceRecord,
+  nextId: () => string
+): StructuralEntity[] {
+  if (!filePath) return [];
+  return [
+    ...extractAstroRouteContracts(node, sourceFile, filePath, getEvidence, nextId),
+    ...extractSvelteKitContracts(node, sourceFile, filePath, getEvidence, nextId),
+    ...extractSupabaseEdgeFunctionContracts(node, sourceFile, filePath, getEvidence, nextId),
+    ...extractExpoRouteContracts(node, sourceFile, filePath, getEvidence, nextId),
+  ];
+}
+
+
 
 
 

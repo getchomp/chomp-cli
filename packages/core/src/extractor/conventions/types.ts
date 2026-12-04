@@ -89,8 +89,16 @@ export type NodeMatcher =
   | { kind: 'exportedFunction'; names: readonly string[] | '*'; directive?: string }
   /** `export const { NAME, ... } = x`                          binds `name` (one match per name) */
   | { kind: 'exportedDestructured'; names: readonly string[] }
-  /** `export default [async] function [NAME](...)`            binds `componentName` */
-  | { kind: 'defaultExportedFunction'; requireName: boolean }
+  /**
+   * `export default [async] function [NAME](...)` (and when `allowConstAndExportDefault` is true,
+   * also `const NAME = () => ...; export default NAME`, `function NAME() {} export default NAME`,
+   * or `export default () => ...`). Binds `componentName`.
+   */
+  | {
+      kind: 'defaultExportedFunction';
+      requireName: boolean;
+      allowConstAndExportDefault?: boolean;
+    }
   /** `export { X as NAME }`                                    binds `exportedName` */
   | { kind: 'exportAlias'; exportedName: string }
   /** `export const NAME = ...` (one match per declaration)    binds `name` */

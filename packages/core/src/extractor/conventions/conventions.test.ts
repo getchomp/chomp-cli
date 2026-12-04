@@ -8,6 +8,7 @@ import {
   CONVENTION_SETS,
   CORE_CONVENTIONS,
   DRIZZLE_CONVENTIONS,
+  EXPO_CONVENTIONS,
   EXPRESS_CONVENTIONS,
   EXPRESS_ROUTE_METHODS,
   MCP_CONVENTIONS,
@@ -16,6 +17,7 @@ import {
   PAYLOAD_HOOK_NAMES,
   REACT_CONVENTIONS,
   REACT_HOC_WRAPPERS,
+  SUPABASE_CONVENTIONS,
   SVELTEKIT_CONVENTIONS,
   applyConventionRules,
   createConventionConfigResolver,
@@ -25,6 +27,8 @@ import {
   describeConventionSchema,
   describeConventions,
   disambiguateCollidingOpenConnectors,
+  expoLayoutPath,
+  expoRoutePath,
   isRouterFactoryInitializer,
   isSvelteRuneCall,
   isTopLevelCliEntryInvocation,
@@ -37,10 +41,12 @@ import {
   runConventionEdges,
   runConventionNodes,
   satisfiesConventionVersion,
+  supabaseEdgeFunctionName,
   unwrapWrappedFunction,
   validateConventionSet,
   type ConventionSet,
 } from './index.js';
+import { buildWorkspaceRegistry, hasSupabaseFunctionsRuntime } from '../workspaceResolver.js';
 import {
   classifyNextjsFile,
   collectRoutedUnderscorePrefixes,
@@ -227,7 +233,7 @@ test('the React catalog lists node rules and edge rules, edges as RELATIONSHIP',
 test('every registered framework convention is expressible in the table: no escape hatches remain', () => {
   assert.deepEqual(
     CONVENTION_SETS.map((s) => s.framework),
-    ['nextjs', 'react', 'express', 'mcp', 'drizzle', 'payload', 'astro', 'sveltekit', 'core']
+    ['nextjs', 'react', 'express', 'mcp', 'drizzle', 'payload', 'astro', 'sveltekit', 'supabase', 'expo', 'core']
   );
   for (const set of CONVENTION_SETS) {
     assert.deepEqual(set.escapeHatches, [], `${set.framework} has escape hatches`);
@@ -4995,4 +5001,88 @@ test('[PAT-EXT-76]: Type-only import value disambiguation, Astro lifecycle/endpo
     )
   );
   assert.ok(!svelteRels.some((r) => r.name.includes('$props') || r.name.includes('$state')));
+});
+
+test('PAT-EXT-77: Multi-runtime workspace discovery, Supabase Deno Edge Functions + invoke bridge, and package-gated Expo Router conventions', () => {
+  // 1. Catalog entries for SUPABASE_CONVENTIONS and EXPO_CONVENTIONS
+  assert.deepEqual(
+    describeConventions(SUPABASE_CONVENTIONS).map((r) => [r.id, r.produces.type]),
+    [
+      ['supabase.edge-function-serve', 'CONTRACT'],
+      ['supabase.functions-invoke', 'OPEN_CONNECTOR'],
+    ]
+  );
+  assert.deepEqual(
+    describeConventions(EXPO_CONVENTIONS).map((r) => [r.id, r.produces.type]),
+    [
+      ['expo.layout', 'CONTRACT'],
+      ['expo.screen', 'CONTRACT'],
+      ['expo.api-route', 'CONTRACT'],
+    ]
+  );
+
+  // 2. Route and Edge Function path derivers
+  assert.equal(supabaseEdgeFunctionName('supabase/functions/approve-event/index.ts'), 'approve-event');
+  assert.equal(supabaseEdgeFunctionName('approve-event/index.ts'), 'approve-event');
+  assert.equal(expoRoutePath('frontend/DemoApp/app/(tabs)/events.tsx'), '/events');
+  assert.equal(expoRoutePath('frontend/DemoApp/app/(tabs)/index.tsx'), '/');
+  assert.equal(expoRoutePath('frontend/DemoApp/app/events/[id].tsx'), '/events/[id]');
+  assert.equal(expoRoutePath('frontend/DemoApp/app/+not-found.tsx'), '/+not-found');
+  assert.equal(expoRoutePath('frontend/DemoApp/app/api/ping+api.ts'), '/api/ping');
+  assert.equal(expoLayoutPath('frontend/DemoApp/app/_layout.tsx'), '/');
+  assert.equal(expoLayoutPath('frontend/DemoApp/app/(tabs)/_layout.tsx'), '/(tabs)');
+
+  // 3. Depth-2 nested package.json + supabase/functions Deno DEPLOYMENT_UNIT discovery
+  const expoSupabaseRoot = fixture('expo-supabase');
+  assert.equal(hasSupabaseFunctionsRuntime(expoSupabaseRoot), true);
+  const ws = buildWorkspaceRegistry(expoSupabaseRoot);
+  assert.equal(ws['DemoApp'], path.join(expoSupabaseRoot, 'frontend', 'DemoApp'));
+  assert.equal(ws['supabase-functions'], path.join(expoSupabaseRoot, 'supabase', 'functions'));
+
+  // 4. Package-gating guarantee: Next.js app/ files without `expo-router` never emit Expo contracts
+  const nextjsRoot = fixture('nextjs-app-router');
+  const nextPageFile = path.join(nextjsRoot, 'app', 'page.tsx');
+  if (fs.existsSync(nextPageFile)) {
+    const nextSf = ts.createSourceFile(
+      nextPageFile,
+      fs.readFileSync(nextPageFile, 'utf8'),
+      ts.ScriptTarget.Latest,
+      true,
+      ts.ScriptKind.TSX
+    );
+    const nextEv = makeEv('app/page.tsx', nextSf);
+    const nextId = makeNextId();
+    const extracted: StructuralEntity[] = [];
+    walkNodes(nextSf, (node) => {
+      extracted.push(...toList(visitContract(node, nextSf, nextEv, nextId, null, 'app/page.tsx')));
+    });
+    assert.ok(
+      !extracted.some((c) => c.patternId === 'contract.expo-router-screen-and-layout'),
+      'Next.js app/page.tsx without expo-router must never emit Expo Router contracts'
+    );
+  }
+
+  // 5. Framework coverage detection and Deno platform primitive classification
+  const detectedFw = detectFrameworkRulesFromDependencies(
+    ['expo-router', '@supabase/supabase-js'],
+    { hasSupabaseFunctions: true }
+  ).map((f) => f.conventionSetId ?? f.label);
+  assert.ok(detectedFw.includes('expo'));
+  assert.ok(detectedFw.includes('supabase'));
+
+  assert.equal(
+    classifyCallEdgeResolution({
+      id: 'deno-env-get',
+      name: 'Call: Deno.env.get()',
+      type: 'RELATIONSHIP',
+      entityType: 'CALL',
+      patternId: 'relationship.invoke-returned-function',
+      sourceId: 'src-1',
+      status: 'INFERRED',
+      confidence: 'LOW',
+      metadata: { shapeKey: 'sk1/CALL/Undeclared/Prop(Id)' },
+      evidence: [],
+    }),
+    'PLATFORM_PRIMITIVE'
+  );
 });

@@ -587,8 +587,10 @@ function computeShimmableUnresolvedMap(
     if (list.length > 0) combined.set(nodeId, list);
   }
 
+  const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
   for (const edge of graph.edges) {
     if (edge.targetId || !edge.sourceId) continue;
+    if (nodeById.get(edge.sourceId)?.metadata?.planned === true) continue;
     if ((edge.scope ?? "USER") !== "USER" || edge.metadata?.crossScopeFiltered) continue;
     if (!edge.entityType || !CONNECTIVITY_TARGET_TYPES.has(edge.entityType)) continue;
     const importSpec =

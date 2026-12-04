@@ -66,6 +66,8 @@ export interface OriginalNodeHydrationEntry {
   isShimmed?: boolean;
   shimLabel?: string;
   shimmedBadgeTargets?: string[];
+  isPlanned?: boolean;
+  planSummary?: string;
 }
 
 export interface SkeletonHydrationMap {
@@ -73,6 +75,8 @@ export interface SkeletonHydrationMap {
   nodesById: Map<string, OriginalNodeHydrationEntry>;
   /** Maps real external receptor ID -> adapter shimLabel when shimmed. */
   receptorShimLabelByRealId?: Map<string, string>;
+  /** Maps real package label -> scrubbed package-level planSummary string. */
+  pkgPlanSummaryByRealPkg?: Map<string, string>;
   /** Maps pseudonymized package label -> real package label. */
   realPkgByPseudoPkg: Map<string, string>;
   /** Maps real package label -> pseudonymized package label. */
@@ -85,6 +89,10 @@ export interface SkeletonHydrationMap {
   realReceptorIdByPseudoId: Map<string, string>;
   /** Maps `${sourceId}::${targetId}` -> original resolved edge name. */
   realEdgeNameByPair?: Map<string, string>;
+  /** Maps pseudonymized filePath -> real relative filePath (for partitioned/grouped INIT_BLOCK hydration). */
+  realFilePathByPseudoFilePath?: Map<string, string>;
+  /** Maps `${pseudoFilePath}::${pseudoCallDisplay}` -> real call display string for grouped INIT_BLOCK calls. */
+  realInitCallByPseudoKey?: Map<string, string>;
   /** Maps `${sourceId}::${lineNumber}::${pseudoCallName}` -> real unresolved call metadata. */
   realUnresolvedByKey: Map<
     string,
@@ -404,9 +412,18 @@ export function anonymizeGraphForCloudLayout(
   const realPkgByPseudoPkg = new Map<string, string>();
   const pseudoPkgByRealPkg = new Map<string, string>();
   const realDisplayNameByRealPkg = new Map<string, string>();
+  const pkgPlanSummaryByRealPkg = new Map<string, string>();
   const realBadgeByPseudoBadge = new Map<string, string>();
   const realReceptorIdByPseudoId = new Map<string, string>();
   const realEdgeNameByPair = new Map<string, string>();
+  const realFilePathByPseudoFilePath = new Map<string, string>();
+  const realInitCallByPseudoKey = new Map<string, string>();
+  const mapPseudoFilePath = (fp: string): string => {
+    const norm = String(fp).replace(/\\/g, "/");
+    const pseudo = pseudonymizeFilePath(norm);
+    if (norm) realFilePathByPseudoFilePath.set(pseudo, norm);
+    return pseudo;
+  };
   const realUnresolvedByKey = new Map<
     string,
     {
@@ -453,6 +470,12 @@ export function anonymizeGraphForCloudLayout(
       const rawDisplayName = n.name.replace(/^Deployment Unit:\s*/i, "").trim();
       if (rawDisplayName && !realDisplayNameByRealPkg.has(shortPkg)) {
         realDisplayNameByRealPkg.set(shortPkg, rawDisplayName);
+      }
+      if (
+        typeof n.metadata?.planSummary === "string" &&
+        n.metadata.planSummary.trim()
+      ) {
+        pkgPlanSummaryByRealPkg.set(shortPkg, n.metadata.planSummary.trim());
       }
     }
   }
@@ -677,7 +700,7 @@ export function anonymizeGraphForCloudLayout(
     if (n.entityType === "DEPLOYMENT_UNIT") {
       pseudoName = `${prefix || "Deployment Unit: "}${pseudoPkg}`;
     } else if (n.entityType === "INIT_BLOCK") {
-      pseudoName = `${prefix || "Init Block: "}${pseudoPkg || "root"}`;
+      pseudoName = `Init: ${pseudoPkg || "root"}`;
     } else if (
       n.entityType === "EXTERNAL_HTTP_CALL" ||
       n.entityType === "HTTP_CLIENT_CALL" ||
@@ -738,6 +761,26 @@ export function anonymizeGraphForCloudLayout(
     const mergedPortValves = mergeContractPortValves(n.metadata, nodeOvs);
     const portMismatchCount = mergedPortValves?.diagnostics?.length ?? 0;
     const sanitizedEvidence = sanitizeEvidenceItems(n.evidence);
+    const parentNodeForPlan = n.parentBoundaryId
+      ? nodeById.get(n.parentBoundaryId)
+      : undefined;
+    const parentIsPlannedClass = Boolean(
+      parentNodeForPlan &&
+        parentNodeForPlan.entityType !== "DEPLOYMENT_UNIT" &&
+        parentNodeForPlan.metadata?.planned === true,
+    );
+    const isNodePlanned = Boolean(
+      n.metadata?.planned === true || parentIsPlannedClass,
+    );
+    const nodePlanSummary =
+      typeof n.metadata?.planSummary === "string" && n.metadata.planSummary.trim()
+        ? n.metadata.planSummary.trim()
+        : parentIsPlannedClass &&
+            typeof parentNodeForPlan?.metadata?.planSummary === "string" &&
+            parentNodeForPlan.metadata.planSummary.trim()
+          ? parentNodeForPlan.metadata.planSummary.trim()
+          : undefined;
+
     nodesById.set(n.id, {
       id: n.id,
       rawName: n.name,
@@ -764,13 +807,19 @@ export function anonymizeGraphForCloudLayout(
       ...(shimmedBadgeTargetsBySourceId.has(n.id)
         ? { shimmedBadgeTargets: shimmedBadgeTargetsBySourceId.get(n.id) }
         : {}),
+      ...(isNodePlanned
+        ? {
+            isPlanned: true,
+            ...(nodePlanSummary ? { planSummary: nodePlanSummary } : {}),
+          }
+        : {}),
     });
 
     // Anonymize evidence filePaths (preserving framework folder tokens & extensions) and strip snippets
     const anonEvidence = n.evidence
       ? Array.isArray(n.evidence)
         ? n.evidence.map((ev: any) => ({
-            filePath: ev?.filePath ? pseudonymizeFilePath(ev.filePath) : "f_anon.ts",
+            filePath: ev?.filePath ? mapPseudoFilePath(ev.filePath) : "f_anon.ts",
             ...(typeof ev?.lineNumber === "number"
               ? { lineNumber: ev.lineNumber }
               : {}),
@@ -780,7 +829,7 @@ export function anonymizeGraphForCloudLayout(
           }))
         : {
             filePath: (n.evidence as any)?.filePath
-              ? pseudonymizeFilePath((n.evidence as any).filePath)
+              ? mapPseudoFilePath((n.evidence as any).filePath)
               : "f_anon.ts",
             ...(typeof (n.evidence as any)?.lineNumber === "number"
               ? { lineNumber: (n.evidence as any).lineNumber }
@@ -818,6 +867,21 @@ export function anonymizeGraphForCloudLayout(
       if (typeof n.metadata.dialect === "string") {
         anonMetadata.dialect = n.metadata.dialect;
       }
+      if (n.metadata.planned === true) {
+        anonMetadata.planned = true;
+      }
+      if (
+        n.entityType === "DEPLOYMENT_UNIT" &&
+        Array.isArray(n.metadata.workspaceDependencies) &&
+        n.metadata.workspaceDependencies.length > 0
+      ) {
+        anonMetadata.workspaceDependencies = n.metadata.workspaceDependencies
+          .filter((d: unknown): d is string => typeof d === "string" && Boolean(d.trim()))
+          .map((dep: string) => {
+            const shortDep = extractDeploymentUnitShortName(dep.trim());
+            return pseudoPkgByRealPkg.get(shortDep) ?? getPseudoToken(shortDep);
+          });
+      }
     }
     if (
       !anonMetadata.dialect &&
@@ -844,14 +908,34 @@ export function anonymizeGraphForCloudLayout(
 
   // 5. Anonymize edges (including resolved/unresolved call edge names, helper tags & evidence)
   const anonymizedEdges: StructuralEdge[] = rawGraph.edges.map((e) => {
-    const ev = Array.isArray(e.evidence) ? e.evidence[0] : e.evidence;
+    const rawEvList = Array.isArray(e.evidence)
+      ? e.evidence
+      : e.evidence
+        ? [e.evidence]
+        : [];
+    const ev = rawEvList[0];
     const lineNumber = typeof ev?.lineNumber === "number" ? ev.lineNumber : undefined;
+    const isInitSource = nodeById.get(e.sourceId)?.entityType === "INIT_BLOCK";
     let anonEdgeName = e.entityType ? `Edge: ${e.entityType}` : "call";
 
     if (e.targetId && e.name) {
       const pairKey = `${e.sourceId}::${e.targetId}`;
       if (!realEdgeNameByPair.has(pairKey)) {
         realEdgeNameByPair.set(pairKey, e.name);
+      }
+      if (isInitSource) {
+        const rawCallDisplay = e.name
+          .replace(/^Call:\s*/i, "")
+          .replace(/^Package:\s*/i, "")
+          .trim();
+        const pseudoCallDisplay = `call_${shortHash(`init:${e.id}:${rawCallDisplay}`).slice(0, 8)}()`;
+        anonEdgeName = `Call: ${pseudoCallDisplay}`;
+        for (const item of rawEvList) {
+          if (item?.filePath) {
+            const pFp = mapPseudoFilePath(item.filePath);
+            realInitCallByPseudoKey.set(`${pFp}::${pseudoCallDisplay}`, rawCallDisplay);
+          }
+        }
       }
     } else if (!e.targetId && e.name) {
       const rawCall = e.name.replace(/^Call:\s*/i, "").trim();
@@ -874,8 +958,19 @@ export function anonymizeGraphForCloudLayout(
       });
     }
 
-    const anonEdgeEvidence =
-      !e.targetId && lineNumber !== undefined
+    const anonEdgeEvidence = isInitSource
+      ? rawEvList
+          .filter((item) => Boolean(item?.filePath))
+          .map((item) => ({
+            filePath: mapPseudoFilePath(item.filePath),
+            ...(typeof item.lineNumber === "number"
+              ? { lineNumber: item.lineNumber }
+              : {}),
+            ...(typeof item.evidenceRole === "string"
+              ? { evidenceRole: item.evidenceRole }
+              : {}),
+          }))
+      : !e.targetId && lineNumber !== undefined
         ? [{ filePath: "f.ts", lineNumber }]
         : undefined;
 
@@ -1030,12 +1125,15 @@ export function anonymizeGraphForCloudLayout(
     hydrationMap: {
       nodesById,
       receptorShimLabelByRealId,
+      pkgPlanSummaryByRealPkg,
       realPkgByPseudoPkg,
       pseudoPkgByRealPkg,
       realDisplayNameByRealPkg,
       realBadgeByPseudoBadge,
       realReceptorIdByPseudoId,
       realEdgeNameByPair,
+      realFilePathByPseudoFilePath,
+      realInitCallByPseudoKey,
       realUnresolvedByKey,
     },
   };
@@ -1118,6 +1216,21 @@ export function rehydrateCloudLayout(
       ? ` (To: ${mapPkg(toPkgMatch[1]) ?? toPkgMatch[1]})`
       : "";
 
+    const shortRealFileLabel = (fp: string): string => {
+      const parts = fp.split("/").filter(Boolean);
+      return parts.length <= 2 ? parts.join("/") : parts.slice(-2).join("/");
+    };
+
+    const rehydratedDerivedEvidence =
+      !entry && node.evidence
+        ? node.evidence.map((ev) => ({
+            ...ev,
+            filePath:
+              hydrationMap.realFilePathByPseudoFilePath?.get(ev.filePath) ??
+              ev.filePath,
+          }))
+        : undefined;
+
     let realLabel = node.label;
     let realRawLabel = node.rawLabel;
     if (node.entityType === "EXTERNAL_SYSTEM") {
@@ -1127,6 +1240,16 @@ export function rehydrateCloudLayout(
       const baseDisplay = entry.humanLabel ?? entry.cleanLabel;
       realLabel = `${baseDisplay}${realToSuffix}`;
       realRawLabel = entry.cleanLabel;
+    } else if (node.entityType === "INIT_BLOCK") {
+      const initSuffix = node.label.replace(/^Init(?:\s+Block)?:\s*/i, "").trim();
+      const mappedPkg = hydrationMap.realPkgByPseudoPkg.get(initSuffix);
+      if (mappedPkg) {
+        realLabel = `Init: ${mappedPkg}`;
+        realRawLabel = realLabel;
+      } else if (rehydratedDerivedEvidence?.[0]?.filePath) {
+        realLabel = `Init: ${shortRealFileLabel(rehydratedDerivedEvidence[0].filePath)}`;
+        realRawLabel = realLabel;
+      }
     }
 
     const rehydratedMicroNodes = node.microNodes?.map((m) => {
@@ -1153,6 +1276,25 @@ export function rehydrateCloudLayout(
 
     const rehydratedFolded = node.foldedFunctions?.map((fn) => {
       const fEntry = hydrationMap.nodesById.get(fn.originalId.split("@")[0]);
+      if (!fEntry && fn.entityType === "INIT_BLOCK" && fn.filePath) {
+        const realFp =
+          hydrationMap.realFilePathByPseudoFilePath?.get(fn.filePath) ??
+          fn.filePath;
+        const arrowIdx = fn.label.indexOf("→");
+        const pseudoCallPart =
+          arrowIdx >= 0 ? fn.label.slice(arrowIdx + 1).trim() : fn.label;
+        const realCallDisplay =
+          hydrationMap.realInitCallByPseudoKey?.get(
+            `${fn.filePath}::${pseudoCallPart}`,
+          ) ?? pseudoCallPart;
+        const itemLabel = `${shortRealFileLabel(realFp)} → ${realCallDisplay}`;
+        return {
+          ...fn,
+          filePath: realFp,
+          label: itemLabel,
+          rawLabel: itemLabel,
+        };
+      }
       const fEv = fEntry?.evidence?.[0];
       return {
         ...fn,
@@ -1221,7 +1363,11 @@ export function rehydrateCloudLayout(
       ...(realRawLabel ? { rawLabel: realRawLabel } : {}),
       ...(realPkg ? { packageLabel: realPkg } : {}),
       ...(entry?.parentLabel ? { parentLabel: entry.parentLabel } : {}),
-      ...(entry?.evidence ? { evidence: entry.evidence } : {}),
+      ...(entry?.evidence
+        ? { evidence: entry.evidence }
+        : rehydratedDerivedEvidence
+          ? { evidence: rehydratedDerivedEvidence }
+          : {}),
       ...(entry?.inputTypes ? { inputTypes: entry.inputTypes } : {}),
       ...(entry?.outputType ? { outputType: entry.outputType } : {}),
       ...(entry?.portValves ? { portValves: entry.portValves } : {}),
@@ -1237,6 +1383,12 @@ export function rehydrateCloudLayout(
         : {}),
       ...(rehydratedShimmedBadges && rehydratedShimmedBadges.length > 0
         ? { shimmedBadges: rehydratedShimmedBadges }
+        : {}),
+      ...(entry?.isPlanned || node.isPlanned
+        ? {
+            isPlanned: true,
+            ...(entry?.planSummary ? { planSummary: entry.planSummary } : {}),
+          }
         : {}),
       badges: rehydratedBadges,
       ...(rehydratedMicroNodes ? { microNodes: rehydratedMicroNodes } : {}),
@@ -1275,9 +1427,12 @@ export function rehydrateCloudLayout(
         hydrationMap.realDisplayNameByRealPkg.get(realPkg) ??
         mapPkg(bounds.displayName) ??
         realPkg;
+      const restoredPkgPlanSummary =
+        hydrationMap.pkgPlanSummaryByRealPkg?.get(realPkg) ?? bounds.planSummary;
       rehydratedPackageBounds[realPkg] = {
         ...bounds,
         displayName: restoredDisplayName,
+        ...(restoredPkgPlanSummary ? { planSummary: restoredPkgPlanSummary } : {}),
       };
     }
   }

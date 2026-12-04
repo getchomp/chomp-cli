@@ -295,8 +295,8 @@ export const DEFAULT_DESIGN_SYSTEM_CONFIG: DesignSystemConfig = {
     exclude: [],
     frontendDependencies: [...DEFAULT_FRONTEND_DEPENDENCIES],
     excludeFiles: [
-      "\\.(?:test|spec|stories|story)\\.[a-z]+$",
-      "(?:^|/)__(?:tests|mocks|snapshots)__/",
+      "\\.(?:test|spec|mock|fixture|stories|story)\\.[a-z]+$",
+      "(?:^|/)(?:__(?:tests|mocks|snapshots|fixtures)__|test-support|test-utils|mocks)/",
     ],
   },
   tokens: {

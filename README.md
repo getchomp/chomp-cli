@@ -5,7 +5,7 @@
 Writing code by hand used to build the map in your head. When AI writes the code, nobody holds the map. Chomp builds it deterministically from your AST on `127.0.0.1`—zero guessing, zero source code uploaded, and line-level source evidence for every node and connection.
 
 - **Website & Docs:** [getchomp.dev](https://getchomp.dev) · [getchomp.dev/docs](https://getchomp.dev/docs)
-- **Interactive Live Map of This Repo:** [app.getchomp.dev/?demo=chomp-cli&flow=layer-0-ast-extraction](https://app.getchomp.dev/?demo=chomp-cli&flow=layer-0-ast-extraction)
+- **Interactive Live Map of This Repo:** [app.getchomp.dev/?demo=chomp-cli](https://app.getchomp.dev/?demo=chomp-cli)
 
 ---
 
@@ -79,10 +79,10 @@ Chomp extracts what static code can prove and organizes it cleanly into everyday
 
 | Package | Version | Role |
 | :--- | :--- | :--- |
-| [`@getchomp/core`](./packages/core) | `0.2.47` | Deterministic single-pass TypeScript/JavaScript AST extractor, structural differ, framework conventions, and Guided Flow manifest schema (zero DB or network imports). |
-| [`@getchomp/db`](./packages/db) | `0.2.47` | Local SQLite storage adapter (`.chomp/graph.db`) and staleness-tracked multi-layer plugin overlays. |
-| [`@getchomp/mcp`](./packages/mcp) | `0.2.47` | MCP server giving coding agents batched map-first navigation, blast-radius checks, a unified post-edit structural & design-system gate (`chomp_get_diff`), Bridges, and Guided Flow authoring (`chomp_manage_stories`). |
-| [`@getchomp/cli`](./packages/cli) | `0.2.47` | Local CLI (`init`, `ui`, `analyze`, `diff`, `health`, `plugin`, `export`, `connect`, `uninstall`) and `127.0.0.1` loopback server. |
+| [`@getchomp/core`](./packages/core) | `0.2.51` | Deterministic single-pass TypeScript/JavaScript AST extractor, structural differ, framework conventions, and Guided Flow manifest schema (zero DB or network imports). |
+| [`@getchomp/db`](./packages/db) | `0.2.51` | Local SQLite storage adapter (`.chomp/graph.db`) and staleness-tracked multi-layer plugin overlays. |
+| [`@getchomp/mcp`](./packages/mcp) | `0.2.51` | MCP server giving coding agents batched map-first navigation, blast-radius checks, a unified post-edit structural & design-system gate (`chomp_get_diff`), Bridges, and Guided Flow authoring (`chomp_manage_stories`). |
+| [`@getchomp/cli`](./packages/cli) | `0.2.51` | Local CLI (`init`, `ui`, `analyze`, `diff`, `health`, `plugin`, `export`, `connect`, `uninstall`) and `127.0.0.1` loopback server. |
 
 ---
 

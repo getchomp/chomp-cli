@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import {
+  analyzeTarget,
+  auditLayoutGeometry,
   computeGraphHealthMetrics,
   type RepresentationGraph,
 } from "@getchomp/core";
@@ -23,6 +25,10 @@ import {
   normalizeRulesConfig,
 } from "./rulesConfig.js";
 import { loadLocalMasterLayoutEngine } from "./localEngineBridge.js";
+import {
+  anonymizeGraphForCloudLayout,
+  rehydrateCloudLayout,
+} from "./cloudLayoutClient.js";
 
 const {
   runStoryTracer,
@@ -30,6 +36,7 @@ const {
   runGridMapper,
   buildPureLibraryFallbackBoard,
   estimateNodeVisualHeight,
+  executeStatelessLayout,
 } = await loadLocalMasterLayoutEngine();
 import {
   LAYOUT_BUILD_STAGES,
@@ -40,9 +47,11 @@ import {
 } from "../commands/ui.js";
 import { runExport } from "../commands/export.js";
 import {
+  HARNESS_TEXT,
   KIRO_AUTO_APPROVE_TOOLS,
   detectAgentIntegrations,
   installKiroIntegration,
+  upsertMcpServerConfig,
 } from "../commands/init.js";
 import { runUninstall } from "../commands/uninstall.js";
 import { scaffoldDesignSystemConfig } from "../utils/branding.js";
@@ -1938,6 +1947,7 @@ describe("matchesCustomRule and runStoryTracer plugin overlay acceptance", () =>
       const installRes = installKiroIntegration(tmp, { stealth: true });
       assert.equal(installRes.mcpUpdated, true);
       assert.equal(installRes.steeringUpdated, true);
+      assert.equal(installRes.specSteeringUpdated, true);
       assert.equal(installRes.hookUpdated, true);
       assert.equal(installRes.powerUpdated, true);
 
@@ -1952,7 +1962,7 @@ describe("matchesCustomRule and runStoryTracer plugin overlay acceptance", () =>
         [...KIRO_AUTO_APPROVE_TOOLS],
       );
 
-      // 2. Verify .kiro/steering/chomp-architecture.md frontmatter + managed harness block
+      // 2. Verify .kiro/steering/chomp-architecture.md + chomp-specs.md frontmatter + managed blocks
       const steering = readFileSync(
         join(tmp, ".kiro", "steering", "chomp-architecture.md"),
         "utf-8",
@@ -1960,6 +1970,18 @@ describe("matchesCustomRule and runStoryTracer plugin overlay acceptance", () =>
       assert.ok(steering.startsWith("---\ninclusion: always\n---"));
       assert.ok(steering.includes("# --- BEGIN CHOMP HARNESS ---"));
       assert.ok(steering.includes("# --- END CHOMP HARNESS ---"));
+
+      const specSteering = readFileSync(
+        join(tmp, ".kiro", "steering", "chomp-specs.md"),
+        "utf-8",
+      );
+      assert.ok(
+        specSteering.startsWith(
+          '---\ninclusion: fileMatch\nfileMatchPattern: ".kiro/specs/**"\n---',
+        ),
+      );
+      assert.ok(specSteering.includes("# --- BEGIN CHOMP SPEC HARNESS ---"));
+      assert.ok(specSteering.includes("chomp_plan_architecture"));
 
       // 3. Verify .kiro/hooks/chomp-sync.kiro.hook
       const hook = JSON.parse(
@@ -1982,6 +2004,7 @@ describe("matchesCustomRule and runStoryTracer plugin overlay acceptance", () =>
         "utf-8",
       );
       assert.ok(gitExclude.includes(".kiro/steering/chomp-architecture.md"));
+      assert.ok(gitExclude.includes(".kiro/steering/chomp-specs.md"));
       assert.ok(gitExclude.includes(".kiro/hooks/chomp-sync.kiro.hook"));
       assert.ok(gitExclude.includes(".kiro/powers/chomp/"));
 
@@ -1990,6 +2013,10 @@ describe("matchesCustomRule and runStoryTracer plugin overlay acceptance", () =>
       assert.equal(existsSync(join(tmp, ".chomp")), false);
       assert.equal(
         existsSync(join(tmp, ".kiro", "steering", "chomp-architecture.md")),
+        false,
+      );
+      assert.equal(
+        existsSync(join(tmp, ".kiro", "steering", "chomp-specs.md")),
         false,
       );
       assert.equal(
@@ -2760,5 +2787,610 @@ describe("SQLite evidence ordering & multi-file INIT_BLOCK diff toggle parity", 
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+describe("Greenfield Scaffold Visibility & Planning Mode Layout Geometry", () => {
+  it("preserves 0-file scaffold packages and orphan-only stub packages in packageBounds with 0 spatial overlaps and emits planned macroEdges until real calls land", () => {
+    const fixtureDir = resolve(
+      import.meta.dirname,
+      "../../../../fixtures/test-repos/planned-architecture",
+    );
+    const graph = analyzeTarget(fixtureDir);
+    const rules = normalizeRulesConfig({});
+    const storyGraph = runStoryTracer(graph, undefined, rules);
+    const merged = runZipMerge(storyGraph);
+    const layout = runGridMapper(merged, rules);
+    const { systemHealth, packageHealthByPkg } = computeGraphHealthMetrics(
+      graph,
+      "planned-architecture",
+      storyGraph.orphanNodes,
+      layout,
+    );
+
+    // Every registered workspace package (including 0-file empty-pkg) appears in packageBounds
+    assert.ok(layout.packageBounds?.web, "Expected @planned/web in packageBounds");
+    assert.ok(layout.packageBounds?.engine, "Expected @planned/engine in packageBounds");
+    assert.ok(layout.packageBounds?.["empty-pkg"], "Expected 0-file @planned/empty-pkg in packageBounds");
+
+    assert.equal(layout.packageBounds["empty-pkg"].isEmptyScaffold, true);
+    assert.equal(layout.packageBounds["empty-pkg"].isPlanned, true);
+    assert.equal(layout.packageBounds["empty-pkg"].nodeCount, 0);
+    assert.equal(
+      layout.packageBounds["empty-pkg"].planSummary,
+      "Future telemetry persistence adapter",
+    );
+
+    // Macro Grid orders web -> engine -> empty-pkg left-to-right
+    assert.ok(
+      (layout.packageBounds.web.macroCol ?? 0) <
+        (layout.packageBounds.engine.macroCol ?? 0),
+    );
+    assert.ok(
+      (layout.packageBounds.engine.macroCol ?? 0) <
+        (layout.packageBounds["empty-pkg"].macroCol ?? 0),
+    );
+
+    // Planned workspace-dependency macroEdges exist for 0-call links (engine -> empty-pkg, web -> empty-pkg)
+    const engineToEmpty = layout.macroEdges?.find(
+      (me) => me.sourcePkg === "engine" && me.targetPkg === "empty-pkg",
+    );
+    assert.ok(engineToEmpty, "Expected planned macroEdge engine -> empty-pkg");
+    assert.equal(engineToEmpty.isPlanned, true);
+    assert.equal(engineToEmpty.edgeCount, 0);
+    assert.equal(engineToEmpty.pinCount, 0);
+
+    const webToEngine = layout.macroEdges?.find(
+      (me) => me.sourcePkg === "web" && me.targetPkg === "engine",
+    );
+    assert.ok(webToEngine, "Expected macroEdge web -> engine");
+    assert.equal(webToEngine.isPlanned, true);
+    assert.equal(webToEngine.pinCount, 1);
+
+    // 2D spatial & geometric verifier passes with 0 overlaps or wire collisions
+    const geom = auditLayoutGeometry(layout);
+    assert.equal(geom.passed, true, `Expected auditLayoutGeometry PASS, got: ${JSON.stringify(geom)}`);
+
+    // Health reports PLANNED rather than <60% low-connectivity red warning
+    assert.equal(systemHealth.status, "PLANNED");
+    assert.equal(packageHealthByPkg["empty-pkg"]?.status, "PLANNED");
+    assert.equal(packageHealthByPkg.engine?.status, "PLANNED");
+    assert.equal(packageHealthByPkg.engine?.plannedContractCount, 2);
+
+    // Also verify orphan-only scaffold package fallback: unmarked workspaceDependencies order columns
+    // without fabricating dashed planned macroEdges, while explicit `planned: true` packages DO emit planned macroEdges.
+    const orphanAndEmptyGraph: RepresentationGraph = {
+      extractorVersion: "0.2.48",
+      analyzedAt: "2026-11-30T00:00:00Z",
+      nodes: [
+        {
+          id: "du-app",
+          name: "Deployment Unit: @scaffold/app",
+          type: "BOUNDARY",
+          entityType: "DEPLOYMENT_UNIT",
+          patternId: "boundary.deployment-unit",
+          scope: "USER",
+          metadata: {
+            workspaceDependencies: ["@scaffold/stubs", "@scaffold/types", "@scaffold/future"],
+          },
+          evidence: { filePath: "apps/app" },
+        },
+        {
+          id: "du-stubs",
+          name: "Deployment Unit: @scaffold/stubs",
+          type: "BOUNDARY",
+          entityType: "DEPLOYMENT_UNIT",
+          patternId: "boundary.deployment-unit",
+          scope: "USER",
+          evidence: { filePath: "packages/stubs" },
+        },
+        {
+          id: "du-types",
+          name: "Deployment Unit: @scaffold/types",
+          type: "BOUNDARY",
+          entityType: "DEPLOYMENT_UNIT",
+          patternId: "boundary.deployment-unit",
+          scope: "USER",
+          evidence: { filePath: "packages/types" },
+        },
+        {
+          id: "du-future",
+          name: "Deployment Unit: @scaffold/future",
+          type: "BOUNDARY",
+          entityType: "DEPLOYMENT_UNIT",
+          patternId: "boundary.deployment-unit",
+          scope: "USER",
+          metadata: { planned: true, planSummary: "Planned billing service" },
+          evidence: { filePath: "packages/future" },
+        },
+        {
+          id: "du-ui",
+          name: "Deployment Unit: @scaffold/ui",
+          type: "BOUNDARY",
+          entityType: "DEPLOYMENT_UNIT",
+          patternId: "boundary.deployment-unit",
+          scope: "USER",
+          evidence: { filePath: "packages/ui" },
+        },
+        {
+          id: "fn-app-entry",
+          name: "Exported Function: App",
+          type: "CONTRACT",
+          entityType: "REACT_COMPONENT",
+          patternId: "contract.exported-function",
+          parentBoundaryId: "du-app",
+          scope: "USER",
+          evidence: { filePath: "apps/app/src/App.tsx", lineNumber: 1 },
+        },
+        {
+          id: "ui-button",
+          name: "Exported Function: Button",
+          type: "CONTRACT",
+          entityType: "REACT_COMPONENT",
+          patternId: "contract.react-hoc-wrapped-component",
+          parentBoundaryId: "du-ui",
+          scope: "USER",
+          evidence: { filePath: "packages/ui/src/index.tsx", lineNumber: 1 },
+        },
+        {
+          id: "ui-card",
+          name: "Exported Function: Card",
+          type: "CONTRACT",
+          entityType: "REACT_COMPONENT",
+          patternId: "contract.react-hoc-wrapped-component",
+          parentBoundaryId: "du-ui",
+          scope: "USER",
+          evidence: { filePath: "packages/ui/src/index.tsx", lineNumber: 10 },
+        },
+        {
+          id: "type-specimen",
+          name: "Interface: Specimen",
+          type: "CONTRACT",
+          entityType: "EXPORTED_TYPE",
+          patternId: "contract.interface-declaration",
+          parentBoundaryId: "du-types",
+          scope: "USER",
+          evidence: { filePath: "packages/types/src/index.ts", lineNumber: 1 },
+        },
+        {
+          id: "fn-stub-worker",
+          name: "Exported Function: runStubWorker",
+          type: "CONTRACT",
+          entityType: "EXPORTED_FUNCTION",
+          patternId: "contract.exported-function",
+          parentBoundaryId: "du-stubs",
+          scope: "USER",
+          evidence: { filePath: "packages/stubs/src/index.ts", lineNumber: 1 },
+        },
+      ],
+      edges: [
+        {
+          id: "render-button",
+          name: "Renders: <Button>",
+          type: "RELATIONSHIP",
+          entityType: "RENDERS",
+          patternId: "relationship.jsx-render",
+          sourceId: "fn-app-entry",
+          targetId: "ui-button",
+          status: "DETERMINISTIC",
+          confidence: "HIGH",
+          scope: "USER",
+          evidence: { filePath: "apps/app/src/App.tsx", lineNumber: 3 },
+        },
+        {
+          id: "render-card",
+          name: "Renders: <Card>",
+          type: "RELATIONSHIP",
+          entityType: "RENDERS",
+          patternId: "relationship.jsx-render",
+          sourceId: "fn-app-entry",
+          targetId: "ui-card",
+          status: "DETERMINISTIC",
+          confidence: "HIGH",
+          scope: "USER",
+          evidence: { filePath: "apps/app/src/App.tsx", lineNumber: 4 },
+        },
+      ],
+    };
+
+    const sgBefore = runStoryTracer(orphanAndEmptyGraph, undefined, rules);
+    const layoutBefore = runGridMapper(runZipMerge(sgBefore), rules);
+    assert.equal(layoutBefore.packageBounds?.stubs?.isScaffoldedFallback, true);
+    assert.equal(layoutBefore.packageBounds?.stubs?.isPlanned, undefined);
+    assert.equal(layoutBefore.packageBounds?.stubs?.nodeCount, 1);
+
+    // Unmarked types-only package stays visible without being labeled isPlanned
+    assert.equal(layoutBefore.packageBounds?.types?.isEmptyScaffold, true);
+    assert.equal(layoutBefore.packageBounds?.types?.isPlanned, undefined);
+    assert.equal(layoutBefore.packageBounds?.types?.typeCount, 1);
+
+    // Explicitly planned empty package gets isPlanned + planned macroEdge
+    assert.equal(layoutBefore.packageBounds?.future?.isEmptyScaffold, true);
+    assert.equal(layoutBefore.packageBounds?.future?.isPlanned, true);
+    const appToFuture = layoutBefore.macroEdges?.find(
+      (me) => me.sourcePkg === "app" && me.targetPkg === "future",
+    );
+    assert.ok(appToFuture, "Expected planned macroEdge app -> future");
+    assert.equal(appToFuture.isPlanned, true);
+
+    // Unmarked workspaceDependencies (app -> stubs, app -> types) order columns without fake planned macroEdges
+    assert.ok(
+      (layoutBefore.packageBounds?.app?.macroCol ?? 0) <
+        (layoutBefore.packageBounds?.stubs?.macroCol ?? 0),
+    );
+    assert.equal(
+      layoutBefore.macroEdges?.find(
+        (me) => me.sourcePkg === "app" && me.targetPkg === "stubs",
+      ),
+      undefined,
+    );
+    assert.equal(
+      layoutBefore.macroEdges?.find(
+        (me) => me.sourcePkg === "app" && me.targetPkg === "types",
+      ),
+      undefined,
+    );
+
+    // Cross-package JSX renders into folded `shared` components (`app -> ui`) emit a solid runtime macroEdge!
+    const appToUi = layoutBefore.macroEdges?.find(
+      (me) => me.sourcePkg === "app" && me.targetPkg === "ui",
+    );
+    assert.ok(appToUi, "Expected solid runtime macroEdge app -> ui for folded shared components");
+    assert.equal(Boolean(appToUi.isPlanned), false);
+    assert.equal(appToUi.pinCount, 2);
+    assert.equal(auditLayoutGeometry(layoutBefore).passed, true);
+
+    // Once real cross-package runtime call lands on stubs, solid runtime macroEdge appears
+    orphanAndEmptyGraph.edges.push({
+      id: "call-stub-worker",
+      name: "Call: runStubWorker()",
+      type: "RELATIONSHIP",
+      entityType: "CALL",
+      patternId: "relationship.function-call",
+      sourceId: "fn-app-entry",
+      targetId: "fn-stub-worker",
+      status: "DETERMINISTIC",
+      confidence: "HIGH",
+      scope: "USER",
+      evidence: { filePath: "apps/app/src/App.tsx", lineNumber: 2 },
+    });
+    const sgAfter = runStoryTracer(orphanAndEmptyGraph, undefined, rules);
+    const layoutAfter = runGridMapper(runZipMerge(sgAfter), rules);
+    const matchingMacros = (layoutAfter.macroEdges ?? []).filter(
+      (me) => me.sourcePkg === "app" && me.targetPkg === "stubs",
+    );
+    assert.equal(matchingMacros.length, 1);
+    assert.equal(Boolean(matchingMacros[0].isPlanned), false);
+    assert.equal(matchingMacros[0].pinCount, 1);
+    assert.equal(auditLayoutGeometry(layoutAfter).passed, true);
+  });
+
+  it("upgrades legacy unpinned mcp configs to pass repoRoot and includes anti-gaming @chomp-allow rules in HARNESS_TEXT & POWER.md", () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "chomp-init-pin-"));
+    try {
+      const mcpJsonPath = join(tmpDir, ".cursor", "mcp.json");
+      mkdirSync(join(tmpDir, ".cursor"), { recursive: true });
+      writeFileSync(
+        mcpJsonPath,
+        JSON.stringify(
+          {
+            mcpServers: {
+              "chomp-server": {
+                command: "chomp",
+                args: ["mcp"],
+              },
+            },
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+
+      const updated = upsertMcpServerConfig(mcpJsonPath, tmpDir);
+      assert.equal(updated, true);
+      const parsed = JSON.parse(readFileSync(mcpJsonPath, "utf8"));
+      assert.deepEqual(parsed.mcpServers["chomp-server"].args, [
+        "mcp",
+        resolve(tmpDir),
+      ]);
+
+      installKiroIntegration(tmpDir);
+      const powerMd = readFileSync(
+        join(tmpDir, ".kiro", "powers", "chomp", "POWER.md"),
+        "utf8",
+      );
+      assert.match(HARNESS_TEXT, /@chomp-allow/);
+      assert.match(HARNESS_TEXT, /NEVER game gates/i);
+      assert.match(powerMd, /@chomp-allow/);
+      assert.match(powerMd, /Never Game Gates/i);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Two-Bucket INIT_BLOCK Grouping & Same-File Companion Folding ([PAT-VIS-39])", () => {
+  it("folds same-file companion StyleSheet.create onto screen/component contracts, groups standalone leaf setup files into one Init: <pkg> node with foldedFunctions, and keeps flow-bearing bootstrap files partitioned (including cloud rehydration)", () => {
+    const graph: RepresentationGraph = {
+      extractorVersion: "0.2.50",
+      analyzedAt: "2026-12-04T00:00:00.000Z",
+      nodes: [
+        {
+          id: "du-mobile",
+          name: "Deployment Unit: mobileapp",
+          type: "BOUNDARY",
+          entityType: "DEPLOYMENT_UNIT",
+          patternId: "boundary.deployment-unit",
+          scope: "USER",
+          evidence: { filePath: "apps/mobile" },
+        },
+        {
+          id: "init-mobile",
+          name: "Init: mobileapp",
+          type: "BOUNDARY",
+          entityType: "INIT_BLOCK",
+          patternId: "boundary.init-block",
+          parentBoundaryId: "du-mobile",
+          scope: "USER",
+          evidence: [
+            { filePath: "apps/mobile/app/(tabs)/calendar.tsx", lineNumber: 286 },
+            { filePath: "apps/mobile/components/EventCard.tsx", lineNumber: 140 },
+            { filePath: "apps/mobile/i18n/index.ts", lineNumber: 132 },
+            { filePath: "apps/mobile/config/sentry.ts", lineNumber: 14 },
+            { filePath: "apps/mobile/services/supabaseClient.ts", lineNumber: 38 },
+            { filePath: "apps/mobile/workers/syncBootstrap.ts", lineNumber: 12 },
+          ],
+        },
+        {
+          id: "screen-calendar",
+          name: "Expo Screen: /calendar",
+          type: "CONTRACT",
+          entityType: "NEXTJS_PAGE",
+          patternId: "contract.expo-router-screen-and-layout",
+          parentBoundaryId: "du-mobile",
+          scope: "USER",
+          evidence: { filePath: "apps/mobile/app/(tabs)/calendar.tsx", lineNumber: 20 },
+        },
+        {
+          id: "comp-event-card",
+          name: "React Component: EventCard",
+          type: "CONTRACT",
+          entityType: "REACT_COMPONENT",
+          patternId: "contract.react-component",
+          parentBoundaryId: "du-mobile",
+          scope: "USER",
+          evidence: { filePath: "apps/mobile/components/EventCard.tsx", lineNumber: 10 },
+        },
+        {
+          id: "fn-sync-events",
+          name: "Exported Function: runStartupSync",
+          type: "CONTRACT",
+          entityType: "EXPORTED_FUNCTION",
+          patternId: "contract.exported-function",
+          parentBoundaryId: "du-mobile",
+          scope: "USER",
+          evidence: { filePath: "apps/mobile/services/syncService.ts", lineNumber: 5 },
+        },
+        {
+          id: "oc-db-refresh",
+          name: "DB Call: supabase.auth.startAutoRefresh",
+          type: "OPEN_CONNECTOR",
+          entityType: "DB_QUERY",
+          patternId: "open-connector.db-call",
+          scope: "USER",
+          evidence: { filePath: "apps/mobile/services/supabaseClient.ts", lineNumber: 38 },
+        },
+        {
+          id: "pkg-rn",
+          name: "Package: react-native",
+          type: "OPEN_CONNECTOR",
+          entityType: "EXTERNAL_PACKAGE",
+          patternId: "open-connector.external-package",
+          scope: "USER",
+          evidence: { filePath: "apps/mobile/app/(tabs)/calendar.tsx", lineNumber: 1 },
+        },
+        {
+          id: "pkg-i18next",
+          name: "Package: i18next",
+          type: "OPEN_CONNECTOR",
+          entityType: "EXTERNAL_PACKAGE",
+          patternId: "open-connector.external-package",
+          scope: "USER",
+          evidence: { filePath: "apps/mobile/i18n/index.ts", lineNumber: 1 },
+        },
+        {
+          id: "pkg-sentry",
+          name: "Package: @sentry/react-native",
+          type: "OPEN_CONNECTOR",
+          entityType: "EXTERNAL_PACKAGE",
+          patternId: "open-connector.external-package",
+          scope: "USER",
+          evidence: { filePath: "apps/mobile/config/sentry.ts", lineNumber: 1 },
+        },
+      ],
+      edges: [
+        // Screen renders EventCard so both companion contracts are on the board
+        {
+          id: "e-render-card",
+          name: "Renders: <EventCard />",
+          type: "RELATIONSHIP",
+          entityType: "RENDERS",
+          patternId: "relationship.jsx-element",
+          sourceId: "screen-calendar",
+          targetId: "comp-event-card",
+          status: "DETERMINISTIC",
+          confidence: "HIGH",
+          scope: "USER",
+          evidence: { filePath: "apps/mobile/app/(tabs)/calendar.tsx", lineNumber: 60 },
+        },
+        // Batched StyleSheet.create() across companion files (calendar.tsx + EventCard.tsx)
+        {
+          id: "e-stylesheet-batched",
+          name: "Call: StyleSheet.create()",
+          type: "RELATIONSHIP",
+          entityType: "CALL",
+          patternId: "relationship.inferred-method-call",
+          sourceId: "init-mobile",
+          targetId: "pkg-rn",
+          status: "INFERRED",
+          confidence: "MEDIUM",
+          scope: "USER",
+          evidence: [
+            {
+              filePath: "apps/mobile/app/(tabs)/calendar.tsx",
+              lineNumber: 286,
+              evidenceRole: "syntax-call",
+            },
+            {
+              filePath: "apps/mobile/components/EventCard.tsx",
+              lineNumber: 140,
+              evidenceRole: "syntax-call",
+            },
+          ],
+        },
+        // Standalone leaf setup file #1: i18n/index.ts -> i18next
+        {
+          id: "e-i18n-init",
+          name: "Call: i18n.init()",
+          type: "RELATIONSHIP",
+          entityType: "CALL",
+          patternId: "relationship.inferred-method-call",
+          sourceId: "init-mobile",
+          targetId: "pkg-i18next",
+          status: "INFERRED",
+          confidence: "MEDIUM",
+          scope: "USER",
+          evidence: {
+            filePath: "apps/mobile/i18n/index.ts",
+            lineNumber: 132,
+            evidenceRole: "syntax-call",
+          },
+        },
+        // Standalone leaf setup file #2: config/sentry.ts -> @sentry/react-native
+        {
+          id: "e-sentry-init",
+          name: "Call: Sentry.init()",
+          type: "RELATIONSHIP",
+          entityType: "CALL",
+          patternId: "relationship.inferred-method-call",
+          sourceId: "init-mobile",
+          targetId: "pkg-sentry",
+          status: "INFERRED",
+          confidence: "MEDIUM",
+          scope: "USER",
+          evidence: {
+            filePath: "apps/mobile/config/sentry.ts",
+            lineNumber: 14,
+            evidenceRole: "syntax-call",
+          },
+        },
+        // Flow-bearing bootstrap file #1: services/supabaseClient.ts -> DB_QUERY
+        {
+          id: "e-supa-refresh",
+          name: "Call: DB Call: supabase.auth.startAutoRefresh",
+          type: "RELATIONSHIP",
+          entityType: "CALL",
+          patternId: "generic.relationship",
+          sourceId: "init-mobile",
+          targetId: "oc-db-refresh",
+          status: "DETERMINISTIC",
+          confidence: "HIGH",
+          scope: "USER",
+          evidence: {
+            filePath: "apps/mobile/services/supabaseClient.ts",
+            lineNumber: 38,
+            evidenceRole: "syntax-call",
+          },
+        },
+        // Flow-bearing bootstrap file #2: workers/syncBootstrap.ts -> runStartupSync
+        {
+          id: "e-sync-boot",
+          name: "Call: runStartupSync()",
+          type: "RELATIONSHIP",
+          entityType: "CALL",
+          patternId: "relationship.function-call",
+          sourceId: "init-mobile",
+          targetId: "fn-sync-events",
+          status: "DETERMINISTIC",
+          confidence: "HIGH",
+          scope: "USER",
+          evidence: {
+            filePath: "apps/mobile/workers/syncBootstrap.ts",
+            lineNumber: 12,
+            evidenceRole: "syntax-call",
+          },
+        },
+      ],
+    };
+
+    const rules = normalizeRulesConfig({});
+    const sg = runStoryTracer(graph, undefined, rules);
+    const layout = runGridMapper(runZipMerge(sg), rules);
+
+    const initNodes = layout.nodes.filter(
+      (n) => !n.isPackage && n.entityType === "INIT_BLOCK",
+    );
+    const initLabels = initNodes.map((n) => n.label).sort();
+
+    // 1. Companion files (calendar.tsx, EventCard.tsx) MUST NOT spawn duplicate Init cards
+    assert.ok(
+      !initLabels.some((l) => l.includes("calendar.tsx") || l.includes("EventCard.tsx")),
+      `Companion files must fold into their contracts, got: ${initLabels.join(", ")}`,
+    );
+
+    // 2. Companion screen absorbed Dependency: pkg:react-native badge
+    const calendarNode = layout.nodes.find((n) => n.id.includes("screen-calendar"));
+    assert.ok(calendarNode, "Expected /calendar screen on canvas");
+    assert.ok(
+      calendarNode.badges.includes("Dependency: pkg:react-native"),
+      `Expected Dependency: pkg:react-native on /calendar screen, got: ${calendarNode.badges.join(", ")}`,
+    );
+
+    // 3. Exactly 3 Init nodes: 2 flow-bearing file starters + 1 grouped leaf setup Init: mobileapp
+    assert.deepEqual(initLabels, [
+      "Init: mobileapp",
+      "Init: services/supabaseClient.ts",
+      "Init: workers/syncBootstrap.ts",
+    ]);
+
+    const groupedLeafInit = initNodes.find((n) => n.label === "Init: mobileapp")!;
+    assert.equal(groupedLeafInit.role, "INGRESS_RETURN");
+    const foldedLabels = (groupedLeafInit.foldedFunctions ?? []).map((f) => f.label).sort();
+    assert.deepEqual(foldedLabels, [
+      "config/sentry.ts → Sentry.init()",
+      "i18n/index.ts → i18n.init()",
+    ]);
+    assert.ok(groupedLeafInit.badges.includes("Dependency: pkg:i18next"));
+    assert.ok(groupedLeafInit.badges.includes("Dependency: pkg:@sentry/react-native"));
+
+    // 4. Stateless Cloud Layout anonymize -> executeStatelessLayout -> rehydrateCloudLayout parity
+    const { request, hydrationMap } = anonymizeGraphForCloudLayout(graph, undefined, rules);
+    const serializedRequest = JSON.stringify(request);
+    assert.ok(!serializedRequest.includes("calendar.tsx"));
+    assert.ok(!serializedRequest.includes("Sentry.init"));
+    assert.ok(!serializedRequest.includes("mobileapp"));
+
+    const cloudResp = executeStatelessLayout(request);
+    const rehydrated = rehydrateCloudLayout(cloudResp, hydrationMap, graph, "mobileapp");
+    const cloudInitNodes = rehydrated.nodes.filter(
+      (n) => !n.isPackage && n.entityType === "INIT_BLOCK",
+    );
+    assert.deepEqual(
+      cloudInitNodes.map((n) => n.label).sort(),
+      [
+        "Init: mobileapp",
+        "Init: services/supabaseClient.ts",
+        "Init: workers/syncBootstrap.ts",
+      ],
+    );
+    const cloudGroupedInit = cloudInitNodes.find((n) => n.label === "Init: mobileapp")!;
+    assert.deepEqual(
+      (cloudGroupedInit.foldedFunctions ?? []).map((f) => f.label).sort(),
+      [
+        "config/sentry.ts → Sentry.init()",
+        "i18n/index.ts → i18n.init()",
+      ],
+    );
   });
 });

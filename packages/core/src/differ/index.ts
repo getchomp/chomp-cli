@@ -87,6 +87,7 @@ const EXTRACTOR_UPGRADE_METADATA_KEYS = [
   'importSpecifier',
   'resolvedFilePath',
   'targetSymbol',
+  'workspaceDependencies',
 ] as const;
 
 /**

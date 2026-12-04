@@ -71,6 +71,7 @@ import {
   classifyFileRole,
   deriveVueSfcComponentName,
   deriveSvelteComponentName,
+  extractSupabaseOpenConnectors,
   isBindWrappedLocalExpression,
   isMdxOrAstroFilePath,
   isSvelteRuneCall,
@@ -4573,11 +4574,12 @@ function visitInferredCallRelationship(
     if (rootText) {
       const methodName = memberAccess.memberName;
 
-      // Skip known open connectors (HTTP and DB clients, local aliases, Drizzle query chains, and browser postMessage IPC)
+      // Skip known open connectors (HTTP and DB clients, local aliases, Drizzle query chains, Supabase Function invokes, and browser postMessage IPC)
       if (
         isLocalOpenConnectorClient(rootText, sourceFile, methodName, repoRoot, workspaceRegistry) ||
         isWindowPostMessageCall(node) ||
         extractDrizzleQueryChain(node, getEvidence, nextId) !== null ||
+        extractSupabaseOpenConnectors(node, getEvidence, nextId) !== null ||
         isInnerDrizzleQueryChainCall(node, getEvidence, nextId)
       ) {
         return null;

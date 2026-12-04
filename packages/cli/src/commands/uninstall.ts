@@ -32,6 +32,7 @@ const RULE_FILES = [
   "AGENTS.md",
   "CLAUDE.md",
   ".kiro/steering/chomp-architecture.md",
+  ".kiro/steering/chomp-specs.md",
 ];
 const MCP_FILES = [
   ".cursor/mcp.json",
@@ -43,7 +44,10 @@ const MCP_FILES = [
 function isDefaultKiroSteeringRemainder(text: string): boolean {
   const withoutFrontmatter = text
     .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "")
-    .replace(/^#\s+Chomp Architecture & Structural Navigation\s*$/m, "")
+    .replace(
+      /^#\s+(?:Chomp Architecture & Structural Navigation|Chomp Spec-to-Map Blueprint Workflow)\s*$/m,
+      "",
+    )
     .trim();
   return withoutFrontmatter.length === 0;
 }
@@ -115,16 +119,20 @@ export function runUninstall(
 
   // 1. Strip Chomp Harness blocks from rule & steering files
   const harnessRegex =
-    /# --- BEGIN CHOMP HARNESS ---\r?\n[\s\S]*?# --- END CHOMP HARNESS ---\r?\n?/g;
+    /# --- BEGIN CHOMP (?:SPEC )?HARNESS ---\r?\n[\s\S]*?# --- END CHOMP (?:SPEC )?HARNESS ---\r?\n?/g;
 
   for (const file of RULE_FILES) {
     const filePath = resolve(cwd, file);
     if (existsSync(filePath)) {
       const content = readFileSync(filePath, "utf8");
-      if (content.includes("# --- BEGIN CHOMP HARNESS ---")) {
+      if (
+        content.includes("# --- BEGIN CHOMP HARNESS ---") ||
+        content.includes("# --- BEGIN CHOMP SPEC HARNESS ---")
+      ) {
         const newContent = content.replace(harnessRegex, "").trim();
         const isEmptySteering =
-          file === ".kiro/steering/chomp-architecture.md" &&
+          (file === ".kiro/steering/chomp-architecture.md" ||
+            file === ".kiro/steering/chomp-specs.md") &&
           isDefaultKiroSteeringRemainder(newContent);
         if (newContent === "" || isEmptySteering) {
           unlinkSync(filePath);

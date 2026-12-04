@@ -146,6 +146,7 @@ export async function runAnalyze(
       CORE_EXTRACTOR_VERSION,
       commitSha,
       excludeWorkspaces,
+      { branchName },
     );
 
     if (onProgress) {

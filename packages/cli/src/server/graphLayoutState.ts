@@ -17,6 +17,9 @@ import {
   analyzeTarget,
   compareGraphs,
   computeGraphHealthMetrics,
+  detectModelHonestyWarnings,
+  isPlanBranchName,
+  scopeGraphPlannedStateForBranch,
   validateLayoutPayload,
   type ChompRulesConfig,
   type DiffSummaryStats,
@@ -297,10 +300,14 @@ export async function loadBaseGraphCached(
         return null;
       }
       const repo = repos[0];
-      const graph = await storage.getRepresentationGraph(repo.id);
+      const rawGraph = await storage.getRepresentationGraph(repo.id);
       const overlays = await storage.getEntityOverlays(repo.id);
       await storage.close();
-      if (!graph) return null;
+      if (!rawGraph) return null;
+      const effectiveRepoBranch = repo.branchName ?? rawGraph.branchName;
+      const graph = effectiveRepoBranch
+        ? scopeGraphPlannedStateForBranch(rawGraph, effectiveRepoBranch)
+        : rawGraph;
       // Closing a WAL-mode SQLite connection checkpoints `-wal` into `graph.db`,
       // updating `mtimeMs`. Record the post-close `mtimeMs` so subsequent reads hit cache.
       const postCloseMtime = getCurrentDbMtime(activeDbPath);
@@ -605,15 +612,24 @@ export interface InMemoryBaseGraphContext {
 
 const MAX_REF_GRAPH_CACHE_FILES = 12;
 
+function refGraphCacheFilename(fullCommitSha: string, branchOrRef?: string): string {
+  const prefix = isPlanBranchName(branchOrRef) ? "ref-graph-plan-" : "ref-graph-";
+  return `${prefix}${fullCommitSha.slice(0, 12)}.json`;
+}
+
 function writeRefGraphDiskCache(
   cacheDir: string,
   fullCommitSha: string,
   commitMessage: string | undefined,
   graph: RepresentationGraph,
+  branchOrRef?: string,
 ): void {
   try {
     mkdirSync(cacheDir, { recursive: true });
-    const cachePath = join(cacheDir, `ref-graph-${fullCommitSha.slice(0, 12)}.json`);
+    const cachePath = join(
+      cacheDir,
+      refGraphCacheFilename(fullCommitSha, branchOrRef ?? graph.branchName),
+    );
     writeFileSync(
       cachePath,
       JSON.stringify({
@@ -724,11 +740,20 @@ export function tryReuseInMemoryBaseGraph(
     return null;
   }
 
-  const filtered = filterToUserScopeGraph({
+  const targetBranchOrRef = refInfo.branchName || refInfo.ref;
+  const targetIsPlan = isPlanBranchName(targetBranchOrRef);
+  const baseBranchName = baseData.repo.branchName ?? baseData.graph.branchName;
+  // Never reuse a non-plan base graph (whose planned metadata was stripped) to satisfy a `plan/*` ref
+  if (targetIsPlan && baseBranchName && !isPlanBranchName(baseBranchName)) {
+    return null;
+  }
+
+  const rawFiltered = filterToUserScopeGraph({
     ...baseData.graph,
     commitSha: refInfo.fullCommitSha,
     ...(refInfo.branchName ? { branchName: refInfo.branchName } : {}),
   });
+  const filtered = scopeGraphPlannedStateForBranch(rawFiltered, targetBranchOrRef);
 
   return {
     ref: refInfo.ref,
@@ -789,10 +814,12 @@ export async function resolveCommittedRefGraph(
     }
   }
 
+  const effectiveRefName = branchName || refOrBranch;
+  const targetIsPlan = isPlanBranchName(effectiveRefName);
   const cacheDir = options?.dbPath
     ? join(dirname(options.dbPath), "cache")
     : resolve(repoPath, ".chomp", "cache");
-  const cacheFilename = `ref-graph-${fullCommitSha.slice(0, 12)}.json`;
+  const cacheFilename = refGraphCacheFilename(fullCommitSha, effectiveRefName);
   const candidateCachePaths = [join(cacheDir, cacheFilename)];
   const identity = getGitRepoIdentity(repoPath);
   if (identity?.primaryRepoRoot) {
@@ -823,7 +850,10 @@ export async function resolveCommittedRefGraph(
             fullCommitSha,
             branchName,
             commitMessage: commitMessage ?? parsed.commitMessage,
-            graph: parsed.graph as RepresentationGraph,
+            graph: scopeGraphPlannedStateForBranch(
+              parsed.graph as RepresentationGraph,
+              effectiveRefName,
+            ),
             tier: "disk-cache",
           };
         }
@@ -873,16 +903,25 @@ export async function resolveCommittedRefGraph(
           continue;
         }
         const dbGraph = await storage.getRepresentationGraph(repoRec.id);
+        const recBranch = repoRec.branchName ?? dbGraph?.branchName;
         if (
           dbGraph &&
-          (!dbGraph.extractorVersion || dbGraph.extractorVersion === CORE_EXTRACTOR_VERSION)
+          (!dbGraph.extractorVersion || dbGraph.extractorVersion === CORE_EXTRACTOR_VERSION) &&
+          !(targetIsPlan && recBranch && !isPlanBranchName(recBranch))
         ) {
-          const filtered = filterToUserScopeGraph({
+          const rawFiltered = filterToUserScopeGraph({
             ...dbGraph,
             commitSha: fullCommitSha,
             ...(branchName ? { branchName } : {}),
           });
-          writeRefGraphDiskCache(cacheDir, fullCommitSha, commitMessage, filtered);
+          const filtered = scopeGraphPlannedStateForBranch(rawFiltered, effectiveRefName);
+          writeRefGraphDiskCache(
+            cacheDir,
+            fullCommitSha,
+            commitMessage,
+            filtered,
+            effectiveRefName,
+          );
           return {
             ref: refOrBranch,
             commitSha,
@@ -927,13 +966,23 @@ export async function resolveCommittedRefGraph(
       CORE_EXTRACTOR_VERSION,
       fullCommitSha,
       excludeWorkspaces,
+      { branchName: effectiveRefName },
     );
-    const filtered = filterToUserScopeGraph({
-      ...rawGraph,
-      commitSha: fullCommitSha,
-      ...(branchName ? { branchName } : {}),
-    });
-    writeRefGraphDiskCache(cacheDir, fullCommitSha, commitMessage, filtered);
+    const filtered = scopeGraphPlannedStateForBranch(
+      filterToUserScopeGraph({
+        ...rawGraph,
+        commitSha: fullCommitSha,
+        ...(branchName ? { branchName } : {}),
+      }),
+      effectiveRefName,
+    );
+    writeRefGraphDiskCache(
+      cacheDir,
+      fullCommitSha,
+      commitMessage,
+      filtered,
+      effectiveRefName,
+    );
     return {
       ref: refOrBranch,
       commitSha,
@@ -1105,6 +1154,7 @@ export async function buildLayout(
 
   // Strip raw source code snippets from evidence so only filePath:lineNumber is exposed
   targetGraph = stripEvidenceSnippetsFromGraph(targetGraph);
+  const repoModelWarnings = detectModelHonestyWarnings(targetGraph, { repoPath });
 
   const hasLocalMaster = hasLocalMasterLayoutEngine();
   const explicitCloudUrl = (
@@ -1134,6 +1184,11 @@ export async function buildLayout(
       );
       if (cloudLayout.diffSummary) {
         cloudLayout.diffSummary = enrichDiffSummaryMeta(cloudLayout.diffSummary);
+      }
+      if (repoModelWarnings.length > 0) {
+        cloudLayout.modelWarnings = repoModelWarnings;
+      } else {
+        delete cloudLayout.modelWarnings;
       }
       await reportStage(4);
       return { layout: cloudLayout, liveGraph: resolvedLiveGraph };
@@ -1215,6 +1270,9 @@ export async function buildLayout(
     overlays,
   );
   layoutData.healthSummary = systemHealth;
+  if (repoModelWarnings.length > 0) {
+    layoutData.modelWarnings = repoModelWarnings;
+  }
   if (layoutData.packageBounds) {
     for (const [pkg, bounds] of Object.entries(layoutData.packageBounds)) {
       if (packageHealthByPkg[pkg]) {

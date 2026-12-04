@@ -12,20 +12,19 @@ import {
   SHIM_OVERLAY_LAYER,
   analyzeTarget,
   compareGraphs,
+  isPlanBranchName,
+  scopeGraphPlannedStateForBranch,
   type BaseStalenessReason,
   type GraphDelta,
   type RepresentationGraph,
 } from "@getchomp/core";
 import {
   auditGraphHealth,
-  buildActiveViewUrl,
   checkGraphBoundaries,
   computeBlastRadius,
   filterNodesForMcp,
   findGraphRedundancies,
   hydrateNodeOverlays,
-  resolveViewNodeIds,
-  resolveViewTargetAltitude,
 } from "./intelligence.js";
 import {
   applyActivePluginProjections,
@@ -47,7 +46,11 @@ import {
   classifySemanticOverlayMap,
   isEnrichmentTargetNode,
 } from "./enrichNodesPlugin.js";
-import { getConventionsReference } from "./conventionsReference.js";
+import {
+  formatCompactConventionsReference,
+  getConventionsReference,
+  type FormatCompactConventionsOptions,
+} from "./conventionsReference.js";
 import { diffDesignSystem } from "./designSystemPlugin.js";
 import { resolveBaselinePath } from "./designSystem/baseline.js";
 import { resolveDesignSystemConfig } from "./designSystem/config.js";
@@ -61,6 +64,26 @@ import {
   type StoriesAction,
   type StoriesScope,
 } from "./storiesTool.js";
+import {
+  formatImplBranchName,
+  formatPlanBranchName,
+  normalizePlanSlug,
+  planArchitecture,
+  type GraduateContractSelector,
+  type PlanArchitectureAction,
+  type PlanArchitectureInput,
+  type PlanArchitectureResult,
+  type PlanClassMethodSpec,
+  type PlanContractParamSpec,
+  type PlanGuidedFlowSummary,
+  type PlanPlannedCallSpec,
+  type PlanScaffoldContractSpec,
+  type PlanScaffoldPackageSpec,
+  type PlannedContractKind,
+  type PlannedContractStatusItem,
+  type PlannedPackageStatusItem,
+  type PlannedWorkspaceLinkItem,
+} from "./planArchitectureTool.js";
 
 export {
   buildGuidedFlowUrl,
@@ -71,6 +94,27 @@ export {
   type StepValidationResult,
   type StoriesAction,
   type StoriesScope,
+};
+
+export {
+  formatImplBranchName,
+  formatPlanBranchName,
+  normalizePlanSlug,
+  planArchitecture,
+  type GraduateContractSelector,
+  type PlanArchitectureAction,
+  type PlanArchitectureInput,
+  type PlanArchitectureResult,
+  type PlanClassMethodSpec,
+  type PlanContractParamSpec,
+  type PlanGuidedFlowSummary,
+  type PlanPlannedCallSpec,
+  type PlanScaffoldContractSpec,
+  type PlanScaffoldPackageSpec,
+  type PlannedContractKind,
+  type PlannedContractStatusItem,
+  type PlannedPackageStatusItem,
+  type PlannedWorkspaceLinkItem,
 };
 
 export {
@@ -225,10 +269,22 @@ export {
 } from "./enrichNodesPlugin.js";
 
 export {
+  createRepoWaiverMatcher,
+  loadConfigAllowEntries,
+  parseInlineWaiversFromText,
+  type ConfigAllowRuleEntry,
+  type RepoWaiverMatcher,
+  type WaivedFinding,
+  type WaiverMatchHit,
+} from "./waivers.js";
+
+export {
+  formatCompactConventionsReference,
   getConventionsReference,
   type BuiltInFrameworkCatalog,
   type ConventionSignalKind,
   type ConventionsReferenceReport,
+  type FormatCompactConventionsOptions,
   type GetConventionsReferenceOptions,
   type ShapeKeyRemediationAdvice,
   type SignalRemediationPlaybookEntry,
@@ -248,18 +304,109 @@ function cleanGitEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-export function resolveActiveMcpRepo(fallbackTargetPath: string = process.cwd()): {
+export interface ResolveActiveMcpRepoOptions {
+  /**
+   * When true, strictly pins resolution to `fallbackTargetPath` and never reads
+   * mutable global `~/.chomp/context.json` or `master_context.json`.
+   * Defaults to `true` whenever `fallbackTargetPath` is explicitly provided.
+   */
+  pinned?: boolean;
+  /**
+   * Explicit opt-in for legacy global (unpinned) MCP configurations that omit a repo path
+   * and run outside any `.chomp` / `.git` workspace.
+   */
+  allowGlobalContextOverride?: boolean;
+}
+
+export interface RunMcpServerOptions {
+  /**
+   * When true (default when `targetPath` is explicitly supplied), locks this MCP server
+   * process to `targetPath` for its entire lifetime so concurrent Chomp runs in other
+   * repositories never hijack active sessions.
+   */
+  pinned?: boolean;
+}
+
+function resolveCanonicalRepoRootFromPath(candidatePath: string): string {
+  try {
+    const stat = statSync(candidatePath);
+    const isDir = stat.isDirectory();
+    const startDir = resolve(isDir ? candidatePath : dirname(candidatePath));
+    if (
+      existsSync(resolve(startDir, ".chomp")) ||
+      existsSync(resolve(startDir, ".git")) ||
+      startDir.includes("/fixtures/cloned-repos/") ||
+      startDir.includes("/fixtures/test-repos/")
+    ) {
+      return startDir;
+    }
+    return execSync("git rev-parse --show-toplevel", {
+      cwd: startDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      env: cleanGitEnv(),
+    }).trim();
+  } catch {
+    try {
+      const stat = statSync(candidatePath);
+      return resolve(stat.isDirectory() ? candidatePath : dirname(candidatePath));
+    } catch {
+      return resolve(candidatePath);
+    }
+  }
+}
+
+function isInsideRealWorkspaceDirectory(candidatePath: string): boolean {
+  try {
+    const resolved = resolve(candidatePath);
+    const home = resolve(homedir());
+    if (resolved === "/" || resolved === home) return false;
+    if (existsSync(resolve(resolved, ".chomp")) || existsSync(resolve(resolved, ".git"))) {
+      return true;
+    }
+    const top = execSync("git rev-parse --show-toplevel", {
+      cwd: resolved,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      env: cleanGitEnv(),
+    }).trim();
+    return Boolean(top && resolve(top) !== home && resolve(top) !== "/");
+  } catch {
+    return false;
+  }
+}
+
+export function resolveActiveMcpRepo(
+  fallbackTargetPath?: string,
+  options?: ResolveActiveMcpRepoOptions,
+): {
   repoPath: string;
   repoName: string;
   repoId: string;
   dbPath: string;
 } {
-  let candidatePath = fallbackTargetPath;
+  const hasExplicitTarget = typeof fallbackTargetPath === "string" && fallbackTargetPath.trim().length > 0;
+  const effectiveFallback = hasExplicitTarget ? fallbackTargetPath! : process.cwd();
+  const isPinned =
+    options?.pinned ??
+    (options?.allowGlobalContextOverride === true
+      ? false
+      : hasExplicitTarget || isInsideRealWorkspaceDirectory(effectiveFallback));
+
+  if (isPinned) {
+    const repoPath = resolveCanonicalRepoRootFromPath(effectiveFallback);
+    const repoName = resolveRepoName(repoPath);
+    const repoId = repoName.toLowerCase().replace(/[^a-z0-9_-]/g, "_");
+    const dbPath = resolve(repoPath, ".chomp", "graph.db");
+    return { repoPath, repoName, repoId, dbPath };
+  }
+
+  let candidatePath = effectiveFallback;
   const masterRootEnv = process.env.CHOMP_MASTER_ROOT?.trim();
   const ctxPaths = Array.from(
     new Set([
       resolve(homedir(), ".chomp", "context.json"),
-      resolve(fallbackTargetPath, ".chomp", "master_context.json"),
+      resolve(effectiveFallback, ".chomp", "master_context.json"),
       ...(masterRootEnv
         ? [resolve(masterRootEnv, ".chomp", "master_context.json")]
         : []),
@@ -294,39 +441,11 @@ export function resolveActiveMcpRepo(fallbackTargetPath: string = process.cwd())
         break;
       }
     } catch {
-      // Fall back to next candidate or fallbackTargetPath
+      // Fall back to next candidate or effectiveFallback
     }
   }
 
-  let repoPath = candidatePath;
-  try {
-    const stat = statSync(candidatePath);
-    const isDir = stat.isDirectory();
-    const startDir = isDir ? candidatePath : dirname(candidatePath);
-    if (
-      existsSync(resolve(startDir, ".chomp")) ||
-      existsSync(resolve(startDir, ".git")) ||
-      startDir.includes("/fixtures/cloned-repos/") ||
-      startDir.includes("/fixtures/test-repos/")
-    ) {
-      repoPath = startDir;
-    } else {
-      repoPath = execSync("git rev-parse --show-toplevel", {
-        cwd: startDir,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-        env: cleanGitEnv(),
-      }).trim();
-    }
-  } catch {
-    try {
-      const stat = statSync(candidatePath);
-      repoPath = stat.isDirectory() ? candidatePath : dirname(candidatePath);
-    } catch {
-      repoPath = candidatePath;
-    }
-  }
-
+  const repoPath = resolveCanonicalRepoRootFromPath(candidatePath);
   const repoName = contextRepoName ?? resolveRepoName(repoPath);
   const repoId = contextRepoId ?? repoName.toLowerCase().replace(/[^a-z0-9_-]/g, "_");
   const dbPath = resolve(repoPath, ".chomp", "graph.db");
@@ -405,10 +524,19 @@ export async function loadActiveGraphCached(
   const graph = await withStorage(
     resolvedDbPath,
     async (storage) => {
-      const direct = await storage.getRepresentationGraph(repoId);
-      if (direct) return direct;
-      const repos = await storage.listRepositories();
-      return repos[0] ? storage.getRepresentationGraph(repos[0].id) : null;
+      const repos =
+        typeof storage.listRepositories === "function"
+          ? await storage.listRepositories()
+          : [];
+      const matchedRepo = repos.find((r) => r.id === repoId) ?? repos[0];
+      const raw =
+        (await storage.getRepresentationGraph(repoId)) ??
+        (matchedRepo ? await storage.getRepresentationGraph(matchedRepo.id) : null);
+      if (!raw) return null;
+      const effectiveBranch = matchedRepo?.branchName ?? raw.branchName;
+      return effectiveBranch
+        ? scopeGraphPlannedStateForBranch(raw, effectiveBranch)
+        : raw;
     },
     storageFactory
   );
@@ -539,6 +667,7 @@ function extractLiveUserGraph(
   repoPath: string,
   headCommitSha: string | undefined,
   excludeWorkspaces: string[],
+  options?: { branchName?: string; allowPlannedOnAnyBranch?: boolean },
 ): RepresentationGraph {
   const currentFp = computeCoreSourceFingerprint();
   if (
@@ -552,9 +681,15 @@ function extractLiveUserGraph(
       try {
         const childScript = `
           import { pathToFileURL } from "node:url";
-          const [entryPath, targetRepo, commitArg, exclJson] = process.argv.slice(1);
+          const [entryPath, targetRepo, commitArg, exclJson, optsJson] = process.argv.slice(1);
           const mod = await import(pathToFileURL(entryPath).href);
-          const g = mod.analyzeTarget(targetRepo, mod.CORE_EXTRACTOR_VERSION, commitArg || undefined, JSON.parse(exclJson));
+          const g = mod.analyzeTarget(
+            targetRepo,
+            mod.CORE_EXTRACTOR_VERSION,
+            commitArg || undefined,
+            JSON.parse(exclJson),
+            optsJson ? JSON.parse(optsJson) : undefined
+          );
           const userNodes = g.nodes.filter((n) => (n.scope ?? "USER") === "USER");
           const userNodeIds = new Set(userNodes.map((n) => n.id));
           process.stdout.write(JSON.stringify({
@@ -567,7 +702,15 @@ function extractLiveUserGraph(
         `;
         const stdout = execFileSync(
           tsxBin,
-          ["-e", childScript, coreEntry, repoPath, headCommitSha ?? "", JSON.stringify(excludeWorkspaces)],
+          [
+            "-e",
+            childScript,
+            coreEntry,
+            repoPath,
+            headCommitSha ?? "",
+            JSON.stringify(excludeWorkspaces),
+            options ? JSON.stringify(options) : "",
+          ],
           {
             encoding: "utf8",
             maxBuffer: 64 * 1024 * 1024,
@@ -586,6 +729,7 @@ function extractLiveUserGraph(
     CORE_EXTRACTOR_VERSION,
     headCommitSha,
     excludeWorkspaces,
+    options,
   );
   const userNodes = raw.nodes.filter((n) => (n.scope ?? "USER") === "USER");
   const userNodeIds = new Set(userNodes.map((n) => n.id));
@@ -831,11 +975,14 @@ function extractMcpArchivedGraph(
   fullCommitSha: string,
   excludeWorkspaces: string[],
   dbPath?: string,
+  refOrBranch?: string,
 ): RepresentationGraph {
+  const effectiveRef = refOrBranch?.trim() || "HEAD";
+  const cachePrefix = isPlanBranchName(effectiveRef) ? "ref-graph-plan-" : "ref-graph-";
   const cacheDir = dbPath
     ? join(dirname(dbPath), "cache")
     : resolve(repoPath, ".chomp", "cache");
-  const cachePath = join(cacheDir, `ref-graph-${fullCommitSha.slice(0, 12)}.json`);
+  const cachePath = join(cacheDir, `${cachePrefix}${fullCommitSha.slice(0, 12)}.json`);
   if (existsSync(cachePath)) {
     try {
       const parsed = JSON.parse(readFileSync(cachePath, "utf8"));
@@ -845,7 +992,10 @@ function extractMcpArchivedGraph(
         parsed?.graph &&
         Array.isArray(parsed.graph.nodes)
       ) {
-        return parsed.graph as RepresentationGraph;
+        return scopeGraphPlannedStateForBranch(
+          parsed.graph as RepresentationGraph,
+          effectiveRef,
+        );
       }
     } catch {
       // Fall through to archive extraction
@@ -870,7 +1020,10 @@ function extractMcpArchivedGraph(
       input: archiveBuf,
       stdio: ["pipe", "ignore", "ignore"],
     });
-    const graph = extractLiveUserGraph(archiveRoot, fullCommitSha, excludeWorkspaces);
+    const rawArchived = extractLiveUserGraph(archiveRoot, fullCommitSha, excludeWorkspaces, {
+      branchName: effectiveRef,
+    });
+    const graph = scopeGraphPlannedStateForBranch(rawArchived, effectiveRef);
     try {
       mkdirSync(cacheDir, { recursive: true });
       writeFileSync(
@@ -1004,7 +1157,13 @@ export async function computeGitRefDeltaWithShims(
 
   const excludeWorkspaces = loadRepoExcludeWorkspaces(repoPath);
   const overlayLayers = readRepoOverlayLayerToggles(repoPath);
-  const baseRaw = extractMcpArchivedGraph(repoPath, baseSha, excludeWorkspaces, options?.dbPath);
+  const baseRaw = extractMcpArchivedGraph(
+    repoPath,
+    baseSha,
+    excludeWorkspaces,
+    options?.dbPath,
+    baseRef,
+  );
   const baseProjected = applyActivePluginProjections(baseRaw, {
     repoPath,
     overlayLayers,
@@ -1021,6 +1180,7 @@ export async function computeGitRefDeltaWithShims(
       targetSha,
       excludeWorkspaces,
       options?.dbPath,
+      targetRef,
     );
     const targetProjected = applyActivePluginProjections(targetRaw, {
       repoPath,
@@ -1098,6 +1258,8 @@ export interface CompactDesignSystemDiffGate {
     newContrastFailureCount: number;
   };
   newIssues?: Record<string, Array<any>>;
+  advisories?: Array<any>;
+  waivedFindings?: Array<any>;
 }
 
 async function maybeComputeCompactDesignSystemGate(
@@ -1135,6 +1297,12 @@ async function maybeComputeCompactDesignSystemGate(
         newContrastFailureCount: ds.summary.newContrastFailureCount ?? 0,
       },
       ...(Object.keys(nonEmptyIssues).length > 0 ? { newIssues: nonEmptyIssues } : {}),
+      ...(ds.advisories && ds.advisories.length > 0
+        ? { advisories: ds.advisories.slice(0, 6) }
+        : {}),
+      ...(ds.waivedFindings && ds.waivedFindings.length > 0
+        ? { waivedFindings: ds.waivedFindings.slice(0, 10) }
+        : {}),
     };
   } catch {
     return undefined;
@@ -1150,6 +1318,8 @@ export interface ArchitecturalDiffGate {
     newBoundaryViolationCount: number;
     newBoundaryAdvisoryCount?: number;
     newCycleCount: number;
+    newPackageCycleCount?: number;
+    newContractCycleCount?: number;
   };
   newPassThroughWrappers: Array<any>;
   newDuplicateFlows: Array<any>;
@@ -1160,6 +1330,8 @@ export interface ArchitecturalDiffGate {
     packageCycles: Array<any>;
     contractCycles: Array<any>;
   };
+  advisories?: Array<any>;
+  waivedFindings?: Array<any>;
 }
 
 export function computeArchitecturalDiffGate(
@@ -1188,7 +1360,7 @@ export function computeArchitecturalDiffGate(
   const baseMiddlemenIds = new Set(
     baseRed.passThroughMiddlemen.map((m) => m.middleman.id),
   );
-  const newPassThroughWrappers = targetRed.passThroughMiddlemen.filter((m) => {
+  const candidatePassThroughWrappers = targetRed.passThroughMiddlemen.filter((m) => {
     if (baseMiddlemenIds.has(m.middleman.id)) return false;
     // Do not penalize backward-compatible cross-package facade adapters (e.g. refactoring an
     // existing @app/ui helper to delegate to a newly extracted @app/utils foundation package).
@@ -1196,6 +1368,15 @@ export function computeArchitecturalDiffGate(
     if (m.crossesPackageBoundary) return false;
     return true;
   });
+
+  // Only AST-verified single-statement identity relays act as deterministic WARN invariants;
+  // unverified graph-only suspects (when source files are unavailable) demote to advisories.
+  const newPassThroughWrappers = candidatePassThroughWrappers.filter(
+    (m) => m.verifiedIdentityRelay === true,
+  );
+  const unverifiedPassThroughSuspects = candidatePassThroughWrappers.filter(
+    (m) => m.verifiedIdentityRelay !== true,
+  );
 
   const baseSeqCallersBySig = new Map<string, Set<string>>();
   for (const seq of baseRed.duplicateStorySequences) {
@@ -1262,16 +1443,52 @@ export function computeArchitecturalDiffGate(
   );
 
   const cap = options?.limit ?? 25;
-  const totalNew =
+  // Deterministic invariants only: upward/isolation boundary violations, package-level cycles,
+  // AST-verified 1-statement identity relays, and non-test duplicate symbols.
+  const invariantCount =
     newPassThroughWrappers.length +
-    newDuplicateFlows.length +
     newDuplicateSymbols.length +
     newBoundaryViolations.length +
-    newPkgCycles.length +
-    newContractCycles.length;
+    newPkgCycles.length;
+
+  const advisories: Array<any> = [];
+  for (const u of unverifiedPassThroughSuspects.slice(0, 6)) {
+    advisories.push({
+      kind: "passThroughSuspect",
+      symbol: u.middleman?.label,
+      filePath: u.middleman?.filePath,
+      detail: u.agentReadinessGuidance,
+    });
+  }
+  for (const seq of newDuplicateFlows.slice(0, 6)) {
+    advisories.push({
+      kind: "duplicateStorySequence",
+      parallelCallers: seq.parallelCallers.slice(0, 4).map((c: any) => c.label),
+      sharedTargets: seq.sharedTargets.slice(0, 4).map((t: any) => t.label),
+      detail: seq.patternAlignmentGuidance,
+    });
+  }
+  for (const bAdv of newBoundaryAdvisories.slice(0, 6)) {
+    advisories.push({
+      kind: "boundaryAdvisory",
+      ruleId: bAdv.ruleId,
+      sourcePackage: bAdv.sourcePackage,
+      targetPackage: bAdv.targetPackage,
+      detail: bAdv.description,
+    });
+  }
+  for (const cc of newContractCycles.slice(0, 6)) {
+    advisories.push({
+      kind: "contractCycle",
+      cycleLength: cc.cycleLength,
+      nodes: Array.isArray(cc.nodes) ? cc.nodes.map((n: any) => n.label ?? n) : [],
+    });
+  }
+
+  const waivedFindings = (targetRed as any).waivedFindings as Array<any> | undefined;
 
   return {
-    gateStatus: totalNew === 0 ? "PASS" : "WARN",
+    gateStatus: invariantCount === 0 ? "PASS" : "WARN",
     summary: {
       newPassThroughWrapperCount: newPassThroughWrappers.length,
       newDuplicateFlowCount: newDuplicateFlows.length,
@@ -1281,6 +1498,8 @@ export function computeArchitecturalDiffGate(
         ? { newBoundaryAdvisoryCount: newBoundaryAdvisories.length }
         : {}),
       newCycleCount: newPkgCycles.length + newContractCycles.length,
+      ...(newPkgCycles.length > 0 ? { newPackageCycleCount: newPkgCycles.length } : {}),
+      ...(newContractCycles.length > 0 ? { newContractCycleCount: newContractCycles.length } : {}),
     },
     newPassThroughWrappers: newPassThroughWrappers.slice(0, cap),
     newDuplicateFlows: newDuplicateFlows.slice(0, cap),
@@ -1293,6 +1512,8 @@ export function computeArchitecturalDiffGate(
       packageCycles: newPkgCycles.slice(0, cap),
       contractCycles: newContractCycles.slice(0, cap),
     },
+    ...(advisories.length > 0 ? { advisories } : {}),
+    ...(waivedFindings && waivedFindings.length > 0 ? { waivedFindings } : {}),
   };
 }
 
@@ -1342,6 +1563,7 @@ export async function resolveLiveAndBaseGraphsForMcp(
           headCommitSha,
           excludeWorkspaces,
           dbPath,
+          gitState.currentBranch,
         );
         baseGraph = applyActivePluginProjections(baseRaw, {
           repoPath,
@@ -1381,6 +1603,7 @@ export async function resolveLiveAndBaseGraphsForMcp(
         baseSha,
         excludeWorkspaces,
         dbPath,
+        gitState.defaultBaseBranch,
       );
       baseGraph = applyActivePluginProjections(baseRaw, {
         repoPath,
@@ -1428,6 +1651,7 @@ export function formatCompactMcpDiff(
     gateStatus?: "PASS" | "WARN";
     architecturalGate?: ArchitecturalDiffGate;
     designSystemGate?: CompactDesignSystemDiffGate;
+    advisories?: Array<any>;
   },
   options?: {
     includeLexicalShift?: boolean;
@@ -1435,20 +1659,22 @@ export function formatCompactMcpDiff(
     verbose?: boolean;
     maxNodes?: number;
     maxEdges?: number;
+    maxChars?: number;
   },
 ) {
   const includeLexical = Boolean(options?.includeLexicalShift);
   const includeUnchanged = Boolean(options?.includeUnchanged);
   const verbose = Boolean(options?.verbose);
-  const maxNodes = options?.maxNodes ?? 60;
-  const maxEdges = options?.maxEdges ?? 60;
+  const maxNodes = options?.maxNodes ?? 25;
+  const maxEdges = options?.maxEdges ?? 25;
+  const maxChars = options?.maxChars ?? 14_000;
 
   const isTestDiffPath = (loc?: string): boolean => {
     if (!loc) return false;
     const clean = loc.split(":")[0].replace(/\\/g, "/");
     return (
-      /\.(test|spec)\.[cm]?[jt]sx?$/i.test(clean) ||
-      /(^|\/)(__tests__|__mocks__)\//i.test(clean)
+      /\.(test|spec|mock|fixture|stories)\.[cm]?[jt]sx?$/i.test(clean) ||
+      /(^|\/)(__tests__|__mocks__|__fixtures__|test-support|test-utils|mocks|fixtures)\//i.test(clean)
     );
   };
 
@@ -1471,8 +1697,51 @@ export function formatCompactMcpDiff(
         : "WARN"
       : undefined);
 
-  const baseEnvelope = {
-    ...(resolvedGateStatus ? { gateStatus: resolvedGateStatus } : {}),
+  const compactGateList = <T>(items: T[] | undefined, itemCap = 8): T[] => {
+    if (!Array.isArray(items)) return [];
+    return items.slice(0, itemCap).map((item: any) => {
+      if (!item || typeof item !== "object") return item;
+      const copy: Record<string, any> = { ...item };
+      for (const nestedKey of ["instances", "parallelCallers", "sharedTargets", "sampleEdges"]) {
+        if (Array.isArray(copy[nestedKey]) && copy[nestedKey].length > 4) {
+          copy[`${nestedKey}TotalCount`] = copy[nestedKey].length;
+          copy[nestedKey] = copy[nestedKey].slice(0, 4);
+        }
+      }
+      return copy as T;
+    });
+  };
+
+  const compactedArchGate: ArchitecturalDiffGate | undefined =
+    !verbose && delta.architecturalGate
+      ? {
+          ...delta.architecturalGate,
+          newPassThroughWrappers: compactGateList(delta.architecturalGate.newPassThroughWrappers, 8),
+          newDuplicateFlows: compactGateList(delta.architecturalGate.newDuplicateFlows, 8),
+          newDuplicateSymbols: compactGateList(delta.architecturalGate.newDuplicateSymbols, 8),
+          newBoundaryViolations: compactGateList(delta.architecturalGate.newBoundaryViolations, 8),
+          ...(delta.architecturalGate.newBoundaryAdvisories
+            ? {
+                newBoundaryAdvisories: compactGateList(
+                  delta.architecturalGate.newBoundaryAdvisories,
+                  6,
+                ),
+              }
+            : {}),
+          ...(Array.isArray((delta.architecturalGate as any).advisories) &&
+          (delta.architecturalGate as any).advisories.length > 0
+            ? {
+                advisories: compactGateList((delta.architecturalGate as any).advisories, 8),
+              }
+            : {}),
+          newCycles: {
+            packageCycles: compactGateList(delta.architecturalGate.newCycles?.packageCycles, 8),
+            contractCycles: compactGateList(delta.architecturalGate.newCycles?.contractCycles, 6),
+          },
+        }
+      : delta.architecturalGate;
+
+  const refMetadata = {
     baseStatus: delta.baseStatus ?? "FRESH",
     ...(delta.baseRef ? { baseRef: delta.baseRef } : {}),
     baseCommitSha: delta.baseCommitSha,
@@ -1485,12 +1754,24 @@ export function formatCompactMcpDiff(
     ...(delta.snapshotAt ? { snapshotAt: delta.snapshotAt } : {}),
     baseExtractorVersion: delta.baseExtractorVersion,
     targetExtractorVersion: delta.targetExtractorVersion,
-    ...(delta.architecturalGate ? { architecturalGate: delta.architecturalGate } : {}),
-    ...(delta.designSystemGate ? { designSystemGate: delta.designSystemGate } : {}),
-    summary: {
-      nodes: countStatuses(delta.nodes),
-      edges: countStatuses(delta.edges),
-    },
+  };
+
+  const combinedAdvisories = [
+    ...(Array.isArray(delta.advisories) ? delta.advisories : []),
+    ...(Array.isArray((delta.architecturalGate as any)?.advisories)
+      ? (delta.architecturalGate as any).advisories
+      : []),
+    ...(Array.isArray((delta.designSystemGate as any)?.advisories)
+      ? (delta.designSystemGate as any).advisories
+      : []),
+  ];
+  const dedupedAdvisories = verbose
+    ? combinedAdvisories
+    : combinedAdvisories.slice(0, 10);
+
+  const summaryCounts = {
+    nodes: countStatuses(delta.nodes),
+    edges: countStatuses(delta.edges),
   };
 
   if (verbose) {
@@ -1504,7 +1785,12 @@ export function formatCompactMcpDiff(
       return out;
     };
     return {
-      ...baseEnvelope,
+      ...(resolvedGateStatus ? { gateStatus: resolvedGateStatus } : {}),
+      ...(delta.architecturalGate ? { architecturalGate: delta.architecturalGate } : {}),
+      ...(delta.designSystemGate ? { designSystemGate: delta.designSystemGate } : {}),
+      ...(dedupedAdvisories.length > 0 ? { advisories: dedupedAdvisories } : {}),
+      summary: summaryCounts,
+      ...refMetadata,
       nodes: filterEntries(delta.nodes),
       edges: filterEntries(delta.edges),
     };
@@ -1608,10 +1894,6 @@ export function formatCompactMcpDiff(
   if (candidateNodes.length > maxNodes) {
     omittedNoise.truncatedNodes = candidateNodes.length - maxNodes;
   }
-  const compactNodes: Record<string, any> = {};
-  for (const [id, payload] of keptNodes) {
-    compactNodes[id] = payload;
-  }
 
   const candidateEdges: Array<[string, any, number]> = [];
   for (const [id, entry] of Object.entries(delta.edges)) {
@@ -1679,20 +1961,52 @@ export function formatCompactMcpDiff(
     omittedNoise.truncatedEdges = candidateEdges.length - maxEdges;
   }
 
-  const compactEdges: Record<string, any> = {};
-  for (const [id, payload] of keptEdges) {
-    compactEdges[id] = payload;
+  const buildPayload = () => {
+    const compactNodes: Record<string, any> = {};
+    for (const [id, payload] of keptNodes) {
+      compactNodes[id] = payload;
+    }
+    const compactEdges: Record<string, any> = {};
+    for (const [id, payload] of keptEdges) {
+      compactEdges[id] = payload;
+    }
+    return {
+      ...(resolvedGateStatus ? { gateStatus: resolvedGateStatus } : {}),
+      ...(compactedArchGate ? { architecturalGate: compactedArchGate } : {}),
+      ...(delta.designSystemGate ? { designSystemGate: delta.designSystemGate } : {}),
+      ...(dedupedAdvisories.length > 0 ? { advisories: dedupedAdvisories } : {}),
+      summary: {
+        ...summaryCounts,
+        omittedNoise,
+      },
+      ...refMetadata,
+      nodes: compactNodes,
+      edges: compactEdges,
+    };
+  };
+
+  let out = buildPayload();
+  if (!includeUnchanged && !includeLexical) {
+    while (
+      JSON.stringify(out, null, 2).length > maxChars &&
+      (keptEdges.length > 0 || keptNodes.length > 0)
+    ) {
+      if (keptEdges.length >= keptNodes.length && keptEdges.length > 0) {
+        const dropCount = Math.max(1, Math.ceil(keptEdges.length * 0.25));
+        keptEdges.splice(keptEdges.length - dropCount, dropCount);
+        omittedNoise.truncatedEdges += dropCount;
+      } else if (keptNodes.length > 0) {
+        const dropCount = Math.max(1, Math.ceil(keptNodes.length * 0.25));
+        keptNodes.splice(keptNodes.length - dropCount, dropCount);
+        omittedNoise.truncatedNodes += dropCount;
+      } else {
+        break;
+      }
+      out = buildPayload();
+    }
   }
 
-  return {
-    ...baseEnvelope,
-    summary: {
-      ...baseEnvelope.summary,
-      omittedNoise,
-    },
-    nodes: compactNodes,
-    edges: compactEdges,
-  };
+  return out;
 }
 
 export function formatCompactMcpNodes(
@@ -1849,8 +2163,25 @@ export function formatCompactMcpEdges(
     });
 }
 
-export async function runMcpServer(targetPath: string = process.cwd()) {
-  const initialRepo = resolveActiveMcpRepo(targetPath);
+export async function runMcpServer(
+  targetPath?: string,
+  options?: RunMcpServerOptions,
+) {
+  const hasExplicitTarget =
+    typeof targetPath === "string" && targetPath.trim().length > 0;
+  const isSessionPinned =
+    options?.pinned ??
+    (hasExplicitTarget || isInsideRealWorkspaceDirectory(process.cwd()));
+  const initialRepo = resolveActiveMcpRepo(targetPath, {
+    pinned: isSessionPinned,
+  });
+  const resolveSessionRepo = () =>
+    isSessionPinned
+      ? initialRepo
+      : resolveActiveMcpRepo(targetPath, {
+          pinned: false,
+          allowGlobalContextOverride: true,
+        });
   const repoLocalPluginsDir = resolve(initialRepo.repoPath, ".chomp", "plugins");
   if (existsSync(repoLocalPluginsDir)) {
     await discoverPluginsInDir(repoLocalPluginsDir);
@@ -1863,7 +2194,7 @@ export async function runMcpServer(targetPath: string = process.cwd()) {
 
   server.tool(
     "chomp_get_nodes",
-    "MANDATORY FIRST STEP (MAP-FIRST NAVIGATION): Retrieves structural nodes from the persisted Chomp graph. Batch multiple queries into a SINGLE call using `search_terms: [...]` (or `file_paths: [...]` / `packageName`) BEFORE reading any files to resolve the exact node IDs of target Services, Routes, Components, and Functions in one round-trip. Only follow up with `chomp_create_view` when the user is asking an architectural question, querying how a flow works, or explicitly requesting a visual highlight/walkthrough (do NOT invoke `chomp_create_view` on routine coding or implementation prompts). Files and directories are not graph nodes: each node's source file and line live in its evidence records, and BOUNDARY nodes are only DEPLOYMENT_UNIT, CLASS, NAMESPACE or INIT_BLOCK.",
+    "MANDATORY FIRST STEP (MAP-FIRST NAVIGATION): Retrieves structural nodes from the persisted Chomp graph. Batch multiple queries into a SINGLE call using `search_terms: [...]` (or `file_paths: [...]` / `packageName`) BEFORE reading any files to resolve the exact node IDs of target Services, Routes, Components, and Functions in one round-trip. When the user requests a visual walkthrough of a flow, author or update a Guided flow via `chomp_manage_stories`. Files and directories are not graph nodes: each node's source file and line live in its evidence records, and BOUNDARY nodes are only DEPLOYMENT_UNIT, CLASS, NAMESPACE or INIT_BLOCK.",
     {
       search_term: z.string().optional().describe("Fast-path case-insensitive search term matching node name, id, humanLabel, domain, summary, or evidence filePath (use this to quickly resolve target node IDs)"),
       searchTerm: z.string().optional().describe("Alias for search_term (camelCase)"),
@@ -1903,7 +2234,7 @@ export async function runMcpServer(targetPath: string = process.cwd()) {
         .describe("When true, returns full raw AST snippets, analyzedFiles, and expanded portValves field trees (default: false)")
     },
     withMcpToolErrorBoundary(async (args) => {
-      const { repoPath, repoId, dbPath } = resolveActiveMcpRepo(targetPath);
+      const { repoPath, repoId, dbPath } = resolveSessionRepo();
       if (!existsSync(dbPath)) {
         throw new Error(`Chomp database not found at ${dbPath}. Please ask the user to run 'chomp analyze .' in the repository root first.`);
       }
@@ -2013,7 +2344,7 @@ export async function runMcpServer(targetPath: string = process.cwd()) {
       verbose: z.boolean().optional().describe("When true, returns full raw AST edge snippets and metadata (default: false)")
     },
     withMcpToolErrorBoundary(async (args) => {
-      const { repoPath, repoId, dbPath } = resolveActiveMcpRepo(targetPath);
+      const { repoPath, repoId, dbPath } = resolveSessionRepo();
       if (!existsSync(dbPath)) {
         throw new Error(`Chomp database not found at ${dbPath}. Please ask the user to run 'chomp analyze .' in the repository root first.`);
       }
@@ -2090,7 +2421,7 @@ export async function runMcpServer(targetPath: string = process.cwd()) {
       verbose: z.boolean().optional().describe("When true, returns full raw base/target AST node and edge records instead of compact summaries (default: false)")
     },
     withMcpToolErrorBoundary(async (args) => {
-      const { repoPath, repoId, dbPath } = resolveActiveMcpRepo(targetPath);
+      const { repoPath, repoId, dbPath } = resolveSessionRepo();
       const requestedBase = args.baseRef ?? args.base_ref;
       const requestedTarget = args.targetRef ?? args.target_ref;
       const gitState = inspectMcpRepoGitBranches(repoPath);
@@ -2171,94 +2502,6 @@ export async function runMcpServer(targetPath: string = process.cwd()) {
   );
 
   server.tool(
-    "chomp_create_view",
-    "QUERY-SCOPED SPOTLIGHT: Controls the frontend UI state by highlighting specific nodes (ACTIVE state) in the graph view, selecting the topological height (`viewLevel: 'system' | 'package'`), and returning a one-click markdown deep-link URL (`viewUrl`) that you can share directly in chat. Invoke this tool ONLY when the user is asking an architectural question, querying how a flow works, or explicitly requesting a visual highlight/walkthrough—do NOT auto-fire this tool on routine coding, refactoring, or implementation prompts. When invoked for a question or walkthrough, call it immediately after resolving target node IDs via `chomp_get_nodes` (or pass `search_term` / `packageName` directly here) before reading source files or composing explanations. Pass the IDs of CONTRACT nodes (functions, public methods, endpoints, components), CLASS / NAMESPACE / INIT_BLOCK boundary nodes, or OPEN_CONNECTOR nodes. Files and directories are not graph nodes.",
-    {
-      title: z.string().describe("Title for the view banner"),
-      description: z.string().describe("Description for the view banner"),
-      highlightNodeIds: z.array(z.string()).optional().describe("List of node IDs to highlight (set to ACTIVE state) in the graph"),
-      highlight_node_ids: z.array(z.string()).optional().describe("Alias for highlightNodeIds (snake_case)"),
-      search_term: z.string().optional().describe("Optional fast-path search term to automatically resolve and highlight matching node IDs without a separate round-trip"),
-      searchTerm: z.string().optional().describe("Alias for search_term (camelCase)"),
-      packageName: z.string().optional().describe("Optional package filter when resolving nodes via search_term, or target package when viewLevel is 'package' (e.g., 'mcp', 'core', 'web', 'cli', 'db')"),
-      package_name: z.string().optional().describe("Alias for packageName (snake_case)"),
-      viewLevel: z.enum(["system", "package"]).optional().describe("Optional zoom level for the view ('system' = System view across packages; 'package' = Package view inside a single package). Defaults to 'system' when highlighted nodes span multiple packages, and 'package' for single-package flows."),
-      view_level: z.enum(["system", "package"]).optional().describe("Alias for viewLevel (snake_case)"),
-      layer: z.string().optional().describe("Optional overlay layer associated with this view (e.g., 'L1_DESIGN_SYSTEM', 'L2_RUNTIME', 'PLUGIN:a11y'). Automatically enables this overlay layer in the UI while the Spotlight view is open."),
-      source: z.string().optional().describe("Optional plugin/producer source label for the view banner"),
-      pills: z.array(z.string()).optional().describe("Optional summary pills/badges rendered in the Agent Spotlight banner"),
-      metrics: z.record(z.union([z.string(), z.number()])).optional().describe("Optional key-value metric summary rendered in the Agent Spotlight banner"),
-      nodeAnnotations: z.record(z.string()).optional().describe("Optional map of nodeId -> short annotation note displayed for highlighted nodes in the Agent Spotlight banner")
-    },
-    withMcpToolErrorBoundary(async (args) => {
-      const { repoPath, repoName, repoId, dbPath } = resolveActiveMcpRepo(targetPath);
-      const explicitIds = args.highlightNodeIds ?? args.highlight_node_ids ?? [];
-      const searchTerm = args.search_term ?? args.searchTerm;
-      const packageName = args.packageName ?? args.package_name;
-      const explicitViewLevel = args.viewLevel ?? args.view_level;
-
-      let resolvedGraph: RepresentationGraph | null = null;
-      if (existsSync(dbPath)) {
-        resolvedGraph = await loadActiveGraphWithShims(repoPath, dbPath, repoId);
-      }
-
-      const highlightIds = resolveViewNodeIds(
-        resolvedGraph,
-        explicitIds,
-        searchTerm,
-        packageName
-      );
-
-      const altitude = resolveViewTargetAltitude(
-        resolvedGraph,
-        highlightIds,
-        explicitViewLevel,
-        packageName
-      );
-      const branchName = resolveRepoGitBranch(repoPath, resolvedGraph?.branchName);
-      const viewUrl = buildActiveViewUrl({
-        baseUrl: resolveActiveUiBaseUrl(repoPath),
-        viewLevel: altitude.viewLevel,
-        packageName: altitude.packageName,
-      });
-      const createdAt = new Date().toISOString();
-
-      const viewData = {
-        repoId,
-        repoName,
-        ...(branchName ? { branchName } : {}),
-        createdAt,
-        viewLevel: altitude.viewLevel,
-        ...(altitude.packageName ? { packageName: altitude.packageName } : {}),
-        viewUrl,
-        title: args.title,
-        description: args.description,
-        highlightNodeIds: highlightIds,
-        ...(args.layer ? { layer: args.layer } : {}),
-        source: args.source || "custom_query",
-        ...(args.pills && args.pills.length > 0 ? { pills: args.pills } : {}),
-        ...(args.metrics && Object.keys(args.metrics).length > 0
-          ? { metrics: args.metrics }
-          : {}),
-        ...(args.nodeAnnotations && Object.keys(args.nodeAnnotations).length > 0
-          ? { nodeAnnotations: args.nodeAnnotations }
-          : {}),
-      };
-      const viewPath = resolve(repoPath, ".chomp", "current_view.json");
-      mkdirSync(dirname(viewPath), { recursive: true });
-      writeFileSync(viewPath, JSON.stringify(viewData, null, 2), "utf8");
-      return {
-        content: [
-          {
-            type: "text",
-            text: `View successfully created (${highlightIds.length} node(s) highlighted, level: ${altitude.viewLevel}${altitude.packageName ? `, package: ${altitude.packageName}` : ""}).\nOpen in Chomp Map: [${args.title}](${viewUrl})`
-          }
-        ]
-      };
-    })
-  );
-
-  server.tool(
     "chomp_manage_stories",
     "GUIDED FLOWS AUTHORING & VALIDATION: Lists, upserts, deletes, or validates curated, branch-compatible Guided Flows playlists stored in `.chomp/stories.json` (git-ignored inside `.chomp/`, `scope: 'local'` default) or committed `chomp.stories.json` (`scope: 'repo'` opt-in for team-shared flows). Automatically validates every step against the live RepresentationGraph and populates BOTH `nodeId` AND branch-resilient `selector: { packageName, symbolName, filePath }` on upsert so flows survive future branch/commit hash shifts, returning a one-click shareable URL (`?flow=<id>&focus=1`).",
     {
@@ -2320,7 +2563,7 @@ export async function runMcpServer(targetPath: string = process.cwd()) {
         .describe("Guided flow specification (required for action 'upsert', optional for 'validate')."),
     },
     withMcpToolErrorBoundary(async (args) => {
-      const { repoPath, repoId, dbPath } = resolveActiveMcpRepo(targetPath);
+      const { repoPath, repoId, dbPath } = resolveSessionRepo();
       let resolvedGraph: RepresentationGraph | null = null;
       if (existsSync(dbPath)) {
         resolvedGraph = await loadActiveGraphWithShims(repoPath, dbPath, repoId);
@@ -2348,10 +2591,189 @@ export async function runMcpServer(targetPath: string = process.cwd()) {
   );
 
   server.tool(
+    "chomp_plan_architecture",
+    "ARCHITECTURAL BLUEPRINT SCAFFOLDING, PLAN-TO-IMPLEMENTATION BRANCHING & GRADUATION: Plans greenfield or cross-package features directly in TypeScript and `package.json` manifests (zero speculative JSON sidecars) using a two-branch `plan/<slug>` -> `feat/<slug>` workflow. Supports four actions: (1) `status` lists planned/empty-scaffold packages, `@chomp-planned` contracts (`readyToGraduate` AST check), `@spec` document links, and planned workspace links; (2) `scaffold` switches/creates `plan/<slug>` (carrying the `plan/` flag), auto-discovers `.kiro/specs/<slug>/requirements.md` (writing `package.json#chomp.spec` and `@spec <path>` JSDocs), creates `tsc`-valid `@chomp-planned` TypeScript contract stubs with typed Port Valve signatures and deterministic planned call edges (`sk1/CALL/Import/Id`), and seeds a Guided flow in `.chomp/stories.json`; (3) `start` branches `feat/<slug>` from `plan/<slug>` so the Explorer Branch Picker compares Plan (`plan/<slug>`) vs. Reality (`feat/<slug>`); (4) `graduate` cleanly strips `@chomp-planned` comments, stub guards, and `package.json#chomp.planned` flags (preserving `@spec` links) once contracts are implemented.",
+    {
+      action: z
+        .enum(["status", "scaffold", "start", "graduate"])
+        .describe("Operation: 'status', 'scaffold', 'start', or 'graduate'."),
+      slug: z
+        .string()
+        .optional()
+        .describe("Feature/plan slug (e.g. 'core-formula-engine') used to derive 'plan/<slug>' and 'feat/<slug>' branches, auto-discover '.kiro/specs/<slug>/requirements.md', and seed a Guided flow."),
+      specPath: z
+        .string()
+        .optional()
+        .describe("Optional repo-relative spec document path (e.g. '.kiro/specs/core-formula-engine/requirements.md') written to package.json#chomp.spec and @spec JSDocs."),
+      spec_path: z
+        .string()
+        .optional()
+        .describe("Alias for specPath (snake_case)."),
+      title: z
+        .string()
+        .optional()
+        .describe("Optional human-readable plan title used for the auto-seeded Guided flow."),
+      createBranch: z
+        .string()
+        .optional()
+        .describe("Optional git branch name to create or switch to before scaffolding (normalized to carry the 'plan/' flag prefix, e.g. 'plan/<slug>')."),
+      create_branch: z
+        .string()
+        .optional()
+        .describe("Alias for createBranch (snake_case)."),
+      implementationBranch: z
+        .string()
+        .optional()
+        .describe("For action 'start': implementation branch name to create from 'plan/<slug>' (defaults to 'feat/<slug>')."),
+      implementation_branch: z
+        .string()
+        .optional()
+        .describe("Alias for implementationBranch (snake_case)."),
+      createGuidedFlow: z
+        .boolean()
+        .optional()
+        .describe("For action 'scaffold': when true (default), upserts a Guided flow walking through the planned nodes."),
+      create_guided_flow: z
+        .boolean()
+        .optional()
+        .describe("Alias for createGuidedFlow (snake_case)."),
+      guidedFlowScope: z
+        .enum(["local", "repo"])
+        .optional()
+        .describe("Manifest target for the auto-seeded Guided flow: 'local' (.chomp/stories.json, default) or 'repo' (committed chomp.stories.json)."),
+      autoGraduateImplemented: z
+        .boolean()
+        .optional()
+        .describe("For action 'graduate': automatically graduates @chomp-planned contracts whose bodies now contain real implementation statements and promotes packages once all stubs are implemented (default: true when no explicit targets are given)."),
+      packages: z
+        .array(
+          z.union([
+            z.string().describe("Package name or path to graduate (e.g. '@acme/billing' or 'packages/billing')"),
+            z.object({
+              path: z.string().describe("Workspace-relative package directory (e.g. 'packages/billing')"),
+              name: z.string().describe("Package manifest name (e.g. '@acme/billing')"),
+              summary: z.string().optional().describe("Architectural summary stored in package.json#chomp.summary"),
+              specPath: z.string().optional().describe("Optional repo-relative spec document path stored in package.json#chomp.spec"),
+              workspaceDependencies: z
+                .array(z.string())
+                .optional()
+                .describe("Workspace package names to declare as workspace:* dependencies"),
+            }),
+          ])
+        )
+        .optional()
+        .describe("Packages to scaffold (objects on action 'scaffold') or graduate (names/paths on action 'graduate')."),
+      contracts: z
+        .array(
+          z.union([
+            z.string().describe("Symbol name or node ID to graduate (action 'graduate')"),
+            z.object({
+              packagePath: z.string().optional().describe("Optional owning package directory (e.g. 'packages/billing')"),
+              filePath: z.string().optional().describe("Repo-relative or package-relative TypeScript file path (required for 'scaffold', optional selector for 'graduate')"),
+              symbolName: z.string().describe("Exported function, class, component, or route handler symbol name"),
+              kind: z.enum(["function", "class", "component", "route"]).optional(),
+              summary: z.string().optional().describe("Architectural intent written into the leading /** @chomp-planned ... */ JSDoc"),
+              specPath: z.string().optional().describe("Optional repo-relative spec document path written as @spec <path> in the leading JSDoc"),
+              params: z
+                .array(
+                  z.object({
+                    name: z.string(),
+                    type: z.string(),
+                  })
+                )
+                .optional(),
+              returnType: z.string().optional(),
+              methods: z
+                .array(
+                  z.object({
+                    name: z.string(),
+                    summary: z.string().optional(),
+                    specPath: z.string().optional(),
+                    params: z
+                      .array(
+                        z.object({
+                          name: z.string(),
+                          type: z.string(),
+                        })
+                      )
+                      .optional(),
+                    returnType: z.string().optional(),
+                    plannedCalls: z
+                      .array(
+                        z.object({
+                          importFrom: z.string(),
+                          symbolName: z.string(),
+                        })
+                      )
+                      .optional(),
+                  })
+                )
+                .optional(),
+              plannedCalls: z
+                .array(
+                  z.object({
+                    importFrom: z.string().describe("Module specifier to import from (e.g. '@acme/db' or './repo.js')"),
+                    symbolName: z.string().describe("Target exported symbol name to invoke"),
+                  })
+                )
+                .optional(),
+            }),
+          ])
+        )
+        .optional()
+        .describe("Contracts to scaffold (action 'scaffold') or graduate (action 'graduate')."),
+    },
+    withMcpToolErrorBoundary(async (args) => {
+      const { repoPath, repoId, repoName, dbPath } = resolveSessionRepo();
+      const normalizedContracts = (args.contracts ?? []).map((item) => {
+        if (typeof item === "string") return item;
+        if (args.action === "scaffold") {
+          if (!item.filePath) {
+            throw new Error(
+              `Contract '${item.symbolName}' requires 'filePath' when action is 'scaffold'.`,
+            );
+          }
+          return {
+            ...item,
+            filePath: item.filePath,
+          };
+        }
+        return {
+          ...(item.filePath ? { filePath: item.filePath } : {}),
+          symbolName: item.symbolName,
+        };
+      });
+
+      const result = await planArchitecture({
+        repoPath,
+        dbPath,
+        repoId,
+        repoName,
+        action: args.action,
+        slug: args.slug,
+        specPath: args.specPath ?? args.spec_path,
+        title: args.title,
+        createBranch: args.createBranch ?? args.create_branch,
+        implementationBranch: args.implementationBranch ?? args.implementation_branch,
+        createGuidedFlow: args.createGuidedFlow ?? args.create_guided_flow,
+        guidedFlowScope: args.guidedFlowScope,
+        autoGraduateImplemented: args.autoGraduateImplemented,
+        packages: args.packages,
+        contracts: normalizedContracts as any,
+        onGraphPersisted: (persistedDb) => invalidateMcpGraphCache(persistedDb),
+      });
+
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+      };
+    })
+  );
+
+  server.tool(
     "chomp_visualizer_audit",
     "Compares the raw Chomp database graph against the final visual LayoutData to identify where the visualizer is dropping data, misrepresenting packages, or failing the Circuit Board ideal.",
     withMcpToolErrorBoundary(async () => {
-      const { repoPath } = resolveActiveMcpRepo(targetPath);
+      const { repoPath } = resolveSessionRepo();
       const globalResearchBin = resolve(homedir(), ".local", "bin", "chomp-research");
       const monoRoot = resolve(MCP_THIS_DIR, "../../..");
       const researchEntry = resolve(monoRoot, "fixtures/research/research-cli/src/index.ts");
@@ -2380,11 +2802,11 @@ export async function runMcpServer(targetPath: string = process.cwd()) {
       packageName: z.string().optional().describe("Optional filter by package / DEPLOYMENT_UNIT name (e.g., 'core', 'cli', 'mcp', 'web', 'db')"),
       package_name: z.string().optional().describe("Alias for packageName (snake_case)"),
       limit: z.number().optional().describe("Maximum diagnostic entries per category (default: 25)"),
-      create_view: z.boolean().optional().describe("When true, updates the UI active view (.chomp/current_view.json) to highlight top diagnostic hotspots. Leave false (default) during coding tasks; pass true only when answering user questions or walkthrough requests."),
-      createView: z.boolean().optional().describe("Alias for create_view (camelCase)")
+      create_view: z.boolean().optional().describe("Deprecated no-op retained for backward compatibility; use chomp_manage_stories for Guided flows."),
+      createView: z.boolean().optional().describe("Deprecated alias for create_view.")
     },
     withMcpToolErrorBoundary(async (args) => {
-      const { repoPath, repoName, repoId, dbPath } = resolveActiveMcpRepo(targetPath);
+      const { repoPath, repoId, dbPath } = resolveSessionRepo();
       if (!existsSync(dbPath)) {
         throw new Error(`Chomp database not found at ${dbPath}. Please run 'chomp analyze .' first.`);
       }
@@ -2401,44 +2823,6 @@ export async function runMcpServer(targetPath: string = process.cwd()) {
         limit: args.limit,
         repoPath,
       });
-
-      if ((args.create_view ?? args.createView) && report.recommendedHighlightNodeIds.length > 0) {
-        const viewPath = resolve(repoPath, ".chomp", "current_view.json");
-        mkdirSync(dirname(viewPath), { recursive: true });
-        const altitude = resolveViewTargetAltitude(
-          graph,
-          report.recommendedHighlightNodeIds,
-          pkgName ? "package" : undefined,
-          pkgName
-        );
-        const branchName = resolveRepoGitBranch(repoPath, graph.branchName);
-        const viewUrl = buildActiveViewUrl({
-          baseUrl: resolveActiveUiBaseUrl(repoPath),
-          viewLevel: altitude.viewLevel,
-          packageName: altitude.packageName,
-        });
-        writeFileSync(
-          viewPath,
-          JSON.stringify(
-            {
-              repoId,
-              repoName,
-              ...(branchName ? { branchName } : {}),
-              createdAt: new Date().toISOString(),
-              viewLevel: altitude.viewLevel,
-              ...(altitude.packageName ? { packageName: altitude.packageName } : {}),
-              viewUrl,
-              title: pkgName ? `Health Audit: ${pkgName}` : "System Health & Map Visibility Audit",
-              description: `Connectivity: ${report.healthGate.connectivityRate}% | Hotspots: ${report.healthGate.unresolvedHotspotCount} | Orphans: ${report.healthGate.orphanContractCount}`,
-              source: "custom_query",
-              highlightNodeIds: report.recommendedHighlightNodeIds,
-            },
-            null,
-            2
-          ),
-          "utf8"
-        );
-      }
 
       return {
         content: [{ type: "text", text: JSON.stringify(report, null, 2) }]
@@ -2459,7 +2843,7 @@ export async function runMcpServer(targetPath: string = process.cwd()) {
       diffOnly: z.boolean().optional().describe("Alias for only_new (camelCase)")
     },
     withMcpToolErrorBoundary(async (args) => {
-      const { repoPath, repoId, dbPath } = resolveActiveMcpRepo(targetPath);
+      const { repoPath, repoId, dbPath } = resolveSessionRepo();
       const onlyNew = Boolean(
         args.only_new ?? args.onlyNew ?? args.diff_only ?? args.diffOnly,
       );
@@ -2481,7 +2865,6 @@ export async function runMcpServer(targetPath: string = process.cwd()) {
           diffOnly: true,
           gateStatus:
             gate.summary.newPassThroughWrapperCount +
-              gate.summary.newDuplicateFlowCount +
               gate.summary.newDuplicateSymbolCount ===
             0
               ? "PASS"
@@ -2531,7 +2914,7 @@ export async function runMcpServer(targetPath: string = process.cwd()) {
       diffOnly: z.boolean().optional().describe("Alias for only_new (camelCase)")
     },
     withMcpToolErrorBoundary(async (args) => {
-      const { repoPath, repoId, dbPath } = resolveActiveMcpRepo(targetPath);
+      const { repoPath, repoId, dbPath } = resolveSessionRepo();
       const onlyNew = Boolean(
         args.only_new ?? args.onlyNew ?? args.diff_only ?? args.diffOnly,
       );
@@ -2594,7 +2977,7 @@ export async function runMcpServer(targetPath: string = process.cwd()) {
 
   server.tool(
     "chomp_get_blast_radius",
-    "MANDATORY PRE-EDIT IMPACT ANALYSIS: Call this tool BEFORE modifying or refactoring a function, class, route, or package boundary to compute its upstream dependent callers, downstream dependencies, external OPEN_CONNECTOR side effects, affected entry points, affected packages, and input/output type schemas. Leave `create_view: false` (default) during coding/refactoring tasks; pass `create_view: true` only when answering user questions about impact or blast radius.",
+    "MANDATORY PRE-EDIT IMPACT ANALYSIS: Call this tool BEFORE modifying or refactoring a function, class, route, or package boundary to compute its upstream dependent callers, downstream dependencies, external OPEN_CONNECTOR side effects, affected entry points, affected packages, and input/output type schemas.",
     {
       node_id: z.string().optional().describe("Target node ID to compute the blast radius for"),
       nodeId: z.string().optional().describe("Alias for node_id (camelCase)"),
@@ -2606,11 +2989,11 @@ export async function runMcpServer(targetPath: string = process.cwd()) {
       package_name: z.string().optional().describe("Alias for packageName (snake_case)"),
       max_depth: z.number().optional().describe("Maximum BFS traversal depth upstream and downstream (default: 4)"),
       maxDepth: z.number().optional().describe("Alias for max_depth (camelCase)"),
-      create_view: z.boolean().optional().describe("When true, updates .chomp/current_view.json to highlight the target node(s) and their blast radius in the UI. Leave false (default) during coding tasks; pass true only when answering user questions about impact."),
-      createView: z.boolean().optional().describe("Alias for create_view (camelCase)")
+      create_view: z.boolean().optional().describe("Deprecated no-op retained for backward compatibility; use chomp_manage_stories for Guided flows."),
+      createView: z.boolean().optional().describe("Deprecated alias for create_view.")
     },
     withMcpToolErrorBoundary(async (args) => {
-      const { repoPath, repoName, repoId, dbPath } = resolveActiveMcpRepo(targetPath);
+      const { repoPath, repoId, dbPath } = resolveSessionRepo();
       if (!existsSync(dbPath)) {
         throw new Error(`Chomp database not found at ${dbPath}. Please run 'chomp analyze .' first.`);
       }
@@ -2637,45 +3020,6 @@ export async function runMcpServer(targetPath: string = process.cwd()) {
         portOverlays
       );
 
-      if ((args.create_view ?? args.createView) && report.found && report.highlightNodeIds.length > 0) {
-        const viewPath = resolve(repoPath, ".chomp", "current_view.json");
-        mkdirSync(dirname(viewPath), { recursive: true });
-        const targetLabel = report.targetNodes.map((t) => t.label).slice(0, 3).join(", ");
-        const altitude = resolveViewTargetAltitude(
-          graph,
-          report.highlightNodeIds,
-          undefined,
-          args.packageName ?? args.package_name
-        );
-        const branchName = resolveRepoGitBranch(repoPath, graph.branchName);
-        const viewUrl = buildActiveViewUrl({
-          baseUrl: resolveActiveUiBaseUrl(repoPath),
-          viewLevel: altitude.viewLevel,
-          packageName: altitude.packageName,
-        });
-        writeFileSync(
-          viewPath,
-          JSON.stringify(
-            {
-              repoId,
-              repoName,
-              ...(branchName ? { branchName } : {}),
-              createdAt: new Date().toISOString(),
-              viewLevel: altitude.viewLevel,
-              ...(altitude.packageName ? { packageName: altitude.packageName } : {}),
-              viewUrl,
-              title: `Blast Radius: ${targetLabel}`,
-              description: `Risk: ${report.summary?.riskLevel} | ${report.summary?.totalUpstreamCallerCount} upstream caller(s) across [${report.summary?.affectedPackages.join(", ")}]`,
-              source: "custom_query",
-              highlightNodeIds: report.highlightNodeIds,
-            },
-            null,
-            2
-          ),
-          "utf8"
-        );
-      }
-
       return {
         content: [{ type: "text", text: JSON.stringify(report, null, 2) }]
       };
@@ -2693,7 +3037,7 @@ export async function runMcpServer(targetPath: string = process.cwd()) {
         pluginTool.description,
         pluginTool.inputSchema,
         withMcpToolErrorBoundary(async (args) => {
-          const { repoPath, repoName, repoId, dbPath } = resolveActiveMcpRepo(targetPath);
+          const { repoPath, repoName, repoId, dbPath } = resolveSessionRepo();
           const settings = loadPluginSettings(repoPath, plugin);
           const ctx: ChompPluginToolContext = {
             repoPath,
@@ -2794,9 +3138,25 @@ export async function runMcpServer(targetPath: string = process.cwd()) {
           "When true, includes the full NodeMatcher / EdgeMatcher / EmitTemplate schema reference and config templates (default: false; pass true only when authoring chomp.config.json#conventions)."
         ),
       includeSchema: z.boolean().optional().describe("Alias for include_schema (camelCase)"),
+      verbose: z
+        .boolean()
+        .optional()
+        .describe(
+          "When true, returns full raw `when` AST matcher objects and rules for frameworks not installed in this repo (default: false)."
+        ),
     },
     withMcpToolErrorBoundary(async (args) => {
-      const { repoPath } = resolveActiveMcpRepo(targetPath);
+      const { repoPath } = resolveSessionRepo();
+      const includeSchema = Boolean(args.include_schema ?? args.includeSchema ?? false);
+      const hasExplicitFilter = Boolean(
+        args.framework ||
+          args.entity_type ||
+          args.entityType ||
+          args.signal_kind ||
+          args.signalKind ||
+          args.search_term ||
+          args.searchTerm,
+      );
       const report = getConventionsReference({
         repoPath,
         framework: args.framework,
@@ -2804,11 +3164,17 @@ export async function runMcpServer(targetPath: string = process.cwd()) {
         signalKind: args.signal_kind ?? args.signalKind,
         shapeKey: args.shape_key ?? args.shapeKey,
         searchTerm: args.search_term ?? args.searchTerm,
-        includeSchema: args.include_schema ?? args.includeSchema ?? false,
+        includeSchema,
+      });
+
+      const payload = formatCompactConventionsReference(report, {
+        verbose: Boolean(args.verbose),
+        hasExplicitFilter,
+        includeSchema,
       });
 
       return {
-        content: [{ type: "text", text: JSON.stringify(report, null, 2) }],
+        content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
       };
     })
   );

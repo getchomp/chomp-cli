@@ -48,8 +48,14 @@ export interface PackageHealthStats {
   rawName?: string;
   packagePath?: string;
   summary?: string;
+  planSummary?: string;
   domain?: string;
-  status: "PASS" | "WARN";
+  status: "PASS" | "WARN" | "PLANNED";
+  isPlanned?: boolean;
+  isScaffoldedOrPlannedPackage?: boolean;
+  typeCount?: number;
+  plannedCount?: number;
+  plannedContractCount?: number;
   connectivityRate: number;
   rawConnectivityRate: number;
   knowableConnectivityRate?: number;
@@ -74,7 +80,9 @@ export interface SystemHealthSummary {
   commitMessage?: string;
   remoteUrl?: string;
   updatedAt?: number | string;
-  status: "PASS" | "WARN";
+  status: "PASS" | "WARN" | "PLANNED";
+  plannedCount?: number;
+  plannedPackageCount?: number;
   connectivityRate: number;
   rawConnectivityRate: number;
   knowableConnectivityRate?: number;
@@ -167,6 +175,10 @@ export interface WorkingNode {
   shimLabel?: string;
   /** Subset of `badges` whose underlying folded entity was linked via a `USER_SHIM` custom adapter. */
   shimmedBadges?: string[];
+  /** True when this contract/class is annotated with `@chomp-planned` (`metadata.planned === true`). */
+  isPlanned?: boolean;
+  /** Optional planning summary extracted from `@chomp-planned <summary>`. */
+  planSummary?: string;
 }
 
 export interface FoldedFunctionItem {
@@ -211,6 +223,8 @@ export interface WorkingEdge {
   status?: EdgeStatus;
   diffStatus?: string;
   badges?: string[];
+  /** True when either endpoint of this wire is a `@chomp-planned` stub (`isPlanned`). */
+  isPlanned?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -287,6 +301,18 @@ export interface PackageBounds {
   orphanCount?: number;
   /** True when a pure-library package (`0` stories) auto-fell back to rendering its `foldedMasterNodes` grid (`[PAT-VIS-06]`). */
   isPureLibraryFallback?: boolean;
+  /** True when a scaffolded package (`0` stories, `0` folded invariants) fell back to rendering its `orphanNodes` grid. */
+  isScaffoldedFallback?: boolean;
+  /** True when a scaffolded workspace package has `0` extracted runtime stations yet (`package.json` or types-only). */
+  isEmptyScaffold?: boolean;
+  /** Number of exported TypeScript type/interface declarations (`EXPORTED_TYPE` / `TYPE_DEFINITION`) in this package. */
+  typeCount?: number;
+  /** True when this package is explicitly marked `"chomp": { "planned": true }` in `package.json`. */
+  isPlanned?: boolean;
+  /** Optional package-level planning summary from `package.json#chomp.summary`. */
+  planSummary?: string;
+  /** Number of `@chomp-planned` contracts inside this package. */
+  plannedCount?: number;
   /** Aggregated diff status for the package board in Diff Mode (`[PAT-VIS-24]`). */
   diffStatus?: DiffVisualStatus;
   addedCount?: number;
@@ -331,10 +357,37 @@ export interface MacroPackageEdge {
   targetPkg: string;
   weight: number;
   pinCount: number;
+  edgeCount?: number;
+  isPlanned?: boolean;
   status?: "DETERMINISTIC" | "INFERRED";
   diffStatus?: DiffVisualStatus;
   /** Pre-routed obstacle-free orthogonal polyline in Macro Grid coordinates (`[PAT-VIS-34]`). */
   points?: Array<{ x: number; y: number }>;
+}
+
+export type ModelWarningKind =
+  | "UNMODELED_FRAMEWORK"
+  | "UNSPLIT_MULTI_RUNTIME"
+  | "INIT_BLOCK_GRAVITY_WELL";
+
+/**
+ * Deterministic, zero-LLM repository-level model honesty warning (`[PAT-VIS-15]`).
+ * Surfaces when structural evidence shows an unmodeled framework, an unsplit multi-runtime tree,
+ * or an `INIT_BLOCK` absorbing handler logic across many files.
+ */
+export interface ModelWarning {
+  kind: ModelWarningKind;
+  ruleId: ModelWarningKind;
+  severity: "ADVISORY";
+  title: string;
+  summary: string;
+  remediation: string;
+  packageName?: string;
+  frameworks?: string[];
+  candidateRuntimes?: string[];
+  edgeCount?: number;
+  fileCount?: number;
+  affectedFiles?: string[];
 }
 
 /** The canonical layout payload returned by GET /api/layout. */
@@ -362,6 +415,8 @@ export interface LayoutData {
   diffSummary?: DiffSummaryStats;
   /** System-level `chomp health` summary (`[PAT-VIS-25]`). */
   healthSummary?: SystemHealthSummary;
+  /** Deterministic partial-model / unmodeled-stack honesty warnings (`[PAT-VIS-15]`). */
+  modelWarnings?: ModelWarning[];
   /** Repository-level entity overlays from `entity_overlays` (`[PAT-DB-03]`). */
   overlays?: EntityOverlayItem[];
   /** Entitlement & Preview Mode state returned by `api.getchomp.dev` or local master engine (`W2.0b`–`W2.0f`). */

@@ -502,9 +502,9 @@ describe("validateLayoutPayload and auditLayoutGeometry 2D spatial verification"
       nodes: [],
       edges: [],
       packageBounds: {
-        "@acme/app": { minX: 0, minY: 0, maxX: 280, maxY: 92, macroCol: 0, macroRow: 0 },
-        "@acme/middle": { minX: 440, minY: 0, maxX: 720, maxY: 92, macroCol: 1, macroRow: 0 },
-        "@acme/core": { minX: 880, minY: 0, maxX: 1160, maxY: 92, macroCol: 2, macroRow: 0 },
+        "@acme/app": { minX: 0, minY: 0, maxX: 280, maxY: 112, macroCol: 0, macroRow: 0 },
+        "@acme/middle": { minX: 440, minY: 0, maxX: 720, maxY: 112, macroCol: 1, macroRow: 0 },
+        "@acme/core": { minX: 880, minY: 0, maxX: 1160, maxY: 112, macroCol: 2, macroRow: 0 },
       },
       macroEdges: [
         {

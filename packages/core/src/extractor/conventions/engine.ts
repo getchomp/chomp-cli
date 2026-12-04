@@ -30,6 +30,8 @@ const FRAMEWORK_PACKAGE_NAMES: Readonly<Record<string, readonly string[]>> = {
   payload: ['payload', '@payloadcms/next'],
   astro: ['astro'],
   sveltekit: ['@sveltejs/kit', 'svelte'],
+  supabase: ['@supabase/supabase-js'],
+  expo: ['expo-router'],
 };
 
 type SemverTuple = readonly [number, number, number];
@@ -322,7 +324,9 @@ export function classifyFileRole(
     const name =
       rule.fileName === '*'
         ? '([^/]+)'
-        : `${escapeRegExp(rule.fileName)}${svelteLayoutResetSuffix}`;
+        : rule.fileName.startsWith('*')
+          ? `([^/]+)${escapeRegExp(rule.fileName.slice(1))}`
+          : `${escapeRegExp(rule.fileName)}${svelteLayoutResetSuffix}`;
     if (rule.under) {
       const underEsc = escapeRegExp(rule.under);
       const match = new RegExp(
@@ -336,6 +340,12 @@ export function classifyFileRole(
       //    (`layout.<ext>` + nested `<child>/page.<ext>`, e.g. `vercel/next-app-router-playground`
       //    `app/_hooks/**` and `app/_patterns/**`).
       if (set.framework === 'nextjs') {
+        if (options?.sourceFilePath) {
+          const versions = resolveInstalledFrameworkVersions(options.sourceFilePath);
+          if (versions['expo-router'] !== undefined && versions['next'] === undefined) {
+            continue;
+          }
+        }
         const subSegments = (match[1] ?? '').split('/').filter(Boolean);
         if (subSegments.some((seg) => seg.startsWith('_'))) {
           const versions = resolveInstalledFrameworkVersions(options?.sourceFilePath);
@@ -372,6 +382,44 @@ export function classifyFileRole(
             'astro.config.cjs',
           ]);
           if (!hasAstroDep && !hasAstroCfg) {
+            continue;
+          }
+        }
+      } else if (set.framework === 'supabase' && rule.under === 'functions') {
+        const normSource = options?.sourceFilePath
+          ? options.sourceFilePath.replace(/\\/g, '/')
+          : '';
+        const isSupabaseFunctionsPath =
+          /(?:^|\/)supabase\/functions\//.test(normalized) ||
+          /(?:^|\/)supabase\/functions\//.test(normSource);
+        const subSegments = (match[1] ?? '').split('/').filter(Boolean);
+        if (
+          !isSupabaseFunctionsPath ||
+          subSegments.length !== 1 ||
+          subSegments[0].startsWith('_') ||
+          subSegments[0].startsWith('.')
+        ) {
+          continue;
+        }
+      } else if (set.framework === 'expo' && rule.under === 'app') {
+        if (options?.sourceFilePath) {
+          const versions = resolveInstalledFrameworkVersions(options.sourceFilePath);
+          if (versions['expo-router'] === undefined) {
+            continue;
+          }
+        }
+        const subSegments = (match[1] ?? '').split('/').filter(Boolean);
+        if (subSegments.some((seg) => seg.startsWith('_') || seg.startsWith('.'))) {
+          continue;
+        }
+        if (rule.fileName === '*') {
+          const leafStem = match[2] ?? '';
+          if (
+            !leafStem ||
+            leafStem.startsWith('_') ||
+            leafStem.startsWith('+') ||
+            leafStem.endsWith('+api')
+          ) {
             continue;
           }
         }
@@ -784,6 +832,102 @@ export function matchNode(node: ts.Node, matcher: NodeMatcher): NodeMatch[] {
       ) {
         const componentName = node.name?.text ?? 'anonymous';
         matches.push({ bindings: { componentName, originalName: componentName }, evidenceNode: node });
+      } else if (matcher.allowConstAndExportDefault) {
+        const sf = node.parent && ts.isSourceFile(node.parent) ? node.parent : undefined;
+        const hasSameFileDefaultExportFor = (localName: string): boolean =>
+          Boolean(
+            sf?.statements.some(
+              (s) =>
+                ts.isExportAssignment(s) &&
+                !s.isExportEquals &&
+                ts.isIdentifier(s.expression) &&
+                s.expression.text === localName
+            )
+          );
+        const HOC_AND_MEMO_WRAPPERS = [
+          'memo',
+          'React.memo',
+          'forwardRef',
+          'React.forwardRef',
+          'observer',
+        ];
+        if (
+          ts.isFunctionDeclaration(node) &&
+          node.name &&
+          sf &&
+          !hasModifier(node, ts.SyntaxKind.DefaultKeyword) &&
+          hasSameFileDefaultExportFor(node.name.text)
+        ) {
+          matches.push({
+            bindings: { componentName: node.name.text, originalName: node.name.text },
+            evidenceNode: node,
+          });
+        } else if (ts.isVariableStatement(node) && sf) {
+          for (const decl of node.declarationList.declarations) {
+            if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+            if (!hasSameFileDefaultExportFor(decl.name.text)) continue;
+            let init = decl.initializer;
+            while (
+              ts.isParenthesizedExpression(init) ||
+              ts.isAsExpression(init) ||
+              ts.isSatisfiesExpression(init) ||
+              ts.isTypeAssertionExpression(init) ||
+              ts.isNonNullExpression(init)
+            ) {
+              init = init.expression;
+            }
+            const wrappedInner = unwrapWrappedFunction(init, HOC_AND_MEMO_WRAPPERS, sf);
+            if (ts.isArrowFunction(init) || ts.isFunctionExpression(init) || wrappedInner) {
+              matches.push({
+                bindings: { componentName: decl.name.text, originalName: decl.name.text },
+                evidenceNode: node,
+                ...(wrappedInner ? { innerFunction: wrappedInner } : {}),
+              });
+            }
+          }
+        } else if (ts.isExportAssignment(node) && !node.isExportEquals && sf) {
+          let expr = node.expression;
+          while (
+            ts.isParenthesizedExpression(expr) ||
+            ts.isAsExpression(expr) ||
+            ts.isSatisfiesExpression(expr) ||
+            ts.isTypeAssertionExpression(expr) ||
+            ts.isNonNullExpression(expr)
+          ) {
+            expr = expr.expression;
+          }
+          if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) {
+            const componentName =
+              ts.isFunctionExpression(expr) && expr.name ? expr.name.text : 'anonymous';
+            if (!matcher.requireName || componentName !== 'anonymous') {
+              matches.push({
+                bindings: { componentName, originalName: componentName },
+                evidenceNode: node,
+                innerFunction: expr,
+              });
+            }
+          } else {
+            const wrappedInner = unwrapWrappedFunction(expr, HOC_AND_MEMO_WRAPPERS, sf);
+            if (wrappedInner) {
+              const componentName =
+                (ts.isFunctionDeclaration(wrappedInner) || ts.isFunctionExpression(wrappedInner)) &&
+                wrappedInner.name
+                  ? wrappedInner.name.text
+                  : ts.isCallExpression(expr) &&
+                      expr.arguments.length > 0 &&
+                      ts.isIdentifier(expr.arguments[0])
+                    ? expr.arguments[0].text
+                    : 'anonymous';
+              if (!matcher.requireName || componentName !== 'anonymous') {
+                matches.push({
+                  bindings: { componentName, originalName: componentName },
+                  evidenceNode: node,
+                  innerFunction: wrappedInner,
+                });
+              }
+            }
+          }
+        }
       }
       break;
     }
@@ -1945,10 +2089,16 @@ function matchCallArg0(node: ts.CallExpression, kind: CallArg0Matcher): string |
   const firstArg = node.arguments[0];
   switch (kind) {
     case 'stringLiteral':
-      return firstArg && ts.isStringLiteral(firstArg) ? firstArg.text : null;
+      return firstArg &&
+        (ts.isStringLiteral(firstArg) || ts.isNoSubstitutionTemplateLiteral(firstArg))
+        ? firstArg.text
+        : null;
 
     case 'optionalStringLiteral':
-      return firstArg && ts.isStringLiteral(firstArg) ? firstArg.text : 'Unknown';
+      return firstArg &&
+        (ts.isStringLiteral(firstArg) || ts.isNoSubstitutionTemplateLiteral(firstArg))
+        ? firstArg.text
+        : 'Unknown';
 
     case 'routePathLiteral': {
       if (!firstArg || (!ts.isStringLiteral(firstArg) && !ts.isRegularExpressionLiteral(firstArg))) return null;

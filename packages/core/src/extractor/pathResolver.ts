@@ -10,8 +10,14 @@ interface TsConfigPathMapping {
   paths: Record<string, string[]>;
 }
 
+interface DenoImportMapping {
+  configDir: string;
+  imports: Record<string, string>;
+}
+
 const tsConfigCache = new Map<string, { mtimeMs: number; mapping: TsConfigPathMapping | null }>();
 const tsConfigDirLookupCache = new Map<string, TsConfigPathMapping | null>();
+const denoConfigDirLookupCache = new Map<string, DenoImportMapping | null>();
 const modulePathResolutionCache = new Map<string, string | null>();
 
 /**
@@ -21,7 +27,54 @@ const modulePathResolutionCache = new Map<string, string | null>();
  */
 export function clearPathResolverCache(): void {
   tsConfigDirLookupCache.clear();
+  denoConfigDirLookupCache.clear();
   modulePathResolutionCache.clear();
+}
+
+function findDenoImportMapping(currentFilePath: string, repoRoot: string): DenoImportMapping | null {
+  const absRepoRoot = path.resolve(repoRoot);
+  const absCurrent = path.isAbsolute(currentFilePath)
+    ? currentFilePath
+    : path.resolve(absRepoRoot, currentFilePath);
+  const startDir = path.dirname(absCurrent);
+  const cacheKey = `${absRepoRoot}::${startDir}`;
+  if (denoConfigDirLookupCache.has(cacheKey)) {
+    return denoConfigDirLookupCache.get(cacheKey) ?? null;
+  }
+
+  let dir = startDir;
+  while (dir.startsWith(absRepoRoot)) {
+    for (const fileName of ['deno.json', 'deno.jsonc']) {
+      const candidate = path.join(dir, fileName);
+      if (!fs.existsSync(candidate)) continue;
+      try {
+        const readRes = ts.readConfigFile(candidate, (p) => fs.readFileSync(p, 'utf8'));
+        const raw = readRes.config as Record<string, unknown> | undefined;
+        if (raw && raw.imports && typeof raw.imports === 'object') {
+          const imports: Record<string, string> = {};
+          for (const [k, v] of Object.entries(raw.imports as Record<string, unknown>)) {
+            if (typeof v === 'string' && v.startsWith('.')) {
+              imports[k] = v;
+            }
+          }
+          if (Object.keys(imports).length > 0) {
+            const mapping: DenoImportMapping = { configDir: dir, imports };
+            denoConfigDirLookupCache.set(cacheKey, mapping);
+            return mapping;
+          }
+        }
+      } catch {
+        // Ignore malformed deno.json / deno.jsonc
+      }
+    }
+    if (dir === absRepoRoot) break;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+
+  denoConfigDirLookupCache.set(cacheKey, null);
+  return null;
 }
 
 function loadTsConfigFromFile(configFilePath: string, depth = 0): TsConfigPathMapping | null {
@@ -389,6 +442,29 @@ export function resolveModulePath(
           (candidateAbs === absRepoRoot || candidateAbs.startsWith(absRepoRoot + path.sep)) &&
           !candidateAbs.split(path.sep).includes('node_modules')
         ) {
+          const resolved = tryResolveFileCandidate(candidateAbs, repoRoot);
+          if (resolved) {
+            modulePathResolutionCache.set(cacheKey, resolved);
+            return resolved;
+          }
+        }
+      }
+    }
+
+    // Try Deno `deno.json` / `deno.jsonc` local `imports` map (e.g. `"@shared/": "./_shared/"`)
+    const denoMapping = findDenoImportMapping(currentFilePath, repoRoot);
+    if (denoMapping) {
+      for (const [prefix, targetRel] of Object.entries(denoMapping.imports)) {
+        if (prefix.endsWith('/') && importLiteral.startsWith(prefix)) {
+          const rest = importLiteral.slice(prefix.length);
+          const candidateAbs = path.resolve(denoMapping.configDir, targetRel, rest);
+          const resolved = tryResolveFileCandidate(candidateAbs, repoRoot);
+          if (resolved) {
+            modulePathResolutionCache.set(cacheKey, resolved);
+            return resolved;
+          }
+        } else if (prefix === importLiteral) {
+          const candidateAbs = path.resolve(denoMapping.configDir, targetRel);
           const resolved = tryResolveFileCandidate(candidateAbs, repoRoot);
           if (resolved) {
             modulePathResolutionCache.set(cacheKey, resolved);

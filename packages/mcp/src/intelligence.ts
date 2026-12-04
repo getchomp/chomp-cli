@@ -16,10 +16,12 @@ import {
   clusterSignalInstances,
   computeActionableUnresolvedCallsByNode,
   computeStructuralHealthMetrics,
+  detectModelHonestyWarnings,
   findDarkFiles,
   mergeContractPortValves,
   orphanShapeKey,
   type ContractPortValves,
+  type ModelWarning,
   type PortDiagnostic,
   type PortOverlayLike,
   type RepresentationGraph,
@@ -27,6 +29,7 @@ import {
   type StructuralEdge,
   type StructuralNode,
 } from "@getchomp/core";
+import { createRepoWaiverMatcher, type WaivedFinding } from "./waivers.js";
 
 const CONTAINER_ENTITY_TYPES = new Set(["DEPLOYMENT_UNIT"]);
 const PACKAGE_CONNECTOR_ENTITY_TYPES = new Set([
@@ -2159,6 +2162,7 @@ export function auditGraphHealth(
     packageName?: string;
     limit?: number;
     repoPath?: string;
+    activeConventionSets?: readonly string[];
   }
 ) {
   const index = buildGraphIndex(graph);
@@ -2318,11 +2322,13 @@ export function auditGraphHealth(
     const outDeg = index.flowOutTargetsBySource.get(node.id)?.length ?? 0;
     const unresolved = index.unresolvedCallsByNodeId.get(node.id) ?? [];
     const meta = parseNodeMeta(node);
+    const isPlannedNode = Boolean(meta.planned);
     const astCallCount =
       typeof meta.astCallCount === "number" ? meta.astCallCount : 0;
 
-    // Dead-End Ingress ([PAT-VIS-07])
+    // Dead-End Ingress ([PAT-VIS-07]) — skip @chomp-planned stubs awaiting implementation
     if (
+      !isPlannedNode &&
       INGRESS_ENTITY_TYPES.has(node.entityType) &&
       node.entityType !== "NEXTJS_LAYOUT" &&
       outDeg === 0
@@ -2381,8 +2387,9 @@ export function auditGraphHealth(
       });
     }
 
-    // Orphan Contracts ([PAT-VIS-06], [PAT-VIS-14])
+    // Orphan Contracts ([PAT-VIS-06], [PAT-VIS-14]) — exclude @chomp-planned blueprint stubs
     if (
+      !isPlannedNode &&
       !reachableFromEntry.has(node.id) &&
       !foldedIds.has(node.id) &&
       !NON_EXECUTABLE_CONTRACT_ENTITY_TYPES.has(node.entityType) &&
@@ -2458,6 +2465,8 @@ export function auditGraphHealth(
     const m = computeStructuralHealthMetrics({ nodes, edges });
     return {
       status: m.status,
+      ...(m.plannedCount > 0 ? { plannedCount: m.plannedCount } : {}),
+      ...(m.isPlanned ? { isPlanned: true } : {}),
       connectivityRate: m.connectivityRate,
       rawConnectivityRate: m.rawConnectivityRate,
       knowableConnectivityRate: m.knowableConnectivityRate,
@@ -2710,6 +2719,12 @@ export function auditGraphHealth(
       .map(([shapeKey, count]) => ({ shapeKey, count })),
   };
 
+  const modelWarnings: ModelWarning[] = detectModelHonestyWarnings(graph, {
+    repoPath: options?.repoPath,
+    packageName: pkgFilter,
+    activeConventionSets: options?.activeConventionSets,
+  });
+
   return {
     healthGate: {
       ...systemMetrics,
@@ -2731,7 +2746,9 @@ export function auditGraphHealth(
       unstitchedProtocolSeamCount: unstitchedProtocolSeamsAll.length,
       initBlockConnectorLeakCount: initBlockConnectorLeaksAll.length,
       seamDiagnosticCount: seamDiagnosticsAll.length,
+      modelWarningCount: modelWarnings.length,
     },
+    modelWarnings,
     packages: packageSummaries,
     /**
      * Candidate pattern classes derived from deterministic shape keys (v5 Loop 1/3). A cluster is
@@ -2762,12 +2779,14 @@ export function auditGraphHealth(
   };
 }
 
-function isTestSourcePath(filePath?: string): boolean {
+export function isTestSourcePath(filePath?: string): boolean {
   if (!filePath) return false;
   const norm = filePath.replace(/\\/g, "/");
   return (
-    /\.(test|spec)\.[cm]?[jt]sx?$/i.test(norm) ||
-    /(^|\/)(__tests__|__mocks__)\//i.test(norm)
+    /\.(test|spec|mock|fixture|stories|story)\.[cm]?[jt]sx?$/i.test(norm) ||
+    /(^|\/)(__tests__|__mocks__|__fixtures__|__snapshots__|test-support|test-utils|mocks)(\/|$)/i.test(
+      norm
+    )
   );
 }
 
@@ -2856,48 +2875,47 @@ function isCallSnippetSpecialized(
   }
 }
 
-function isNonTrivialBodyInSourceFile(
+function verifyPureIdentityRelayInSourceFile(
   sf: ts.SourceFile,
   targetLine1Based: number | undefined,
   contractLabel: string
-): boolean {
+): "PURE_IDENTITY_RELAY" | "NON_TRIVIAL" | "NOT_FOUND" {
   type FnLike =
     | ts.FunctionDeclaration
     | ts.MethodDeclaration
     | ts.ArrowFunction
     | ts.FunctionExpression;
 
-  let matchedFn: FnLike | null = null;
+  const candidates: Array<{ fn: FnLike; line: number; exactName: boolean }> = [];
   const cleanName = contractLabel.split(".").pop() || contractLabel;
 
   const lineOf = (n: ts.Node): number =>
     sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
 
   const visit = (n: ts.Node): void => {
-    if (matchedFn) return;
     if (ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)) {
       const fnName = n.name && ts.isIdentifier(n.name) ? n.name.text : "";
-      const l = lineOf(n);
+      const l = n.name ? lineOf(n.name) : lineOf(n);
       if (
-        (targetLine1Based && Math.abs(l - targetLine1Based) <= 2) ||
-        (fnName && fnName === cleanName)
+        (fnName && fnName === cleanName) ||
+        (!fnName && targetLine1Based && Math.abs(l - targetLine1Based) <= 2)
       ) {
-        matchedFn = n;
-        return;
+        candidates.push({ fn: n, line: l, exactName: Boolean(fnName && fnName === cleanName) });
       }
     } else if (ts.isVariableDeclaration(n) && n.initializer) {
       const init = unwrapPassThroughExpression(n.initializer);
       if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
         const varName = ts.isIdentifier(n.name) ? n.name.text : "";
-        const stmtLine = n.parent?.parent ? lineOf(n.parent.parent) : lineOf(n);
+        const declLine = lineOf(n.name);
         if (
-          (targetLine1Based &&
-            (Math.abs(stmtLine - targetLine1Based) <= 2 ||
-              Math.abs(lineOf(n) - targetLine1Based) <= 2)) ||
-          (varName && varName === cleanName)
+          (varName && varName === cleanName) ||
+          (!varName && targetLine1Based && Math.abs(declLine - targetLine1Based) <= 2)
         ) {
-          matchedFn = init;
-          return;
+          candidates.push({
+            fn: init,
+            line: declLine,
+            exactName: Boolean(varName && varName === cleanName),
+          });
         }
       }
     }
@@ -2905,43 +2923,64 @@ function isNonTrivialBodyInSourceFile(
   };
   ts.forEachChild(sf, visit);
 
-  if (!matchedFn) return false;
-  const fn = matchedFn as FnLike;
-  if (!fn.body) return false;
+  if (candidates.length === 0) return "NOT_FOUND";
+  candidates.sort((a, b) => {
+    if (a.exactName !== b.exactName) return a.exactName ? -1 : 1;
+    if (targetLine1Based) {
+      return Math.abs(a.line - targetLine1Based) - Math.abs(b.line - targetLine1Based);
+    }
+    return a.line - b.line;
+  });
 
-  let simpleParamNames: Set<string> | null = new Set<string>();
+  const fn = candidates[0]!.fn;
+  if (!fn.body) return "NOT_FOUND";
+
+  const simpleParamNames = new Set<string>();
   for (const p of fn.parameters) {
     if (p.initializer) {
       // Default parameter logic injects default values — not a pure 1-to-1 relay
-      return true;
+      return "NON_TRIVIAL";
     }
     if (ts.isIdentifier(p.name)) {
-      simpleParamNames?.add(p.name.text);
+      simpleParamNames.add(p.name.text);
     } else {
-      simpleParamNames = null;
+      // Destructured object/array parameter unpacks properties — not a pure 1-to-1 relay
+      return "NON_TRIVIAL";
     }
   }
 
   let returnedExpr: ts.Expression | null = null;
   if (ts.isBlock(fn.body)) {
-    if (fn.body.statements.length !== 1) return true;
-    const onlyStmt = fn.body.statements[0];
+    if (fn.body.statements.length !== 1) return "NON_TRIVIAL";
+    const onlyStmt = fn.body.statements[0]!;
     if (ts.isReturnStatement(onlyStmt)) {
-      if (!onlyStmt.expression) return true;
+      if (!onlyStmt.expression) return "NON_TRIVIAL";
       returnedExpr = unwrapPassThroughExpression(onlyStmt.expression);
     } else if (ts.isExpressionStatement(onlyStmt)) {
       returnedExpr = unwrapPassThroughExpression(onlyStmt.expression);
     } else {
-      return true;
+      return "NON_TRIVIAL";
     }
   } else {
     returnedExpr = unwrapPassThroughExpression(fn.body);
   }
 
   if (!returnedExpr || !ts.isCallExpression(returnedExpr)) {
-    return true;
+    return "NON_TRIVIAL";
   }
-  return !areCallArgsPureForwardedIdentifiers(returnedExpr, simpleParamNames);
+
+  // Callee itself must be a direct Identifier or simple a.b PropertyAccess (no chained factory/IO calls)
+  const callee = unwrapPassThroughExpression(returnedExpr.expression);
+  const isDirectCallee =
+    ts.isIdentifier(callee) ||
+    (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression));
+  if (!isDirectCallee) {
+    return "NON_TRIVIAL";
+  }
+
+  return areCallArgsPureForwardedIdentifiers(returnedExpr, simpleParamNames)
+    ? "PURE_IDENTITY_RELAY"
+    : "NON_TRIVIAL";
 }
 
 /**
@@ -2962,6 +3001,7 @@ export function findGraphRedundancies(
   const maxItems = Math.max(1, Math.min(options?.limit ?? 25, 100));
   const pkgFilter = options?.packageName?.trim();
   const repoRoot = options?.repoPath ? resolve(options.repoPath) : undefined;
+  const waivers = createRepoWaiverMatcher(repoRoot);
   const sourceFileCache = new Map<string, ts.SourceFile | null>();
 
   const loadCachedSourceFile = (relPath?: string): ts.SourceFile | null => {
@@ -3002,12 +3042,13 @@ export function findGraphRedundancies(
     callers: NodeSummaryRef[];
     singleTarget: NodeSummaryRef;
     crossesPackageBoundary: boolean;
+    verifiedIdentityRelay: boolean;
     agentReadinessGuidance: string;
   }> = [];
 
   for (const node of index.nodeById.values()) {
     if (node.type !== "CONTRACT") continue;
-    if (isHiddenNode(node)) continue;
+    if (isHiddenNode(node) || node.metadata?.planned === true) continue;
     if (INGRESS_ENTITY_TYPES.has(node.entityType)) continue;
     if (NON_EXECUTABLE_CONTRACT_ENTITY_TYPES.has(node.entityType)) continue;
     if (node.entityType === "EXPORTED_MODULE" || node.entityType === "REACT_COMPONENT") continue;
@@ -3022,7 +3063,13 @@ export function findGraphRedundancies(
 
     if (callers.length >= 1 && targets.length === 1 && unresolved.length === 0) {
       const targetNode = index.nodeById.get(targets[0]);
-      if (!targetNode || targetNode.type !== "CONTRACT") continue;
+      if (
+        !targetNode ||
+        targetNode.type !== "CONTRACT" ||
+        targetNode.metadata?.planned === true
+      ) {
+        continue;
+      }
 
       // Ensure no RENDERS composition or OPEN_CONNECTOR side effects
       const rawOutEdges = index.outEdgesBySource.get(node.id) ?? [];
@@ -3087,11 +3134,32 @@ export function findGraphRedundancies(
         continue;
       }
 
-      const sf = loadCachedSourceFile(nodeEv.filePath);
+      const cleanSym = cleanNodeLabel(node.name);
       if (
-        sf &&
-        isNonTrivialBodyInSourceFile(sf, nodeEv.lineNumber, cleanNodeLabel(node.name))
+        waivers.match({
+          rules: ["pass-through", `pass-through:${cleanSym}`],
+          filePath: nodeEv.filePath,
+          lineNumber: nodeEv.lineNumber,
+          symbol: cleanSym,
+        })
       ) {
+        continue;
+      }
+
+      const sf = loadCachedSourceFile(nodeEv.filePath);
+      let verifiedIdentityRelay = false;
+      if (sf) {
+        const verdict = verifyPureIdentityRelayInSourceFile(
+          sf,
+          nodeEv.lineNumber,
+          cleanSym,
+        );
+        if (verdict !== "PURE_IDENTITY_RELAY") {
+          continue;
+        }
+        verifiedIdentityRelay = true;
+      } else if (repoRoot) {
+        // When repoPath was provided, never accuse a contract whose source file could not be AST-verified
         continue;
       }
 
@@ -3108,6 +3176,7 @@ export function findGraphRedundancies(
         callers: callerRefs,
         singleTarget: targetRef,
         crossesPackageBoundary: crossesPkg,
+        verifiedIdentityRelay,
         agentReadinessGuidance: crossesPkg
           ? `'${nodeRef.label}' in '${nodeRef.packageName}' is a 1-to-1 cross-package adapter delegating directly to '${targetRef.label}' in '${targetRef.packageName}'. Keep if it serves as an intentional package boundary facade; otherwise callers can import '${targetRef.label}' directly.`
           : `'${nodeRef.label}' is an intra-package pass-through middleman in '${nodeRef.packageName}' that only forwards to '${targetRef.label}' with no branching or side effects. Consider wiring its ${callerRefs.length} caller(s) directly to '${targetRef.label}' to simplify the execution story.`,
@@ -3118,7 +3187,7 @@ export function findGraphRedundancies(
   // 2. Parallel / Duplicate Story Sequences (Contracts invoking the exact same >= 2 downstream target set)
   const callersByCalleeSignature = new Map<string, StructuralNode[]>();
   for (const node of index.nodeById.values()) {
-    if (isHiddenNode(node)) continue;
+    if (isHiddenNode(node) || node.metadata?.planned === true) continue;
     if (node.entityType === INIT_BLOCK_ENTITY_TYPE) continue;
     if (isTestSourcePath(getPrimaryEvidence(node).filePath)) continue;
     const targets = index.flowOutTargetsBySource.get(node.id) ?? [];
@@ -3190,7 +3259,7 @@ export function findGraphRedundancies(
 
   for (const node of index.nodeById.values()) {
     if (node.type !== "CONTRACT") continue;
-    if (isHiddenNode(node)) continue;
+    if (isHiddenNode(node) || node.metadata?.planned === true) continue;
     if (NON_EXECUTABLE_CONTRACT_ENTITY_TYPES.has(node.entityType)) continue;
     if (isTestSourcePath(getPrimaryEvidence(node).filePath)) continue;
     if (
@@ -3205,6 +3274,17 @@ export function findGraphRedundancies(
 
     const label = cleanNodeLabel(node.name);
     if (!label || label.length < 3 || IGNORED_GENERIC_LABELS.has(label)) {
+      continue;
+    }
+    const dupEv = getPrimaryEvidence(node);
+    if (
+      waivers.match({
+        rules: ["duplicate-symbol", `duplicate-symbol:${label}`],
+        filePath: dupEv.filePath,
+        lineNumber: dupEv.lineNumber,
+        symbol: label,
+      })
+    ) {
       continue;
     }
 
@@ -3325,6 +3405,8 @@ export function findGraphRedundancies(
     }
   }
 
+  const waivedFindings: WaivedFinding[] = waivers.getRecordedWaivers();
+
   return {
     summary: {
       passThroughMiddlemenCount: passThroughMiddlemen.length,
@@ -3339,6 +3421,7 @@ export function findGraphRedundancies(
       0,
       maxItems
     ),
+    ...(waivedFindings.length > 0 ? { waivedFindings } : {}),
   };
 }
 
@@ -3364,10 +3447,12 @@ export function checkGraphBoundaries(
   options?: {
     packageName?: string;
     repoPath?: string;
+    activeConventionSets?: readonly string[];
   }
 ) {
   const index = buildGraphIndex(graph);
   const pkgFilter = options?.packageName?.trim();
+  const waivers = createRepoWaiverMatcher(options?.repoPath);
 
   // 1. Build cross-package dependency matrix
   const pairDetails = new Map<string, CrossPkgEdgeDetail[]>();
@@ -3403,6 +3488,9 @@ export function checkGraphBoundaries(
       pairDetails.set(key, list);
     }
     const ev = getPrimaryEvidence(edge);
+    if (isTestSourcePath(ev.filePath) || isTestSourcePath(getPrimaryEvidence(src).filePath)) {
+      continue;
+    }
     list.push({
       sourceNode: toNodeSummaryRef(src, index.resolveNodePkg),
       targetNode: toNodeSummaryRef(tgt, index.resolveNodePkg),
@@ -3669,30 +3757,47 @@ export function checkGraphBoundaries(
     const srcRank = tierRankByPkg.get(srcPkg) ?? 0;
     const tgtRank = tierRankByPkg.get(tgtPkg) ?? 0;
 
+    const unwaivedForRule = (ruleId: string) =>
+      details.filter(
+        (d) =>
+          !waivers.match({
+            rules: ["boundary", "boundary-violation", ruleId],
+            filePath: d.filePath ?? d.sourceNode.filePath,
+            lineNumber: d.lineNumber ?? d.sourceNode.lineNumber,
+            symbol: d.sourceNode.label,
+          })
+      );
+
     // Rule 1: Core DB Isolation (AGENTS.md §9.1: @getchomp/core must have ZERO database imports)
     if (srcPkg === "core" && tgtPkg === "db") {
-      boundaryViolations.push({
-        ruleId: "BOUNDARY-CORE-DB-ISOLATION",
-        severity: "VIOLATION",
-        sourcePackage: srcPkg,
-        targetPackage: tgtPkg,
-        description: `'@getchomp/core' has ${details.length} direct structural dependency edge(s) into '@getchomp/db'. Core must remain 100% persistence-agnostic.`,
-        evidence: details.slice(0, 5),
-        agentReadinessGuidance:
-          "Move database persistence calls out of '@getchomp/core' into '@getchomp/db' or the calling orchestrator ('@getchomp/cli' / '@getchomp/mcp').",
-      });
+      const kept = unwaivedForRule("BOUNDARY-CORE-DB-ISOLATION");
+      if (kept.length > 0) {
+        boundaryViolations.push({
+          ruleId: "BOUNDARY-CORE-DB-ISOLATION",
+          severity: "VIOLATION",
+          sourcePackage: srcPkg,
+          targetPackage: tgtPkg,
+          description: `'@getchomp/core' has ${kept.length} direct structural dependency edge(s) into '@getchomp/db'. Core must remain 100% persistence-agnostic.`,
+          evidence: kept.slice(0, 5),
+          agentReadinessGuidance:
+            "Move database persistence calls out of '@getchomp/core' into '@getchomp/db' or the calling orchestrator ('@getchomp/cli' / '@getchomp/mcp').",
+        });
+      }
     } else if (srcRank > tgtRank) {
       // Lower/foundational layer calling upward into a higher application/service layer
-      boundaryViolations.push({
-        ruleId: "BOUNDARY-UPWARD-LAYER-CALL",
-        severity: "VIOLATION",
-        sourcePackage: srcPkg,
-        targetPackage: tgtPkg,
-        description: `Lower-tier package '${srcPkg}' (tierRank ${srcRank}) depends upward on higher-tier package '${tgtPkg}' (tierRank ${tgtRank}).`,
-        evidence: details.slice(0, 5),
-        agentReadinessGuidance:
-          `Invert the dependency between '${srcPkg}' and '${tgtPkg}' by moving shared contracts to a lower foundational package or passing callbacks/interfaces.`,
-      });
+      const kept = unwaivedForRule("BOUNDARY-UPWARD-LAYER-CALL");
+      if (kept.length > 0) {
+        boundaryViolations.push({
+          ruleId: "BOUNDARY-UPWARD-LAYER-CALL",
+          severity: "VIOLATION",
+          sourcePackage: srcPkg,
+          targetPackage: tgtPkg,
+          description: `Lower-tier package '${srcPkg}' (tierRank ${srcRank}) depends upward on higher-tier package '${tgtPkg}' (tierRank ${tgtRank}).`,
+          evidence: kept.slice(0, 5),
+          agentReadinessGuidance:
+            `Invert the dependency between '${srcPkg}' and '${tgtPkg}' by moving shared contracts to a lower foundational package or passing callbacks/interfaces.`,
+        });
+      }
     }
 
     // Check if cross-package call reaches past barrel index.ts into deep internal implementation files
@@ -3888,6 +3993,27 @@ export function checkGraphBoundaries(
     });
   }
 
+  // 6e. Repo-Level Partial Model / Unmodeled Stack Diagnostics (`[PAT-VIS-15]`)
+  const modelWarnings = detectModelHonestyWarnings(graph, {
+    repoPath: options?.repoPath,
+    packageName: pkgFilter,
+    activeConventionSets: options?.activeConventionSets,
+  });
+  for (const mw of modelWarnings) {
+    if (mw.kind === "UNSPLIT_MULTI_RUNTIME" || mw.kind === "INIT_BLOCK_GRAVITY_WELL") {
+      const pkg = mw.packageName ?? packageLayers[0]?.packageName ?? "root";
+      boundaryViolations.push({
+        ruleId: mw.ruleId,
+        severity: "ADVISORY",
+        sourcePackage: pkg,
+        targetPackage: pkg,
+        description: mw.summary,
+        evidence: [],
+        agentReadinessGuidance: mw.remediation,
+      });
+    }
+  }
+
   const hasHardViolations =
     packageCycles.length > 0 ||
     boundaryViolations.some((v) => v.severity === "VIOLATION");
@@ -3916,6 +4042,7 @@ export function checkGraphBoundaries(
       unstitchedProtocolSeamCount: unstitchedProtocolSeams.length,
       initBlockConnectorLeakCount: initBlockConnectorLeaks.length,
       seamDiagnosticCount: seamDiagnostics.length,
+      modelWarningCount: modelWarnings.length,
     },
     packageLayers,
     packageDependencies,
@@ -3928,6 +4055,7 @@ export function checkGraphBoundaries(
     unstitchedProtocolSeams,
     initBlockConnectorLeaks,
     seamDiagnostics,
+    modelWarnings,
   };
 }
 
@@ -4260,7 +4388,7 @@ export function computeBlastRadius(
   }
 
   const preEditGuidance: string[] = [
-    `1. Spotlight (Questions Only): When answering a user question or walkthrough request, pass 'highlightNodeIds' (${highlightNodeIds.length} nodes) to 'chomp_create_view' (or pass create_view: true) to highlight this blast radius on the map; leave create_view: false during routine code edits.`,
+    `1. Guided Flows (Walkthroughs Only): When the user explicitly requests a shareable walkthrough, pass these target/impact nodes to 'chomp_manage_stories' (scope: 'local') to create a Guided flow.`,
     directCallers.length > 0
       ? `2. Signature Compatibility: ${directCallers.length} direct caller(s) (${directCallers.map((c) => `${c.node.packageName}:${c.node.label}`).slice(0, 5).join(", ")}) invoke the target directly. Preserve parameter/return types (${portValves.map((v) => `${v.label}: (${v.inputs?.map((p) => `${p.name}${p.optional ? "?" : ""}: ${p.type}`).join(", ") ?? (v.inputTypes ?? []).join(", ")}) => ${v.output?.type ?? v.outputType ?? "void"}`).join("; ") || "check caller call-sites"}) or update all callers in lockstep.`
       : `2. Leaf / Entry Target: Target has 0 direct callers in the graph; signature changes will not break upstream contracts.`,

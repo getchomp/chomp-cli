@@ -45,7 +45,11 @@ export const BUILTIN_RECEIVERS = new Set<string>([
   'URLSearchParams',
   'TextEncoder',
   'TextDecoder',
+  'Response',
+  'Headers',
   'crypto',
+  'Deno',
+  'Bun',
   'React',
   'ts',
   '$props',
@@ -533,7 +537,7 @@ export function computeActionableUnresolvedCallsByNode(
   for (const e of rawGraph.edges) {
     if (e.targetId || (e.entityType !== 'CALL' && e.entityType !== 'RENDERS')) continue;
     const src = nodeById.get(e.sourceId);
-    if (!src || isHiddenNode(src)) continue;
+    if (!src || isHiddenNode(src) || src.metadata?.planned === true) continue;
 
     const srcOutDegree = outEdgeMap.get(src.id)?.length ?? 0;
     const item = evaluateUnresolvedCallEdge(e, srcOutDegree, resolvedLocations);
@@ -557,6 +561,10 @@ export function classifyNodeUnresolvedCalls(
   rawGraph: { nodes: any[]; edges: any[] },
   rawNodeById: Map<string, any>
 ): ActionableUnresolvedCall[] {
+  const srcNode = rawNodeById.get(rawNodeId);
+  if (srcNode?.metadata?.planned === true) {
+    return [];
+  }
   const resolvedLocations = buildResolvedLocationSet(rawGraph, rawNodeById, defaultIsHiddenNode);
 
   let srcOutDegree = 0;

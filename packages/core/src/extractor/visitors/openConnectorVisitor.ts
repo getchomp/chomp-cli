@@ -30,12 +30,14 @@ import {
   ORM_AND_BROKER_CLIENT_IDENTIFIERS,
   ORM_MODEL_QUERY_PATTERN_ID,
   ORM_SCHEMA_LIFECYCLE_METHODS,
+  extractSupabaseOpenConnectors,
   inferCacheOrDbDialectFromBinding,
   isMongooseSchemaOrModelCall,
   isOrmModelOrConnectionTypeName,
   matchFrameworkDbClientFactoryCall,
   parseFrameworkHttpRouteNodeName,
   parseRouterMountEdgeName,
+  resolveStitchedHttpProtocolEdge,
   unwrapTransparentFunctionWrapperCall,
 } from '../conventions/index.js';
 import { WorkspaceRegistry } from '../workspaceResolver.js';
@@ -1018,6 +1020,9 @@ export function visitOpenConnector(
   const payloadConnectors = extractPayloadOpenConnectors(node, getEvidence, nextId);
   if (payloadConnectors) return payloadConnectors;
 
+  const supabaseConnectors = extractSupabaseOpenConnectors(node, getEvidence, nextId);
+  if (supabaseConnectors) return supabaseConnectors;
+
   const rootId = callRoot;
   if (!rootId) {
     return null;
@@ -1450,6 +1455,9 @@ function normalizeRoutePath(rawPath: string): string | null {
       return null;
     }
   }
+  if (p.startsWith(':param/functions/v1/')) {
+    p = p.slice(':param'.length);
+  }
   if (!p.startsWith('/')) return null;
   p = p.split('?')[0].split('#')[0];
   if (p.length > 1 && p.endsWith('/')) p = p.slice(0, -1);
@@ -1674,7 +1682,12 @@ export function stitchIntraRepoHttpCalls(
     if (meta?.routePath && typeof meta.routePath === 'string') {
       const normPath = normalizeRoutePath(meta.routePath);
       if (normPath) {
-        const method = typeof meta.method === 'string' ? meta.method.toUpperCase() : 'ANY';
+        const method =
+          typeof meta.httpMethod === 'string'
+            ? meta.httpMethod.toUpperCase()
+            : typeof meta.method === 'string'
+              ? meta.method.toUpperCase()
+              : 'ANY';
         registerEndpoint(method, normPath, n);
       }
     }
@@ -1732,9 +1745,18 @@ export function stitchIntraRepoHttpCalls(
       }
 
       const routeDisplayPath = matchedEndpoint.canonicalRoutePath;
+      const stitchedAttr = resolveStitchedHttpProtocolEdge(
+        targetNode,
+        matchedEndpoint.node,
+        httpMethod,
+        routeDisplayPath
+      );
       edge.targetId = matchedEndpoint.node.id;
-      edge.entityType = 'HTTP_FETCH';
-      edge.name = `HTTP Fetch: ${httpMethod} ${routeDisplayPath}`;
+      edge.entityType = stitchedAttr.entityType;
+      if (stitchedAttr.patternId) {
+        edge.patternId = stitchedAttr.patternId;
+      }
+      edge.name = stitchedAttr.name;
       if (edgeMeta) {
         edgeMeta.urlPath = routeDisplayPath;
       }

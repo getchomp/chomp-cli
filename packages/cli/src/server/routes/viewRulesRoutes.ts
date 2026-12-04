@@ -54,6 +54,15 @@ export function registerViewAndRulesRoutes(
         state.viewValidationCache = { key: viewCacheKey, payload: null };
         return res.json(null);
       }
+      const rawSource = typeof data.source === "string" ? data.source.trim() : "";
+      if (
+        !rawSource ||
+        rawSource === "custom_query" ||
+        rawSource === "chomp_create_view"
+      ) {
+        state.viewValidationCache = { key: viewCacheKey, payload: null };
+        return res.json(null);
+      }
       const resolvedRepoName = baseData.repo.name || activeRepoName;
       const activeRepoId =
         baseData.repo.id ||

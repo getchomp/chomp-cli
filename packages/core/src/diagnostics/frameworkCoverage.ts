@@ -74,6 +74,18 @@ export const FRAMEWORK_DETECTION_RULES: readonly FrameworkDetectionRule[] = [
     category: 'framework-adapter',
     conventionSetId: 'sveltekit',
   },
+  {
+    label: 'Expo Router',
+    deps: ['expo-router'],
+    category: 'framework-adapter',
+    conventionSetId: 'expo',
+  },
+  {
+    label: 'Supabase Edge Functions',
+    deps: ['@supabase/functions-js'],
+    category: 'framework-adapter',
+    conventionSetId: 'supabase',
+  },
 
   // Known frameworks without a dedicated convention adapter yet (emit accuracy warnings)
   { label: 'Fastify', deps: ['fastify'], category: 'unhandled-framework' },
@@ -103,12 +115,16 @@ export const FRAMEWORK_DETECTION_RULES: readonly FrameworkDetectionRule[] = [
 ];
 
 export function detectFrameworkRulesFromDependencies(
-  deps: Iterable<string>
+  deps: Iterable<string>,
+  options?: { hasSupabaseFunctions?: boolean }
 ): FrameworkDetectionRule[] {
   const allDeps = deps instanceof Set ? deps : new Set<string>(deps);
   const matched: FrameworkDetectionRule[] = [];
   for (const rule of FRAMEWORK_DETECTION_RULES) {
-    if (rule.deps.some((d) => allDeps.has(d))) {
+    if (
+      rule.deps.some((d) => allDeps.has(d)) ||
+      (rule.conventionSetId === 'supabase' && options?.hasSupabaseFunctions)
+    ) {
       matched.push(rule);
     }
   }

@@ -1,6 +1,6 @@
 {
   "name": "@getchomp/mcp",
-  "version": "0.2.47",
+  "version": "0.2.51",
   "description": "Chomp MCP server — live codebase map, blast-radius, unified post-edit diff gate, Guided flows, and design-system tools for AI coding agents.",
   "license": "MIT",
   "homepage": "https://getchomp.dev",
@@ -12,7 +12,7 @@
     "build": "tsc -p tsconfig.build.json",
     "prepack": "pnpm run build",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/intelligence.test.ts src/storiesTool.test.ts src/designSystemPlugin.test.ts src/designSystemGeneric.test.ts src/shimsAndConventions.test.ts src/diffTrust.test.ts"
+    "test": "tsx --test src/intelligence.test.ts src/storiesTool.test.ts src/planArchitectureTool.test.ts src/designSystemPlugin.test.ts src/designSystemGeneric.test.ts src/shimsAndConventions.test.ts src/diffTrust.test.ts"
   },
   "main": "./src/index.ts",
   "types": "./src/index.ts",

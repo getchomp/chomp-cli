@@ -35,6 +35,11 @@ import {
 } from "@getchomp/db";
 import { packageMatchesFilter } from "./intelligence.js";
 import {
+  createRepoWaiverMatcher,
+  type RepoWaiverMatcher,
+  type WaivedFinding,
+} from "./waivers.js";
+import {
   loadPluginSettings,
   registerChompPlugin,
   resolveRepoName,
@@ -288,11 +293,82 @@ export function analyzeRepositoryDesignSystem(
   };
 
   // 0. Frontend scope: only frontend packages are audited (detected from package.json or configured)
+  // Exclude planned packages (`package.json#chomp.planned: true`) from design-system scans.
+  const plannedPkgDirs = new Set<string>();
+  const plannedPkgLabelByDir = new Map<string, string>();
+  const isGraphPlanBranch =
+    !ctx.graph.branchName ||
+    /^(?:refs\/heads\/)?(?:remotes\/[^/]+\/)?(?:chomp\/)?plan\/.+/i.test(
+      ctx.graph.branchName.trim(),
+    );
+  if (isGraphPlanBranch) {
+    for (const n of ctx.graph.nodes) {
+      if (n.entityType === "DEPLOYMENT_UNIT" && n.metadata?.planned === true) {
+        const ev = getPrimaryNodeEvidence(n);
+        if (ev.filePath) {
+          const normFp = ev.filePath.replace(/\\/g, "/").replace(/\/+$/, "");
+          const dir =
+            normFp === "package.json" || normFp === "."
+              ? "."
+              : normFp.endsWith("/package.json")
+                ? dirname(normFp)
+                : normFp;
+          plannedPkgDirs.add(dir);
+          const pkgLabel = n.name.replace(/^Deployment Unit:\s*/i, "").trim() || dir;
+          plannedPkgLabelByDir.set(dir, pkgLabel);
+        }
+      }
+    }
+  }
+  const isInsidePlannedPkgDir = (f: string): boolean => {
+    for (const dir of plannedPkgDirs) {
+      if (dir === "." || f === dir || f.startsWith(`${dir}/`)) return true;
+    }
+    return false;
+  };
   const excludeFileRes = compileRegexes(config.scope.excludeFiles);
   const scope = detectFrontendScope(ctx.files, ctx.readFile, config);
-  const inScopeFiles = ctx.files.filter(
-    (f) => scope.includeFile(f) && !excludeFileRes.some((re) => re.test(f))
+  const prePlannedScopeFiles = ctx.files.filter(
+    (f) => scope.includeFile(f) && !excludeFileRes.some((re) => re.test(f)),
   );
+  const skippedPlannedFrontendPackages: string[] = [];
+  if (plannedPkgDirs.size > 0) {
+    const skippedSet = new Set<string>();
+    for (const pkg of scope.packages) {
+      if (!pkg.frontend) continue;
+      const pkgDir = pkg.dir.replace(/\\/g, "/").replace(/\/+$/, "") || ".";
+      for (const plannedDir of plannedPkgDirs) {
+        if (
+          plannedDir === "." ||
+          pkgDir === plannedDir ||
+          pkgDir.startsWith(`${plannedDir}/`)
+        ) {
+          skippedSet.add(
+            pkg.name ?? plannedPkgLabelByDir.get(plannedDir) ?? pkgDir,
+          );
+        }
+      }
+    }
+    if (skippedSet.size === 0 && prePlannedScopeFiles.some((f) => isInsidePlannedPkgDir(f))) {
+      for (const [dir, label] of plannedPkgLabelByDir.entries()) {
+        if (
+          prePlannedScopeFiles.some(
+            (f) => dir === "." || f === dir || f.startsWith(`${dir}/`),
+          )
+        ) {
+          skippedSet.add(label);
+        }
+      }
+    }
+    skippedPlannedFrontendPackages.push(
+      ...[...skippedSet].sort((a, b) => a.localeCompare(b)),
+    );
+  }
+  const skippedPlannedWarning =
+    skippedPlannedFrontendPackages.length > 0
+      ? `Skipped ${skippedPlannedFrontendPackages.length} planned frontend package(s) (${skippedPlannedFrontendPackages.map((p) => `\`${p}\``).join(", ")}) because \`package.json#chomp.planned\` is true — switch to an implementation branch (\`feat/<slug>\`) or run \`chomp_plan_architecture({ action: "graduate" })\` before setting a design-system baseline.`
+      : undefined;
+  const inScopeFiles = prePlannedScopeFiles.filter((f) => !isInsidePlannedPkgDir(f));
   const cssFiles = inScopeFiles.filter((f) => isSupportedStylesheetFile(f));
   const uiComponentFiles = inScopeFiles.filter((f) => isPreprocessedUiComponentFile(f));
   const codeFiles = inScopeFiles.filter(
@@ -911,10 +987,11 @@ export function analyzeRepositoryDesignSystem(
 
   const realGraphNodeIds = new Set<string>(ctx.graph.nodes.map((n) => n.id));
 
-  // Group graph CONTRACT / CLASS nodes by their source file
+  // Group graph CONTRACT / CLASS nodes by their source file (skipping @chomp-planned stubs)
   const contractsByFile = new Map<string, StructuralNode[]>();
   for (const n of ctx.graph.nodes) {
     if (
+      n.metadata?.planned === true ||
       n.entityType === "DEPLOYMENT_UNIT" ||
       n.entityType === "INIT_BLOCK" ||
       n.entityType === "EXTERNAL_PACKAGE" ||
@@ -2263,23 +2340,41 @@ export function analyzeRepositoryDesignSystem(
   // -------------------------------------------------------------------------
   // 15. Stage 3 — Cross-Route & Component Alignment Audit (`bypassedAtoms`, `parallelTwins`, `callSiteOverrides`, `propApiDrift`, invariants, composability)
   // -------------------------------------------------------------------------
+  const INVARIANT_RAW_HTML_TAGS = new Set([
+    "button",
+    "input",
+    "select",
+    "textarea",
+    "dialog",
+  ]);
   const bypassedAtoms: BypassedAtomFinding[] = [];
   for (const comp of componentProfiles) {
     for (const rawDom of comp.rawDomPrimitives) {
       if (!reportedAtomNames.has(rawDom.atomicTarget)) continue;
       if (isCompAuthorizedForAtom(comp, rawDom.atomicTarget)) continue;
       const existingShared = existingSharedByAtom.get(rawDom.atomicTarget);
+      const isInvariantBypass =
+        Boolean(existingShared) &&
+        Boolean(rawDom.tagName && INVARIANT_RAW_HTML_TAGS.has(rawDom.tagName)) &&
+        !rawDom.matchedByRoleOnly;
       bypassedAtoms.push({
         atomTarget: rawDom.atomicTarget,
+        tier: isInvariantBypass ? "invariant" : "advisory",
+        ...(rawDom.tagName ? { tagName: rawDom.tagName } : {}),
+        ...(rawDom.matchedByRoleOnly !== undefined
+          ? { matchedByRoleOnly: rawDom.matchedByRoleOnly }
+          : {}),
         bypassingComponent: comp.label,
         bypassingTier: comp.atomicTier,
         filePath: rawDom.filePath,
         lineNumber: rawDom.lineNumber,
         snippet: rawDom.snippet,
         ...(existingShared ? { existingSharedComponent: existingShared.name } : {}),
-        recommendation: existingShared
-          ? `Replace raw ${rawDom.tagOrRole} in ${comp.label} with existing shared <${existingShared.name} /> (${existingShared.filePath}).`
-          : `Extract raw ${rawDom.tagOrRole} in ${comp.label} into a shared <${rawDom.atomicTarget} /> Atom and compose it.`,
+        recommendation: isInvariantBypass
+          ? `Replace raw ${rawDom.tagOrRole} in ${comp.label} with existing shared <${existingShared!.name} /> (${existingShared!.filePath}).`
+          : existingShared
+            ? `Advisory: ${rawDom.tagOrRole} in ${comp.label} matches shared <${existingShared.name} /> (${existingShared.filePath}) by ARIA role or semantic tag; compose <${existingShared.name} /> if appropriate, or keep semantic HTML / ARIA intact.`
+            : `Advisory: ${rawDom.tagOrRole} in ${comp.label} is a candidate for a shared <${rawDom.atomicTarget} /> Atom if reused across views (keep semantic HTML / ARIA intact).`,
       });
     }
   }
@@ -3438,6 +3533,7 @@ export function analyzeRepositoryDesignSystem(
   const frontendBoundaryNodes: StructuralNode[] = [];
   for (const du of deploymentUnitsById.values()) {
     const ev = getPrimaryNodeEvidence(du);
+    if (du.metadata?.planned === true) continue;
     const fp = ev.filePath ?? "";
     const matchesFrontendPackage = scope.includedDirs.some((dir) =>
       dir === "." ? fp === "package.json" : fp === dir || fp.startsWith(`${dir}/`)
@@ -3697,13 +3793,17 @@ export function analyzeRepositoryDesignSystem(
   if (resolved.mode === "adhere" && !resolved.declaresSystem) {
     coverageNotes.push(resolved.modeReason);
   }
-  coverageNotes.push(...resolved.warnings);
+  const mergedConfigWarnings = [
+    ...(skippedPlannedWarning ? [skippedPlannedWarning] : []),
+    ...resolved.warnings,
+  ];
+  coverageNotes.push(...mergedConfigWarnings);
 
   const systemInfo: DesignSystemSourceInfo = {
     mode: resolved.mode,
     modeReason: resolved.modeReason,
     configPath: resolved.configPath,
-    configWarnings: resolved.warnings,
+    configWarnings: mergedConfigWarnings,
     packages: scope.packages,
     atomCatalog: atomDefinitions.map((d) => d.name),
     tokenSources: config.tokens.sources,
@@ -4697,6 +4797,9 @@ export function analyzeRepositoryDesignSystem(
       unsupportedFiles,
       contrastUnresolved,
       tokensOutsideSystem,
+      ...(skippedPlannedFrontendPackages.length > 0
+        ? { skippedPlannedPackages: skippedPlannedFrontendPackages }
+        : {}),
       notes: coverageNotes,
     },
     derivedTokens,
@@ -4873,18 +4976,54 @@ export const designSystemPlugin: ChompPlugin = createDesignSystemPlugin();
 // 7. Closed-Loop Frontend Agent Gate ("Query Before Write, Diff After Write")
 // ---------------------------------------------------------------------------
 
+export interface DesignSystemAdvisoryFinding {
+  kind: "bypassedAtomAdvisory" | "callSiteOverride";
+  filePath: string;
+  lineNumber: number;
+  component?: string;
+  label: string;
+  recommendation?: string;
+}
+
 /**
- * Flattens a report into identity-keyed findings (no line numbers) plus the set of failing
- * contrast `pairId::theme` identities. This is the unit the pinned baseline snapshot stores.
+ * Flattens a report into deterministic invariant identity-keyed findings (no line numbers)
+ * plus the set of failing contrast `pairId::theme` identities and non-blocking advisories.
+ * Only deterministic invariants enter `records` (`baseline.counts`), preventing heuristic
+ * suggestions (`role="button"` on non-button elements, `<dl>` without `<DescriptionList>`,
+ * `callSiteOverrides`) from triggering blocking `WARN` gates.
  */
-export function collectDesignSystemFindings(report: DesignSystemAnalysisReport): {
+export function collectDesignSystemFindings(
+  report: DesignSystemAnalysisReport,
+  options?: { waivers?: RepoWaiverMatcher },
+): {
   records: FindingRecord[];
   failingContrast: string[];
+  advisories: DesignSystemAdvisoryFinding[];
 } {
   const records: FindingRecord[] = [];
+  const advisories: DesignSystemAdvisoryFinding[] = [];
+  const waivers = options?.waivers;
+
+  const isWaived = (
+    rules: readonly string[],
+    filePath: string,
+    lineNumber?: number,
+    symbol?: string,
+  ): boolean =>
+    Boolean(
+      waivers?.match({
+        rules,
+        filePath,
+        lineNumber,
+        symbol,
+      }),
+    );
 
   for (const u of report.diagnostics.undefinedTokens) {
     for (const occ of u.occurrences) {
+      if (isWaived(["undefined-token", `undefined-token:${u.name}`], occ.filePath, occ.lineNumber)) {
+        continue;
+      }
       records.push({
         category: "undefinedToken",
         key: findingKey("undefinedToken", occ.filePath, "", u.name),
@@ -4898,6 +5037,16 @@ export function collectDesignSystemFindings(report: DesignSystemAnalysisReport):
 
   for (const uc of report.diagnostics.undefinedCssClasses ?? []) {
     for (const occ of uc.occurrences) {
+      if (
+        isWaived(
+          ["undefined-token", "undefined-css-class"],
+          occ.filePath,
+          occ.lineNumber,
+          occ.componentName,
+        )
+      ) {
+        continue;
+      }
       records.push({
         category: "undefinedToken",
         key: findingKey("undefinedToken", occ.filePath, occ.componentName ?? "", `class:${uc.className}`),
@@ -4911,6 +5060,9 @@ export function collectDesignSystemFindings(report: DesignSystemAnalysisReport):
 
   for (const comp of report.components) {
     for (const ms of comp.magicSpacingUtilities ?? []) {
+      if (isWaived(["arbitrary-tailwind", "magic-spacing"], ms.filePath, ms.lineNumber, comp.label)) {
+        continue;
+      }
       records.push({
         category: "arbitraryTailwind",
         key: findingKey("arbitraryTailwind", ms.filePath, comp.label, ms.className),
@@ -4921,6 +5073,7 @@ export function collectDesignSystemFindings(report: DesignSystemAnalysisReport):
       });
     }
     for (const ni of comp.nestedInteractive ?? []) {
+      if (isWaived(["composability"], ni.filePath, ni.lineNumber, comp.label)) continue;
       records.push({
         category: "composability",
         key: findingKey("composability", ni.filePath, comp.label, `nested:${ni.outerTag}>${ni.innerTag}`),
@@ -4931,6 +5084,16 @@ export function collectDesignSystemFindings(report: DesignSystemAnalysisReport):
       });
     }
     for (const ov of comp.siblingAtomOverlaps ?? []) {
+      if (
+        isWaived(
+          ["raw-primitive", `raw-primitive:${ov.atomTarget}`],
+          ov.filePath,
+          ov.lineNumber,
+          comp.label,
+        )
+      ) {
+        continue;
+      }
       records.push({
         category: "rawPrimitive",
         key: findingKey("rawPrimitive", ov.filePath, comp.label, `overlap:${ov.atomTarget}`),
@@ -4941,6 +5104,7 @@ export function collectDesignSystemFindings(report: DesignSystemAnalysisReport):
       });
     }
     for (const tw of comp.arbitraryTailwind) {
+      if (isWaived(["arbitrary-tailwind"], tw.filePath, tw.lineNumber, comp.label)) continue;
       records.push({
         category: "arbitraryTailwind",
         key: findingKey("arbitraryTailwind", tw.filePath, comp.label, tw.className),
@@ -4951,6 +5115,7 @@ export function collectDesignSystemFindings(report: DesignSystemAnalysisReport):
       });
     }
     for (const skip of comp.primitiveScaleSkips) {
+      if (isWaived(["primitive-skip"], skip.filePath, skip.lineNumber, comp.label)) continue;
       records.push({
         category: "primitiveSkip",
         key: findingKey("primitiveSkip", skip.filePath, comp.label, skip.tokenOrClass),
@@ -4961,6 +5126,9 @@ export function collectDesignSystemFindings(report: DesignSystemAnalysisReport):
       });
     }
     for (const lit of comp.inlineStyleLiterals) {
+      if (isWaived(["hardcoded-literal", "inline-style"], lit.filePath, lit.lineNumber, comp.label)) {
+        continue;
+      }
       const label = `${lit.property}: ${lit.value}`;
       records.push({
         category: "hardcodedLiteral",
@@ -4972,6 +5140,9 @@ export function collectDesignSystemFindings(report: DesignSystemAnalysisReport):
       });
     }
     for (const lit of comp.canvasProvenance.literals) {
+      if (isWaived(["hardcoded-literal", "canvas-literal"], lit.filePath, lit.lineNumber, comp.label)) {
+        continue;
+      }
       const label = `${lit.slot}.${lit.prop}=${lit.value}`;
       records.push({
         category: "hardcodedLiteral",
@@ -4984,6 +5155,7 @@ export function collectDesignSystemFindings(report: DesignSystemAnalysisReport):
     }
     for (const lit of comp.literalValues) {
       if (lit.surface === "tailwind-arbitrary") continue; // counted as arbitraryTailwind
+      if (isWaived(["hardcoded-literal"], lit.filePath, lit.lineNumber, comp.label)) continue;
       const label = `${lit.context ? `${lit.context}: ` : ""}${lit.value}`;
       records.push({
         category: "hardcodedLiteral",
@@ -4995,6 +5167,7 @@ export function collectDesignSystemFindings(report: DesignSystemAnalysisReport):
       });
     }
     for (const v of comp.invariantViolations) {
+      if (isWaived(["invariant-violation"], v.filePath, v.lineNumber, comp.label)) continue;
       const label = `<${v.childComponent} ${v.prop}="${v.value}">`;
       records.push({
         category: "invariantViolation",
@@ -5006,6 +5179,7 @@ export function collectDesignSystemFindings(report: DesignSystemAnalysisReport):
       });
     }
     for (const c of comp.composabilityIssues) {
+      if (isWaived(["composability", c.kind], c.filePath, c.lineNumber, comp.label)) continue;
       records.push({
         category: "composability",
         key: findingKey("composability", c.filePath, comp.label, `${c.kind}:${c.detail}`),
@@ -5018,6 +5192,7 @@ export function collectDesignSystemFindings(report: DesignSystemAnalysisReport):
   }
 
   for (const lit of report.diagnostics.hardcodedCssLiterals) {
+    if (isWaived(["hardcoded-literal"], lit.filePath, lit.lineNumber)) continue;
     const label = `${lit.context ? `${lit.context}: ` : ""}${lit.value}`;
     records.push({
       category: "hardcodedLiteral",
@@ -5030,6 +5205,27 @@ export function collectDesignSystemFindings(report: DesignSystemAnalysisReport):
   }
 
   for (const b of report.alignmentAudit.bypassedAtoms) {
+    if (
+      isWaived(
+        ["raw-primitive", "bypassed-atom", `raw-primitive:${b.atomTarget}`],
+        b.filePath,
+        b.lineNumber,
+        b.bypassingComponent,
+      )
+    ) {
+      continue;
+    }
+    if (b.tier === "advisory") {
+      advisories.push({
+        kind: "bypassedAtomAdvisory",
+        filePath: b.filePath,
+        lineNumber: b.lineNumber,
+        component: b.bypassingComponent,
+        label: `advisory ${b.atomTarget} candidate in ${b.bypassingComponent}`,
+        recommendation: b.recommendation,
+      });
+      continue;
+    }
     records.push({
       category: "rawPrimitive",
       key: findingKey("rawPrimitive", b.filePath, b.bypassingComponent, b.atomTarget),
@@ -5040,23 +5236,23 @@ export function collectDesignSystemFindings(report: DesignSystemAnalysisReport):
     });
   }
   for (const o of report.alignmentAudit.callSiteOverrides) {
-    records.push({
-      category: "callSiteOverride",
-      key: findingKey(
-        "callSiteOverride",
-        o.filePath,
-        o.parentComponent,
-        `${o.childComponent}:${o.details.join("|")}`
-      ),
+    if (isWaived(["call-site-override"], o.filePath, o.lineNumber, o.parentComponent)) {
+      continue;
+    }
+    advisories.push({
+      kind: "callSiteOverride",
       filePath: o.filePath,
       lineNumber: o.lineNumber,
-      label: `${o.parentComponent} overrides <${o.childComponent}> (${o.overrideKind})`,
-      snippet: o.snippet,
+      component: o.parentComponent,
+      label: `${o.parentComponent} overrides <${o.childComponent}> (${o.overrideKind}: ${o.details.join(", ")})`,
     });
   }
 
   const failingContrast: string[] = [];
   for (const c of report.diagnostics.contrastFailures) {
+    if (c.filePath && isWaived(["contrast", "contrast-failure"], c.filePath, c.lineNumber)) {
+      continue;
+    }
     for (const theme of ["root", "light", "dark"] as const) {
       const r = c[theme];
       if (r && !r.passes) failingContrast.push(`${c.pairId}::${theme}`);
@@ -5064,7 +5260,7 @@ export function collectDesignSystemFindings(report: DesignSystemAnalysisReport):
   }
   failingContrast.sort();
 
-  return { records, failingContrast };
+  return { records, failingContrast, advisories };
 }
 
 export interface AuditDesignSystemOptions {
@@ -5115,9 +5311,10 @@ function buildBaselineSnapshot(
   report: DesignSystemAnalysisReport,
   pluginVersion: string,
   commitSha: string | undefined,
-  workingTreeDirty?: boolean
+  workingTreeDirty?: boolean,
+  waivers?: RepoWaiverMatcher,
 ): DesignSystemBaselineSnapshot {
-  const { records, failingContrast } = collectDesignSystemFindings(report);
+  const { records, failingContrast } = collectDesignSystemFindings(report, { waivers });
   return {
     schemaVersion: 1,
     createdAt: new Date().toISOString(),
@@ -5173,8 +5370,25 @@ export async function auditDesignSystem(
         ])
       : null;
 
+  const totalScannedFiles =
+    fullReport.summary.cssFilesScanned + fullReport.summary.componentFilesScanned;
+  const skippedPlannedPkgs = fullReport.coverage.skippedPlannedPackages ?? [];
+  const primaryConfigWarning = fullReport.system.configWarnings[0];
+
   let baselineStatus: DesignSystemBaselineStatus;
-  if (needsBootstrap && requireClean && tree?.clean === false) {
+  if ((explicit || needsBootstrap) && totalScannedFiles === 0) {
+    baselineStatus = {
+      path: baselinePath,
+      exists: existingBaseline !== null,
+      bootstrapped: false,
+      written: false,
+      refused: true,
+      note:
+        skippedPlannedPkgs.length > 0
+          ? `Refused to pin an empty design-system baseline because 0 files were scanned after skipping ${skippedPlannedPkgs.length} planned frontend package(s) (${skippedPlannedPkgs.map((p) => `\`${p}\``).join(", ")}). Switch to \`feat/<slug>\` or run \`chomp_plan_architecture({ action: "graduate" })\` before pinning a baseline.`
+          : "Refused to pin an empty design-system baseline because 0 in-scope frontend files (CSS or components) were scanned.",
+    };
+  } else if (needsBootstrap && requireClean && tree?.clean === false) {
     baselineStatus = {
       path: baselinePath,
       exists: false,
@@ -5190,7 +5404,8 @@ export async function auditDesignSystem(
       fullReport,
       pluginResult.pluginVersion,
       tree?.commitSha,
-      dirty
+      dirty,
+      createRepoWaiverMatcher(repoPath),
     );
     writeBaselineSnapshot(baselinePath, snapshot);
     baselineStatus = {
@@ -5266,6 +5481,7 @@ export async function auditDesignSystem(
     .map((c) => c.entityId);
 
   return {
+    ...(primaryConfigWarning ? { configWarning: primaryConfigWarning } : {}),
     plugin: {
       name: pluginResult.pluginName,
       version: pluginResult.pluginVersion,
@@ -5333,6 +5549,7 @@ export async function auditDesignSystem(
     components: filteredComponents.slice(0, maxItems),
     recommendedHighlightNodeIds,
     agentGuidance: [
+      ...(primaryConfigWarning ? [`WARNING: ${primaryConfigWarning}`] : []),
       `System audited in ${fullReport.system.mode} mode (${fullReport.system.modeReason}); ${fullReport.system.packages.filter((p) => p.frontend).length} frontend package(s) in scope.`,
       ...fullReport.agentExtendability.pavedRoadBlueprint.extensionRules,
       "QUERY BEFORE WRITE ([PAT-MCP-08], [PAT-VIS-21]): Reuse tokens from `tokenCatalog.semantic` / `agentExtendability.pavedRoadBlueprint.canonicalTokensByRole`, building blocks from `reusableBuildingBlocks`, and `derivedTokens[].existingTokenMatch` instead of introducing raw hex/px literals or inline DOM primitives.",
@@ -5537,6 +5754,9 @@ export function formatCompactDesignSystemAudit(
       }));
 
   return {
+    ...((report as any).configWarning
+      ? { configWarning: (report as any).configWarning }
+      : {}),
     plugin: report.plugin,
     system: report.system,
     baseline: report.baseline,
@@ -5576,6 +5796,8 @@ export function frontendPackageLabels(report: DesignSystemAnalysisReport): strin
 }
 
 export interface DesignSystemDiffResult {
+  /** Optional configuration or planned-package skip warning. */
+  configWarning?: string;
   /** `NO_BASELINE`: nothing pinned to compare against, which is *unknown*, never a pass. */
   gateStatus: "PASS" | "WARN" | "NO_BASELINE";
   hasBaseline: boolean;
@@ -5625,6 +5847,10 @@ export interface DesignSystemDiffResult {
   }>;
   /** Live (not diffed) totals so a `NO_BASELINE` result is still informative. */
   liveTotals: Record<string, number>;
+  /** Non-blocking contextual advisories (e.g. role-based or missing-atom candidates, callSiteOverrides). */
+  advisories?: DesignSystemAdvisoryFinding[];
+  /** Findings suppressed via auditable `@chomp-allow` comments or `chomp.config.json#allow`. */
+  waivedFindings?: WaivedFinding[];
   remediationGuidance: string[];
 }
 
@@ -5670,7 +5896,8 @@ export async function snapshotDesignSystemBaseline(options: {
     report,
     res.pluginVersion,
     options.commitSha ?? tree.commitSha ?? liveGraph.commitSha,
-    tree.clean === false
+    tree.clean === false,
+    createRepoWaiverMatcher(repoPath),
   );
   writeBaselineSnapshot(path, snapshot);
   return { path, snapshot, workingTree: tree };
@@ -5706,7 +5933,11 @@ export async function diffDesignSystem(
     }
   );
   const liveReport = livePluginRes.summary.report as DesignSystemAnalysisReport;
-  const { records, failingContrast } = collectDesignSystemFindings(liveReport);
+  const waivers = createRepoWaiverMatcher(repoPath);
+  const { records, failingContrast, advisories } = collectDesignSystemFindings(liveReport, {
+    waivers,
+  });
+  const waivedFindings = waivers.getRecordedWaivers();
   const liveTotals = totalsByCategory(records);
 
   const emptyIssues: DesignSystemDiffResult["newIssues"] = {
@@ -5721,10 +5952,16 @@ export async function diffDesignSystem(
     contrastFailures: [],
   };
 
-  if (!baseline) {
+  const skippedPlannedInDiff = liveReport.coverage.skippedPlannedPackages ?? [];
+  const diffConfigWarning = liveReport.system.configWarnings[0];
+  const liveScannedFileCount =
+    liveReport.summary.cssFilesScanned + liveReport.summary.componentFilesScanned;
+
+  if (!baseline || (liveScannedFileCount === 0 && skippedPlannedInDiff.length > 0)) {
     return {
+      ...(diffConfigWarning ? { configWarning: diffConfigWarning } : {}),
       gateStatus: "NO_BASELINE",
-      hasBaseline: false,
+      hasBaseline: Boolean(baseline),
       baseline: { path: baselinePath },
       frontendPackages: frontendPackageLabels(liveReport),
       summary: {
@@ -5748,7 +5985,10 @@ export async function diffDesignSystem(
       componentDeltas: [],
       liveTotals,
       remediationGuidance: [
-        `No design-system baseline is pinned at ${baselinePath}. The gate cannot tell new drift from existing drift, so this is NOT a pass. Run chomp_audit_design_system on a clean working tree (it pins the baseline automatically and refuses when in-scope changes are uncommitted), or pin deliberately with \`chomp plugin baseline\` / set_baseline: true, then re-run the diff.`,
+        ...(diffConfigWarning ? [diffConfigWarning] : []),
+        !baseline
+          ? `No design-system baseline is pinned at ${baselinePath}. The gate cannot tell new drift from existing drift, so this is NOT a pass. Run chomp_audit_design_system on a clean working tree (it pins the baseline automatically and refuses when in-scope changes are uncommitted), or pin deliberately with \`chomp plugin baseline\` / set_baseline: true, then re-run the diff.`
+          : `0 frontend files were scanned because all frontend packages are currently marked \`planned: true\`. Switch to \`feat/<slug>\` or run \`chomp_plan_architecture({ action: "graduate" })\` before running design-system diffs.`,
       ],
     };
   }
@@ -5886,6 +6126,7 @@ export async function diffDesignSystem(
   }
 
   return {
+    ...(diffConfigWarning ? { configWarning: diffConfigWarning } : {}),
     gateStatus,
     hasBaseline: true,
     baseline: {
@@ -5919,6 +6160,8 @@ export async function diffDesignSystem(
     },
     componentDeltas,
     liveTotals,
+    ...(advisories.length > 0 ? { advisories: advisories.slice(0, 25) } : {}),
+    ...(waivedFindings.length > 0 ? { waivedFindings } : {}),
     remediationGuidance,
   };
 }

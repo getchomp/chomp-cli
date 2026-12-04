@@ -310,37 +310,8 @@ export async function runExport(
     gridLayout: null,
   };
 
-  // Resolve /api/view (.chomp/current_view.json) if valid for this repo
-  let activeViewPayload: Record<string, unknown> | null = null;
-  const viewPath = join(dirname(dbPath), "current_view.json");
-  if (existsSync(viewPath)) {
-    try {
-      const rawView = JSON.parse(readFileSync(viewPath, "utf-8"));
-      if (
-        rawView &&
-        typeof rawView === "object" &&
-        (!rawView.repoId || rawView.repoId === resolvedRepoId) &&
-        (!rawView.repoName || rawView.repoName === resolvedRepoName)
-      ) {
-        const isBranchMismatch = Boolean(
-          rawView.branchName &&
-            resolvedBranchName &&
-            rawView.branchName !== resolvedBranchName,
-        );
-        activeViewPayload = {
-          ...rawView,
-          repoId: resolvedRepoId,
-          repoName: resolvedRepoName,
-          ...(resolvedBranchName ? { currentBranchName: resolvedBranchName } : {}),
-          ...(isBranchMismatch
-            ? { expired: true, expiredReason: "branch_mismatch" }
-            : { expired: false }),
-        };
-      }
-    } catch {
-      activeViewPayload = null;
-    }
-  }
+  // Agent views (.chomp/current_view.json) are deprecated in favor of Guided flows (.chomp/stories.json)
+  const activeViewPayload: Record<string, unknown> | null = null;
 
   // Build plugin overview + per-entity presentations for 0ms static drawer hydration
   const pluginRuns: PluginRunMap = new Map();

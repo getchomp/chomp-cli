@@ -43,7 +43,10 @@ export function computeGraphHealthMetrics(
             : [];
         const p = evList[0]?.filePath;
         if (p && p !== ".") {
-          pathPrefixByPkg.set(pkg, p.replace(/\/+$/, ""));
+          pathPrefixByPkg.set(
+            pkg,
+            p.replace(/\/package\.json$/i, "").replace(/\/+$/, "")
+          );
         }
       }
     }
@@ -104,12 +107,13 @@ export function computeGraphHealthMetrics(
   };
 
   for (const ln of layoutData.nodes) {
-    if (ln.isPackage) continue;
+    if (ln.isPackage || ln.isPlanned) continue;
     const parts = ln.id.split("::");
     const orig = parts.length >= 3 ? parts[1].split("@")[0] : ln.id.split("@")[0];
     recordUnresolved(ln.packageLabel, orig, ln.unresolvedCount ?? ln.unresolvedCalls?.length ?? 0);
   }
   for (const on of orphanNodes) {
+    if (on.isPlanned) continue;
     recordUnresolved(on.packageLabel, on.id, on.unresolvedCount ?? on.unresolvedCalls?.length ?? 0);
   }
 
@@ -120,10 +124,12 @@ export function computeGraphHealthMetrics(
 
   // System-level metrics (via canonical `computeStructuralHealthMetrics`)
   const sysMetrics = computeStructuralHealthMetrics(graph);
+  const nonPlannedOrphans = orphanNodes.filter((o) => !o.isPlanned);
 
   const systemHealth: SystemHealthSummary = {
     repoName,
     status: sysMetrics.status,
+    ...(sysMetrics.plannedCount > 0 ? { plannedCount: sysMetrics.plannedCount } : {}),
     connectivityRate: sysMetrics.connectivityRate,
     rawConnectivityRate: sysMetrics.rawConnectivityRate,
     knowableConnectivityRate: sysMetrics.knowableConnectivityRate,
@@ -139,12 +145,13 @@ export function computeGraphHealthMetrics(
     dynamicBoundaryCount: sysMetrics.callResolutionCounts.dynamicBoundaryCount,
     platformPrimitiveCount: sysMetrics.callResolutionCounts.platformPrimitiveCount,
     unresolvedCallCount: totalUnresolvedCalls,
-    orphanCount: orphanNodes.length,
+    orphanCount: nonPlannedOrphans.length,
   };
 
   // Per-package metrics
   const packageHealthByPkg: Record<string, PackageHealthStats> = {};
   const pkgKeys = Object.keys(layoutData.packageBounds ?? {});
+  let plannedPackageCount = 0;
 
   for (const pkg of pkgKeys) {
     if (pkg.includes(":")) {
@@ -154,7 +161,9 @@ export function computeGraphHealthMetrics(
 
     const duNode = deploymentUnitsByPkg.get(pkg);
     let summary: string | undefined;
+    let planSummary: string | undefined;
     let domain: string | undefined;
+    let duPlanned = false;
     if (duNode?.metadata) {
       try {
         const meta =
@@ -162,6 +171,11 @@ export function computeGraphHealthMetrics(
             ? JSON.parse(duNode.metadata)
             : duNode.metadata;
         if (typeof meta?.summary === "string") summary = meta.summary;
+        if (typeof meta?.planSummary === "string" && meta.planSummary.trim()) {
+          planSummary = meta.planSummary.trim();
+          if (!summary) summary = planSummary;
+        }
+        if (meta?.planned === true) duPlanned = true;
         if (typeof meta?.domain === "string") domain = meta.domain;
       } catch {
         // Ignore malformed metadata
@@ -186,20 +200,59 @@ export function computeGraphHealthMetrics(
       for (const c of pkgUnresolvedMap.values()) pkgUnresolvedCount += c;
     }
 
-    const pkgOrphanCount = orphanNodes.filter((o) => o.packageLabel === pkg).length;
+    const pkgOrphanCount = nonPlannedOrphans.filter((o) => o.packageLabel === pkg).length;
+    const pkgBoundsEntry = layoutData.packageBounds?.[pkg];
     const pkgInvariantCount =
-      layoutData.packageBounds?.[pkg]?.invariantCount ??
+      pkgBoundsEntry?.invariantCount ??
       (layoutData.invariantNodes ?? []).filter((n) => n.packageLabel === pkg).length;
 
-    const fallbackDisplayName = layoutData.packageBounds?.[pkg]?.displayName ?? pkg;
+    const fallbackDisplayName = pkgBoundsEntry?.displayName ?? pkg;
+    const isPlannedPkg = Boolean(duPlanned || pkgBoundsEntry?.isPlanned);
+    const hasZeroActiveRuntimeStories =
+      (pkgBoundsEntry?.storyCount ?? 0) === 0 &&
+      pkgMetrics.callResolutionCounts.provableCallCount === 0 &&
+      pkgUnresolvedCount === 0;
+    const isScaffoldedOrPlannedPackage = Boolean(
+      isPlannedPkg ||
+        pkgMetrics.isScaffoldedOrPlannedPackage ||
+        pkgBoundsEntry?.isEmptyScaffold ||
+        pkgBoundsEntry?.isScaffoldedFallback ||
+        hasZeroActiveRuntimeStories
+    );
+    if (isPlannedPkg) {
+      plannedPackageCount++;
+    }
+    const resolvedStatus: PackageHealthStats["status"] =
+      pkgMetrics.status === "WARN"
+        ? "WARN"
+        : isPlannedPkg || pkgMetrics.status === "PLANNED"
+          ? "PLANNED"
+          : "PASS";
+    const resolvedPlanSummary = planSummary ?? pkgBoundsEntry?.planSummary;
+    const resolvedTypeCount =
+      pkgMetrics.typeCount > 0
+        ? pkgMetrics.typeCount
+        : pkgBoundsEntry?.typeCount ?? 0;
 
     packageHealthByPkg[pkg] = {
       boundaryId: duNode?.id,
       rawName: duNode?.name ?? `Deployment Unit: ${fallbackDisplayName}`,
       packagePath: pathPrefixByPkg.get(pkg),
       ...(summary ? { summary } : {}),
+      ...(resolvedPlanSummary ? { planSummary: resolvedPlanSummary } : {}),
       ...(domain ? { domain } : {}),
-      status: pkgMetrics.status,
+      status: resolvedStatus,
+      ...(isPlannedPkg ? { isPlanned: true } : {}),
+      ...(isScaffoldedOrPlannedPackage
+        ? { isScaffoldedOrPlannedPackage: true }
+        : {}),
+      ...(resolvedTypeCount > 0 ? { typeCount: resolvedTypeCount } : {}),
+      ...(pkgMetrics.plannedContractCount > 0
+        ? {
+            plannedCount: pkgMetrics.plannedContractCount,
+            plannedContractCount: pkgMetrics.plannedContractCount,
+          }
+        : {}),
       connectivityRate: pkgMetrics.connectivityRate,
       rawConnectivityRate: pkgMetrics.rawConnectivityRate,
       knowableConnectivityRate: pkgMetrics.knowableConnectivityRate,
@@ -216,6 +269,10 @@ export function computeGraphHealthMetrics(
       orphanCount: pkgOrphanCount,
       invariantCount: pkgInvariantCount,
     };
+  }
+
+  if (plannedPackageCount > 0) {
+    systemHealth.plannedPackageCount = plannedPackageCount;
   }
 
   return { systemHealth, packageHealthByPkg };

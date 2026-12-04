@@ -6,7 +6,7 @@ function readCoreExtractorVersion(): string {
   try {
     const metaUrl = typeof import.meta !== 'undefined' ? import.meta.url : undefined;
     if (typeof metaUrl !== 'string' || !metaUrl.startsWith('file:')) {
-      return '0.2.47';
+      return '0.2.51';
     }
     const here = path.dirname(fileURLToPath(metaUrl));
     for (const rel of ['../package.json', '../../package.json']) {
@@ -27,7 +27,7 @@ function readCoreExtractorVersion(): string {
   } catch {
     // Non-Node / Cloudflare Worker / bundled ESM fallback
   }
-  return '0.2.47';
+  return '0.2.51';
 }
 
 /** Canonical extractor version read from `@chomp/core`'s `package.json`. */

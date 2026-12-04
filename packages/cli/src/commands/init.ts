@@ -42,10 +42,11 @@ export const HARNESS_TEXT =
   `
 # --- BEGIN CHOMP HARNESS ---
 You are working in a Chomp-enabled workspace. Use the live codebase map first instead of guessing structure with grep or blind file scans:
-1. Resolve target node IDs BEFORE reading source files by batching terms into a single chomp_get_nodes call using search_terms: [...] (or file_paths: [...] / packageName) instead of firing many single-term lookups. For frontend CSS, Tailwind, or React UI edits, call chomp_audit_design_system in parallel during initial discovery. Only call chomp_create_view (viewLevel: "system" | "package") when the user asks an architectural question or queries how a flow works—do NOT call chomp_create_view on coding prompts. Use chomp_manage_stories when asked to create or update curated Guided Flow playlists (.chomp/stories.json, git-ignored by default).
-2. Call chomp_get_blast_radius (create_view: false) BEFORE modifying a function, class, or route to check upstream callers, downstream dependencies, and input/output types, and use chomp_get_edges to trace call paths.
+1. Resolve target node IDs BEFORE reading source files by batching terms into a single chomp_get_nodes call using search_terms: [...] (or file_paths: [...] / packageName) instead of firing many single-term lookups. For frontend CSS, Tailwind, or React UI edits, call chomp_audit_design_system in parallel during initial discovery. Use chomp_manage_stories when asked for an architectural walkthrough or to create/update Guided flows (.chomp/stories.json, git-ignored by default), and chomp_plan_architecture when scaffolding planned packages or @chomp-planned stubs on a plan/<slug> branch, starting feat/<slug> implementation, and graduating stubs once implemented.
+2. Call chomp_get_blast_radius BEFORE modifying a function, class, or route to check upstream callers, downstream dependencies, and input/output types, and use chomp_get_edges to trace call paths.
 3. Align new code with canonical workspace boundaries and shared packages (use chomp_get_conventions when unsure, and chomp_local_shims to add Bridges for dynamic or dependency-injected calls).
-4. After finishing edits, call chomp_get_diff ONCE as your unified post-edit gate (it evaluates both architecturalGate—new pass-through middlemen, duplicate flows/symbols, upward boundary violations, and cycles—and designSystemGate when a design-system baseline exists). If gateStatus is "PASS", STOP IMMEDIATELY—do NOT call chomp_check_boundaries, chomp_find_redundancies, or chomp_diff_design_system separately. Only call those drill-down tools (with only_new: true) when chomp_get_diff reports "WARN" and you need details to fix a newly introduced regression; never chase pre-existing advisories.
+4. After finishing edits, call chomp_get_diff ONCE as your unified post-edit gate (it evaluates deterministic invariants across architecturalGate and designSystemGate, and surfaces contextual heuristics under non-blocking advisories). If gateStatus is "PASS", STOP IMMEDIATELY—do NOT call chomp_check_boundaries, chomp_find_redundancies, or chomp_diff_design_system separately. Only call those drill-down tools (with only_new: true) when chomp_get_diff reports "WARN" and you need details to fix a newly introduced regression; never chase pre-existing or non-blocking advisories.
+5. NEVER game gates by degrading code quality: never strip ARIA roles or accessibility attributes (e.g. role="button", role="status"), never replace semantic HTML (e.g. <dl>) with generic <div>s, and never rename duplicate helpers instead of deduplicating shared logic solely to silence a check. When an intentional exception is required, document an auditable waiver via // @chomp-allow <rule>: <reason> (or {/* @chomp-allow <rule>: <reason> */} in JSX, or chomp.config.json#allow).
 # --- END CHOMP HARNESS ---
 `.trim() + "\n";
 
@@ -191,8 +192,8 @@ export const KIRO_AUTO_APPROVE_TOOLS = [
   "chomp_get_nodes",
   "chomp_get_edges",
   "chomp_get_diff",
-  "chomp_create_view",
   "chomp_manage_stories",
+  "chomp_plan_architecture",
   "chomp_audit_health",
   "chomp_find_redundancies",
   "chomp_check_boundaries",
@@ -202,9 +203,21 @@ export const KIRO_AUTO_APPROVE_TOOLS = [
   "chomp_diff_design_system",
 ] as const;
 
+export const KIRO_SPEC_STEERING_TEXT =
+  `
+# --- BEGIN CHOMP SPEC HARNESS ---
+When authoring or executing Kiro specs under \`.kiro/specs/<slug>/\`, keep the Chomp codebase map synchronized with the spec lifecycle:
+1. **Discovery Before Design (\`requirements.md\` / \`design.md\`):** Before proposing new interfaces or packages, call \`chomp_get_nodes\` (\`search_terms\` / \`packageName\`), \`chomp_get_edges\`, and \`chomp_get_conventions\` (plus \`chomp_get_blast_radius\` on existing functions or routes you plan to modify) so \`design.md\` aligns with real package boundaries and port types.
+2. **Scaffold Visual Blueprint on \`plan/<slug>\` (\`design.md\`):** Once \`design.md\` defines the planned packages, exported functions/classes/routes, parameter/return types, and cross-package calls—and BEFORE writing implementation code—call \`chomp_plan_architecture\` with \`action: "scaffold"\` and \`slug: "<slug>"\`. This creates/switches to \`plan/<slug>\`, links \`.kiro/specs/<slug>/requirements.md\` via \`@spec\` and \`package.json#chomp.spec\`, writes \`tsc\`-valid \`@chomp-planned\` stubs with typed Ports and call wires, and seeds a Guided flow so the user can review the architecture visually on the map.
+3. **Structure \`tasks.md\` Around Plan -> Implementation:** Include \`chomp_plan_architecture({ action: "start", slug: "<slug>" })\` (branching \`feat/<slug>\` from \`plan/<slug>\`) at the start of implementation in \`tasks.md\`, and include \`chomp_plan_architecture({ action: "graduate" })\` + \`chomp_get_diff\` verification as tasks are completed.
+4. **Execute & Graduate on \`feat/<slug>\` (\`tasks.md\`):** When executing tasks from \`tasks.md\`, ensure you are on \`feat/<slug>\` via \`chomp_plan_architecture({ action: "start", slug: "<slug>" })\` so Chomp's Branch Picker can compare Plan (\`plan/<slug>\`) vs. Reality (\`feat/<slug>\`). Replace stub bodies with real implementations, call \`chomp_plan_architecture({ action: "graduate" })\` (\`@spec\` links remain intact), and call \`chomp_get_diff\` once at the end to confirm \`gateStatus: "PASS"\`.
+# --- END CHOMP SPEC HARNESS ---
+`.trim() + "\n";
+
 export const KIRO_STEALTH_EXCLUDE_ENTRIES = [
   ".kiro/settings/mcp.json",
   ".kiro/steering/chomp-architecture.md",
+  ".kiro/steering/chomp-specs.md",
   ".kiro/hooks/chomp-sync.kiro.hook",
   ".kiro/powers/chomp/",
 ] as const;
@@ -355,8 +368,57 @@ export function upsertMcpServerConfig(
     if (!rootObj.mcpServers || typeof rootObj.mcpServers !== "object") {
       rootObj.mcpServers = {};
     }
-    // Preserve existing custom chomp-server config if already present
+    // Preserve existing custom chomp-server command/args if already present,
+    // while upgrading unpinned legacy `["mcp"]` args to pin `repoRoot` and keeping Kiro's autoApprove synchronized.
     if (rootObj.mcpServers["chomp-server"]) {
+      if (
+        typeof rootObj.mcpServers["chomp-server"] === "object" &&
+        rootObj.mcpServers["chomp-server"] !== null
+      ) {
+        const existingServer = rootObj.mcpServers["chomp-server"] as Record<
+          string,
+          unknown
+        >;
+        let updatedExisting = false;
+        if (
+          Array.isArray(existingServer.args) &&
+          existingServer.args.length > 0 &&
+          existingServer.args[existingServer.args.length - 1] === "mcp"
+        ) {
+          existingServer.args = [...existingServer.args, repoRoot];
+          updatedExisting = true;
+        }
+        if (options?.kiro) {
+          const rawApprove = Array.isArray(existingServer.autoApprove)
+            ? existingServer.autoApprove
+            : null;
+          const prevApprove = rawApprove
+            ? rawApprove.filter(
+                (t): t is string =>
+                  typeof t === "string" && t !== "chomp_create_view",
+              )
+            : [];
+          const mergedApprove = [
+            ...new Set([...prevApprove, ...KIRO_AUTO_APPROVE_TOOLS]),
+          ];
+          const approveChanged =
+            !rawApprove ||
+            mergedApprove.length !== rawApprove.length ||
+            mergedApprove.some((t, i) => rawApprove[i] !== t);
+          if (approveChanged) {
+            existingServer.autoApprove = mergedApprove;
+            updatedExisting = true;
+          }
+        }
+        if (updatedExisting) {
+          writeFileSync(
+            mcpJsonPath,
+            JSON.stringify(rootObj, null, 2) + "\n",
+            "utf8",
+          );
+          return true;
+        }
+      }
       return false;
     }
 
@@ -382,6 +444,7 @@ export function installKiroIntegration(
 ): {
   mcpUpdated: boolean;
   steeringUpdated: boolean;
+  specSteeringUpdated: boolean;
   hookUpdated: boolean;
   powerUpdated: boolean;
 } {
@@ -402,6 +465,8 @@ export function installKiroIntegration(
   const existingSteering = existsSync(steeringPath)
     ? readFileSync(steeringPath, "utf8")
     : "";
+  const harnessBlockRe =
+    /# --- BEGIN CHOMP HARNESS ---[\s\S]*?# --- END CHOMP HARNESS ---\n?/;
   if (!existingSteering.includes("# --- BEGIN CHOMP HARNESS ---")) {
     if (existingSteering.trim().length > 0) {
       writeFileSync(
@@ -423,6 +488,61 @@ export function installKiroIntegration(
       writeFileSync(steeringPath, steeringDoc, "utf8");
     }
     steeringUpdated = true;
+  } else {
+    const upgradedSteering = existingSteering.replace(
+      harnessBlockRe,
+      HARNESS_TEXT,
+    );
+    if (upgradedSteering !== existingSteering) {
+      writeFileSync(steeringPath, upgradedSteering, "utf8");
+      steeringUpdated = true;
+    }
+  }
+
+  // 1b. .kiro/steering/chomp-specs.md with `inclusion: fileMatch` on `.kiro/specs/**`
+  const specSteeringPath = resolve(
+    repoRoot,
+    ".kiro",
+    "steering",
+    "chomp-specs.md",
+  );
+  let specSteeringUpdated = false;
+  const existingSpecSteering = existsSync(specSteeringPath)
+    ? readFileSync(specSteeringPath, "utf8")
+    : "";
+  const specHarnessBlockRe =
+    /# --- BEGIN CHOMP SPEC HARNESS ---[\s\S]*?# --- END CHOMP SPEC HARNESS ---\n?/;
+  if (!existingSpecSteering.includes("# --- BEGIN CHOMP SPEC HARNESS ---")) {
+    if (existingSpecSteering.trim().length > 0) {
+      writeFileSync(
+        specSteeringPath,
+        `${existingSpecSteering.trimEnd()}\n\n${KIRO_SPEC_STEERING_TEXT}`,
+        "utf8",
+      );
+    } else {
+      const specSteeringDoc =
+        [
+          "---",
+          "inclusion: fileMatch",
+          'fileMatchPattern: ".kiro/specs/**"',
+          "---",
+          "",
+          "# Chomp Spec-to-Map Blueprint Workflow",
+          "",
+          KIRO_SPEC_STEERING_TEXT.trimEnd(),
+        ].join("\n") + "\n";
+      writeFileSync(specSteeringPath, specSteeringDoc, "utf8");
+    }
+    specSteeringUpdated = true;
+  } else {
+    const upgradedSpecSteering = existingSpecSteering.replace(
+      specHarnessBlockRe,
+      KIRO_SPEC_STEERING_TEXT,
+    );
+    if (upgradedSpecSteering !== existingSpecSteering) {
+      writeFileSync(specSteeringPath, upgradedSpecSteering, "utf8");
+      specSteeringUpdated = true;
+    }
   }
 
   // 2. .kiro/hooks/chomp-sync.kiro.hook
@@ -461,21 +581,22 @@ export function installKiroIntegration(
       "---",
       'name: "chomp"',
       'displayName: "Chomp Codebase Map"',
-      'description: "The live map of your codebase — blast-radius impact, Spotlight views, design system checks, and architectural health tools for AI coding agents."',
+      'description: "The live map of your codebase — blast-radius impact, Guided flows, blueprint planning, design system checks, and architectural health tools for AI coding agents."',
       'keywords: ["architecture", "codebase-map", "blast-radius", "design-system", "mcp"]',
       "---",
       "",
       "# Chomp Codebase Map Power",
       "",
-      "Provides deterministic codebase map tools (`chomp-server`) for map-first navigation, pre-edit blast radius checks, Spotlight views, design system audits, and post-edit verification.",
+      "Provides deterministic codebase map tools (`chomp-server`) for map-first navigation, pre-edit blast radius checks, Guided flows, blueprint planning, design system audits, and post-edit verification.",
       "",
       "## Core Workflow",
       "",
       "1. **Map-First Navigation:** Batch lookups into a single `chomp_get_nodes` call (`search_terms: [...]` / `file_paths: [...]` / `packageName`) and trace flows with `chomp_get_edges` before reading files.",
-      "2. **Pre-Edit Impact:** Call `chomp_get_blast_radius` (`create_view: false` during coding tasks) before modifying functions, classes, or routes.",
-      "3. **Spotlight Views & Guided Flows:** Call `chomp_create_view` only when answering architectural questions, and `chomp_manage_stories` when curating or updating Guided Flow playlists (`.chomp/stories.json`, git-ignored by default).",
+      "2. **Pre-Edit Impact:** Call `chomp_get_blast_radius` before modifying functions, classes, or routes.",
+      "3. **Guided Flows & Spec-Driven Blueprint Planning:** Call `chomp_manage_stories` when creating or updating Guided flows (`.chomp/stories.json`, git-ignored by default), and `chomp_plan_architecture` (`scaffold` on `plan/<slug>`, `start` on `feat/<slug>`, `status`, `graduate`) when planning greenfield packages or `@chomp-planned` TypeScript stubs linked to specs (e.g. `.kiro/specs/<slug>/requirements.md`).",
       "4. **Health, Boundaries & Design System:** Call `chomp_audit_design_system` upfront for frontend work, and `chomp_get_conventions` / `chomp_local_shims` when aligning dynamic patterns.",
-      "5. **Unified Post-Edit Gate:** Call `chomp_get_diff` ONCE after edits. If `gateStatus` is `'PASS'`, stop immediately—only call `chomp_check_boundaries`, `chomp_find_redundancies`, or `chomp_diff_design_system` (`only_new: true`) when `chomp_get_diff` reports `'WARN'`.",
+      "5. **Unified Post-Edit Gate:** Call `chomp_get_diff` ONCE after edits. If `gateStatus` is `'PASS'`, stop immediately—only call `chomp_check_boundaries`, `chomp_find_redundancies`, or `chomp_diff_design_system` (`only_new: true`) when `chomp_get_diff` reports `'WARN'` (ignore non-blocking `advisories`).",
+      "6. **Never Game Gates (Auditable Waivers):** Never remove ARIA `role` attributes, replace semantic HTML (`<dl>`, `<button>`) with generic `<div>`s, or rename duplicate helpers just to silence a gate. For intentional edge cases, add an auditable `// @chomp-allow <rule>: <reason>` comment (or `chomp.config.json#allow` entry).",
     ].join("\n") + "\n";
   writeFileSync(powerMdPath, powerMd, "utf8");
   writeFileSync(
@@ -503,6 +624,7 @@ export function installKiroIntegration(
   return {
     mcpUpdated,
     steeringUpdated,
+    specSteeringUpdated,
     hookUpdated,
     powerUpdated,
   };
@@ -794,7 +916,7 @@ export async function runInitWizard(
               stealth: isStealth,
             });
             console.log(
-              `  ${ansi.green("✓")} Configured ${ansi.bold("Kiro")} (${ansi.cyan(".kiro/settings/mcp.json")}, ${ansi.cyan(".kiro/steering/chomp-architecture.md")}, ${ansi.cyan(".kiro/hooks/chomp-sync.kiro.hook")}, ${ansi.cyan(".kiro/powers/chomp/")})${isStealth ? ansi.dim(" [hidden in .git/info/exclude]") : ""}`,
+              `  ${ansi.green("✓")} Configured ${ansi.bold("Kiro")} (${ansi.cyan(".kiro/settings/mcp.json")}, ${ansi.cyan(".kiro/steering/chomp-architecture.md")}, ${ansi.cyan(".kiro/steering/chomp-specs.md")}, ${ansi.cyan(".kiro/hooks/chomp-sync.kiro.hook")}, ${ansi.cyan(".kiro/powers/chomp/")})${isStealth ? ansi.dim(" [hidden in .git/info/exclude]") : ""}`,
             );
             if (!kiroRes.mcpUpdated) {
               console.log(

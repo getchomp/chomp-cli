@@ -192,8 +192,23 @@ function scoreAtomMatcher(m: AtomMatcher): number {
 const SVG_PRIMITIVE_TAGS = new Set([
   "svg", "path", "circle", "rect", "line", "polyline", "polygon",
   "g", "defs", "clipPath", "linearGradient", "radialGradient", "stop",
-  "mask", "pattern", "use", "symbol", "ellipse",
+  "mask", "pattern", "use", "symbol", "ellipse", "text", "tspan",
+  "foreignObject", "marker", "filter", "feGaussianBlur", "feOffset",
+  "feBlend", "feColorMatrix", "feMerge", "feMergeNode",
 ]);
+
+function isInsideSvgSubtree(node: ts.Node, sf: ts.SourceFile): boolean {
+  let cur: ts.Node | undefined = node.parent;
+  while (cur) {
+    if (ts.isJsxElement(cur)) {
+      const ancestorTag = cur.openingElement.tagName.getText(sf);
+      if (ancestorTag === "foreignObject") return false;
+      if (ancestorTag === "svg") return true;
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
 
 const STATE_HOOK_NAMES = new Set([
   "useState", "useReducer", "useContext", "useSyncExternalStore", "useStore", "useSignal",
@@ -2190,14 +2205,13 @@ export function scanTsxOrTsFile(
           literalProps,
           ...(classNameOverride ? { classNameOverride } : {}),
         });
-      } else {
-        if (!SVG_PRIMITIVE_TAGS.has(tagName)) {
-          activeBucket.jsxDomElementCount++;
-          activeBucket.domTags.add(tagName);
-        }
+      } else if (!SVG_PRIMITIVE_TAGS.has(tagName) && !isInsideSvgSubtree(node, sf)) {
+        activeBucket.jsxDomElementCount++;
+        activeBucket.domTags.add(tagName);
         const getAttr = (n: string) => getJsxAttributeString(node.attributes, n);
         let bestAtomDef: AtomDefinition | undefined;
         let bestAtomScore = 0;
+        let bestMatcherHasLiteralTag = false;
         for (const def of atomDefinitions) {
           for (const m of def.matchers) {
             if (!atomMatcherHits(m, tagName, roleAttr, classAttr, getAttr)) continue;
@@ -2205,13 +2219,23 @@ export function scanTsxOrTsFile(
             if (specificity > bestAtomScore) {
               bestAtomScore = specificity;
               bestAtomDef = def;
+              bestMatcherHasLiteralTag = m.tag !== undefined && m.tag === tagName;
+            } else if (specificity === bestAtomScore && bestAtomDef === def && m.tag === tagName) {
+              bestMatcherHasLiteralTag = true;
             }
           }
         }
         if (bestAtomDef) {
+          const literalTagMatched =
+            bestMatcherHasLiteralTag ||
+            bestAtomDef.matchers.some(
+              (m) => m.tag === tagName && atomMatcherHits(m, tagName, roleAttr, classAttr, getAttr)
+            );
           const firstClass = classAttr.split(/\s+/).find(Boolean);
           activeBucket.rawDomPrimitives.push({
             tagOrRole: `<${tagName}${roleAttr ? ` role="${roleAttr}"` : ""}${firstClass ? ` className="${firstClass}"` : ""}>`,
+            tagName,
+            matchedByRoleOnly: !literalTagMatched,
             atomicTarget: bestAtomDef.name,
             filePath,
             lineNumber,

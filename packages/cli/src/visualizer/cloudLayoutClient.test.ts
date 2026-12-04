@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import express from "express";
-import type { RepresentationGraph } from "@getchomp/core";
+import { analyzeTarget, type RepresentationGraph } from "@getchomp/core";
 import { createSQLiteStorage } from "@getchomp/db";
 import {
   anonymizeGraphForCloudLayout,
@@ -634,4 +634,60 @@ test("GET /api/layout deduplicates concurrent cold startup requests into a singl
     await new Promise<void>((r) => upstreamServer.close(() => r()));
     rmSync(tempDir, { recursive: true, force: true });
   }
+});
+
+test("anonymizeGraphForCloudLayout scrubs planSummary and workspaceDependencies over the wire and restores planned layout state locally", () => {
+  const fixtureDir = resolve(
+    import.meta.dirname,
+    "../../../../fixtures/test-repos/planned-architecture",
+  );
+  const graph = analyzeTarget(fixtureDir);
+  const { request, hydrationMap } = anonymizeGraphForCloudLayout(graph);
+  const wirePayload = JSON.stringify(request);
+
+  // Secret/business planSummary strings and real package names must NEVER cross the wire
+  assert.equal(wirePayload.includes("Future telemetry persistence adapter"), false);
+  assert.equal(
+    wirePayload.includes("Computes deterministic execution plan for a user goal"),
+    false,
+  );
+  assert.equal(wirePayload.includes("planSummary"), false);
+  assert.equal(wirePayload.includes("@planned/engine"), false);
+  assert.equal(wirePayload.includes("@planned/empty-pkg"), false);
+
+  const workerResponse = executeStatelessLayout(request);
+  const hydrated = rehydrateCloudLayout(
+    workerResponse,
+    hydrationMap,
+    graph,
+    "planned-architecture",
+  );
+
+  // Empty scaffold package & planned summaries are restored locally
+  assert.equal(hydrated.packageBounds?.["empty-pkg"]?.isEmptyScaffold, true);
+  assert.equal(hydrated.packageBounds?.["empty-pkg"]?.isPlanned, true);
+  assert.equal(
+    hydrated.packageBounds?.["empty-pkg"]?.planSummary,
+    "Future telemetry persistence adapter",
+  );
+  assert.equal(
+    hydrated.packageBounds?.["empty-pkg"]?.displayName,
+    "@planned/empty-pkg",
+  );
+
+  const computeNode = hydrated.nodes.find(
+    (n) => n.packageLabel === "engine" && n.rawLabel === "computeExecutionPlan",
+  );
+  assert.ok(computeNode, "Expected hydrated computeExecutionPlan station node");
+  assert.equal(computeNode.isPlanned, true);
+  assert.equal(
+    computeNode.planSummary,
+    "Computes deterministic execution plan for a user goal",
+  );
+
+  const plannedMacro = hydrated.macroEdges?.find(
+    (me) => me.sourcePkg === "engine" && me.targetPkg === "empty-pkg",
+  );
+  assert.ok(plannedMacro, "Expected hydrated planned macroEdge engine -> empty-pkg");
+  assert.equal(plannedMacro.isPlanned, true);
 });

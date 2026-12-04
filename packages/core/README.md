@@ -10,5 +10,5 @@ Deterministic, single-pass TypeScript & JavaScript AST substrate for [Chomp](htt
 ## Links
 
 - **Docs:** [getchomp.dev/docs](https://getchomp.dev/docs)
-- **Interactive Live Map:** [app.getchomp.dev/?demo=chomp-cli&flow=layer-0-ast-extraction](https://app.getchomp.dev/?demo=chomp-cli&flow=layer-0-ast-extraction)
+- **Interactive Live Map:** [app.getchomp.dev/?demo=chomp-cli](https://app.getchomp.dev/?demo=chomp-cli)
 - **Source:** [github.com/getchomp/chomp-cli](https://github.com/getchomp/chomp-cli)

@@ -13,6 +13,8 @@ import { DRIZZLE_CONVENTIONS } from './drizzle.js';
 import { PAYLOAD_CONVENTIONS } from './payload.js';
 import { ASTRO_CONVENTIONS } from './astro.js';
 import { SVELTEKIT_CONVENTIONS } from './sveltekit.js';
+import { SUPABASE_CONVENTIONS } from './supabase.js';
+import { EXPO_CONVENTIONS } from './expo.js';
 import { CORE_CONVENTIONS } from './core.js';
 
 export * from './types.js';
@@ -149,6 +151,8 @@ export {
   sveltekitLayoutPath,
   deriveSvelteComponentName,
 } from './sveltekit.js';
+export { SUPABASE_CONVENTIONS, supabaseEdgeFunctionName } from './supabase.js';
+export { EXPO_CONVENTIONS, EXPO_API_METHODS, expoRoutePath, expoLayoutPath } from './expo.js';
 export {
   ROUTE_HTTP_METHODS,
   ROUTE_HANDLER_CONTRACT_PATTERN_ID,
@@ -197,10 +201,11 @@ export {
   inferCacheOrDbDialectFromBinding,
   ORM_MODEL_QUERY_PATTERN_ID,
   isOrmModelOrConnectionTypeName,
-  extractAstroRouteContracts,
-  extractSvelteKitContracts,
+  extractFrameworkRouteContracts,
   isSvelteKitRouteComponentFile,
   isSvelteRuneCall,
+  extractSupabaseOpenConnectors,
+  resolveStitchedHttpProtocolEdge,
   deriveSvgComponentContractName,
   resolveSvgComponentImportTarget,
   collectReferencedSvgComponentNodes,
@@ -216,5 +221,7 @@ export const CONVENTION_SETS: readonly ConventionSet[] = [
   PAYLOAD_CONVENTIONS,
   ASTRO_CONVENTIONS,
   SVELTEKIT_CONVENTIONS,
+  SUPABASE_CONVENTIONS,
+  EXPO_CONVENTIONS,
   CORE_CONVENTIONS,
 ];

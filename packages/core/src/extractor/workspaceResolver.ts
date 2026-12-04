@@ -6,6 +6,13 @@ export interface WorkspaceRegistry {
   [packageName: string]: string; // "@payloadcms/config" -> "/absolute/path/packages/config"
 }
 
+export interface WorkspacePackageManifestMeta {
+  planned?: boolean;
+  planSummary?: string;
+  planSpecPath?: string;
+  workspaceDependencies?: string[];
+}
+
 export interface ResolvedFileBoundary {
   label: string;
   evidencePath: string;
@@ -116,10 +123,84 @@ function extractExplicitWorkspaceGlobs(dir: string): string[] {
   return [];
 }
 
+const SKIPPED_NESTED_SUBPACKAGE_DIRS = new Set([
+  'node_modules',
+  'dist',
+  'build',
+  'out',
+  'coverage',
+  'fixtures',
+  'test',
+  'tests',
+  '__tests__',
+  'examples',
+  'example',
+  'templates',
+  'template',
+  'docs',
+  'scripts',
+]);
+
+function hasDenoManifest(dir: string): boolean {
+  return (
+    fs.existsSync(path.join(dir, 'deno.json')) || fs.existsSync(path.join(dir, 'deno.jsonc'))
+  );
+}
+
+function readDenoManifestName(dir: string): string | null {
+  for (const fileName of ['deno.json', 'deno.jsonc']) {
+    const candidate = path.join(dir, fileName);
+    if (!fs.existsSync(candidate)) continue;
+    try {
+      const raw = fs.readFileSync(candidate, 'utf8');
+      const stripped = raw
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/^\s*\/\/.*$/gm, '');
+      const parsed = JSON.parse(stripped) as Record<string, unknown>;
+      if (typeof parsed.name === 'string' && parsed.name.trim()) {
+        return parsed.name.trim();
+      }
+    } catch {
+      // Ignore JSON/JSONC parse errors and fall back to directory basename
+    }
+  }
+  return null;
+}
+
+/**
+ * Returns true when `<repoRoot>/supabase/functions` hosts a Supabase / Deno Edge Functions runtime
+ * (either `supabase/config.toml` exists alongside `supabase/functions/`, or at least one
+ * `<fn>/index.{ts,tsx,js,mjs}` entrypoint exists under `supabase/functions/`).
+ */
+export function hasSupabaseFunctionsRuntime(repoRoot: string): boolean {
+  const functionsDir = path.join(repoRoot, 'supabase', 'functions');
+  if (!fs.existsSync(functionsDir)) return false;
+  try {
+    if (!fs.statSync(functionsDir).isDirectory()) return false;
+    if (fs.existsSync(path.join(repoRoot, 'supabase', 'config.toml'))) {
+      return true;
+    }
+    const entries = fs.readdirSync(functionsDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name.startsWith('.') || entry.name.startsWith('_')) continue;
+      for (const ext of ['ts', 'tsx', 'js', 'mjs']) {
+        if (fs.existsSync(path.join(functionsDir, entry.name, `index.${ext}`))) {
+          return true;
+        }
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 /**
  * Discovers implicit multi-shape workspace container globs (`packages/*`, `apps/*`, `services/*`,
- * `workers/*`, `libs/*`, `modules/*`, `plugins/*`) and direct sub-package directories (`client`,
- * `server`, `web`, `api`, `frontend`, `backend`, `admin`, `mobile`, `worker`, `shared`, `common`).
+ * `workers/*`, `libs/*`, `modules/*`, `plugins/*`), direct and depth-2 sub-package directories
+ * (`client`, `server`, `web`, `api`, `frontend/<App>`, `backend/<App>`, `mobile/<App>`), and
+ * Deno / Supabase Edge Function runtimes (`supabase/functions`, `deno.json` / `deno.jsonc`).
  */
 function discoverMultiShapeSubPackageGlobs(repoRoot: string): string[] {
   const globs: string[] = [];
@@ -138,32 +219,46 @@ function discoverMultiShapeSubPackageGlobs(repoRoot: string): string[] {
   }
 
   for (const subDir of DIRECT_SUBPACKAGE_DIRS) {
-    const pkgJsonCandidate = path.join(repoRoot, subDir, 'package.json');
-    if (fs.existsSync(pkgJsonCandidate)) {
+    const absSubDir = path.join(repoRoot, subDir);
+    if (!fs.existsSync(absSubDir)) continue;
+    const pkgJsonCandidate = path.join(absSubDir, 'package.json');
+    if (fs.existsSync(pkgJsonCandidate) || hasDenoManifest(absSubDir)) {
       globs.push(subDir);
+      continue;
+    }
+
+    // Depth-2 nested sub-package discovery (e.g. `frontend/VivaPRApp/package.json`) when `<subDir>`
+    // itself is a grouping folder without its own `package.json` / `deno.json`.
+    try {
+      if (!fs.statSync(absSubDir).isDirectory()) continue;
+      const nestedEntries = fs.readdirSync(absSubDir, { withFileTypes: true });
+      for (const nested of nestedEntries) {
+        if (!nested.isDirectory() || nested.name.startsWith('.')) continue;
+        if (SKIPPED_NESTED_SUBPACKAGE_DIRS.has(nested.name)) continue;
+        const nestedAbs = path.join(absSubDir, nested.name);
+        if (
+          fs.existsSync(path.join(nestedAbs, 'package.json')) ||
+          hasDenoManifest(nestedAbs)
+        ) {
+          globs.push(`${subDir}/${nested.name}`);
+        }
+      }
+    } catch {
+      // Ignore stat/readdir errors
     }
   }
 
-  // Also scan direct child directories of repoRoot that contain their own package.json
-  // (e.g. `cli/package.json` alongside `www/package.json`, or `back-end/` alongside `front-end/`).
+  if (hasSupabaseFunctionsRuntime(repoRoot)) {
+    globs.push('supabase/functions');
+  }
+
+  // Also scan direct child directories of repoRoot that contain their own package.json or deno.json(c)
+  // (e.g. `cli/package.json` alongside `www/package.json`, or `edge/deno.json`).
   const IGNORED_CHILD_PACKAGE_DIRS = new Set([
     ...WORKSPACE_CONTAINER_DIRS,
     ...DIRECT_SUBPACKAGE_DIRS,
-    'node_modules',
-    'dist',
-    'build',
-    'out',
-    'coverage',
-    'fixtures',
-    'test',
-    'tests',
-    '__tests__',
-    'examples',
-    'example',
-    'templates',
-    'template',
-    'docs',
-    'scripts',
+    ...SKIPPED_NESTED_SUBPACKAGE_DIRS,
+    'supabase',
   ]);
   try {
     const entries = fs.readdirSync(repoRoot, { withFileTypes: true });
@@ -171,8 +266,11 @@ function discoverMultiShapeSubPackageGlobs(repoRoot: string): string[] {
       if (!entry.isDirectory()) continue;
       if (entry.name.startsWith('.')) continue;
       if (IGNORED_CHILD_PACKAGE_DIRS.has(entry.name)) continue;
-      const childPkgJson = path.join(repoRoot, entry.name, 'package.json');
-      if (fs.existsSync(childPkgJson)) {
+      const childAbs = path.join(repoRoot, entry.name);
+      if (
+        fs.existsSync(path.join(childAbs, 'package.json')) ||
+        hasDenoManifest(childAbs)
+      ) {
         globs.push(entry.name);
       }
     }
@@ -380,7 +478,36 @@ export function buildWorkspaceRegistry(repoRoot: string): WorkspaceRegistry {
             registry[fallbackName] = dir;
           }
         }
+      } else if (
+        path.relative(absRepoRoot, dir).replace(/\\/g, '/') === 'supabase/functions' &&
+        hasSupabaseFunctionsRuntime(absRepoRoot)
+      ) {
+        if (!registry['supabase-functions']) {
+          registry['supabase-functions'] = dir;
+        }
+      } else if (hasDenoManifest(dir)) {
+        const denoName = readDenoManifestName(dir) ?? path.basename(dir);
+        if (denoName) {
+          if (registry[denoName] && registry[denoName] !== dir) {
+            const relDir = path.relative(absRepoRoot, dir).replace(/\\/g, '/');
+            registry[`${denoName}/${relDir}`] = dir;
+          } else {
+            registry[denoName] = dir;
+          }
+        }
       }
+    }
+  }
+
+  // Supplement explicit Node workspace manifests (e.g. `pnpm-workspace.yaml` with `apps/*`) when
+  // the repository also co-locates a Deno Supabase Edge Functions runtime at `supabase/functions/`.
+  if (hasSupabaseFunctionsRuntime(absRepoRoot)) {
+    const supabaseFunctionsDir = path.join(absRepoRoot, 'supabase', 'functions');
+    const alreadyCovered = Object.values(registry).some(
+      (registeredDir) => path.resolve(registeredDir) === supabaseFunctionsDir
+    );
+    if (!alreadyCovered && !registry['supabase-functions']) {
+      registry['supabase-functions'] = supabaseFunctionsDir;
     }
   }
 
@@ -746,6 +873,77 @@ export function resolveBoundaryForFile(
     evidencePath: '.',
     isWorkspaceMatch: false,
     isSubBoundary: false,
+  };
+}
+
+/**
+ * Reads lightweight planning and workspace-dependency metadata from `<pkgDir>/package.json`:
+ * - `planned: true` when `"chomp": { "planned": true }` is present
+ * - `planSummary` from `"chomp": { "summary": "..." }`
+ * - `workspaceDependencies` listing sibling workspace package labels referenced in
+ *   `dependencies`, `devDependencies`, or `peerDependencies` (where version starts with
+ *   `workspace:` or matches a key in `workspaceRegistry`).
+ */
+export function readWorkspacePackageManifestMeta(
+  pkgDir: string,
+  workspaceRegistry: WorkspaceRegistry,
+  ownLabel?: string
+): WorkspacePackageManifestMeta {
+  const pkgJsonPath = path.join(path.resolve(pkgDir), 'package.json');
+  if (!fs.existsSync(pkgJsonPath)) return {};
+
+  let pkg: Record<string, unknown>;
+  try {
+    const raw = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
+    if (!raw || typeof raw !== 'object') return {};
+    pkg = raw as Record<string, unknown>;
+  } catch {
+    return {};
+  }
+
+  let planned: boolean | undefined;
+  let planSummary: string | undefined;
+  let planSpecPath: string | undefined;
+  if (pkg.chomp && typeof pkg.chomp === 'object' && !Array.isArray(pkg.chomp)) {
+    const chompMeta = pkg.chomp as Record<string, unknown>;
+    if (chompMeta.planned === true) {
+      planned = true;
+    }
+    if (typeof chompMeta.summary === 'string' && chompMeta.summary.trim()) {
+      planSummary = chompMeta.summary.trim();
+    }
+    if (typeof chompMeta.spec === 'string' && chompMeta.spec.trim()) {
+      planSpecPath = chompMeta.spec.trim();
+    }
+  }
+
+  const wsDeps = new Set<string>();
+  const selfName = typeof pkg.name === 'string' ? pkg.name.trim() : '';
+  const depFields = ['dependencies', 'devDependencies', 'peerDependencies'] as const;
+  for (const field of depFields) {
+    const deps = pkg[field];
+    if (!deps || typeof deps !== 'object' || Array.isArray(deps)) continue;
+    for (const [depName, depVersion] of Object.entries(deps as Record<string, unknown>)) {
+      const cleanDep = depName.trim();
+      if (!cleanDep || cleanDep === selfName || cleanDep === ownLabel) continue;
+      const verStr = typeof depVersion === 'string' ? depVersion.trim() : '';
+      const isWorkspaceProtocol = verStr.startsWith('workspace:');
+      const isRegisteredSibling = Object.prototype.hasOwnProperty.call(
+        workspaceRegistry,
+        cleanDep
+      );
+      if (isWorkspaceProtocol || isRegisteredSibling) {
+        wsDeps.add(cleanDep);
+      }
+    }
+  }
+
+  const sortedWsDeps = Array.from(wsDeps).sort((a, b) => a.localeCompare(b));
+  return {
+    ...(planned ? { planned: true } : {}),
+    ...(planSummary ? { planSummary } : {}),
+    ...(planSpecPath ? { planSpecPath } : {}),
+    ...(sortedWsDeps.length > 0 ? { workspaceDependencies: sortedWsDeps } : {}),
   };
 }
 

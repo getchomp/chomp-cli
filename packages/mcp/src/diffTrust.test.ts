@@ -7,13 +7,19 @@ import { join, resolve } from "node:path";
 import { CORE_EXTRACTOR_VERSION, analyzeTarget } from "@getchomp/core";
 import { createSQLiteStorage } from "@getchomp/db";
 import {
+  auditDesignSystem,
   computeArchitecturalDiffGate,
   computeGitRefDeltaWithShims,
   computeGraphDeltaWithShims,
+  diffDesignSystem,
+  formatCompactConventionsReference,
   formatCompactMcpDiff,
   formatCompactMcpEdges,
   formatCompactMcpNodes,
+  getConventionsReference,
   invalidateMcpGraphCache,
+  parseInlineWaiversFromText,
+  resolveActiveMcpRepo,
   resolveLiveAndBaseGraphsForMcp,
 } from "./index.js";
 import { formatCompactDesignSystemAudit } from "./designSystemPlugin.js";
@@ -1069,5 +1075,359 @@ describe("computeGraphDeltaWithShims trust & staleness ([PAT-MCP-02], [PAT-DB-03
     const cleanGate = computeArchitecturalDiffGate(baseGraph, cleanTargetGraph);
     assert.equal(cleanGate.summary.newBoundaryViolationCount, 0);
     assert.equal(cleanGate.gateStatus, "PASS");
+  });
+
+  it("pins resolveActiveMcpRepo strictly to explicit launch repoPath and workspace CWD without cross-session hijack (Bug 4)", () => {
+    const repoA = join(SCRATCH, "session-repo-a");
+    const repoB = join(SCRATCH, "session-repo-b");
+    mkdirSync(join(repoA, ".chomp"), { recursive: true });
+    mkdirSync(join(repoB, ".chomp"), { recursive: true });
+
+    const resolvedA = resolveActiveMcpRepo(repoA, { pinned: true });
+    const resolvedB = resolveActiveMcpRepo(repoB, { pinned: true });
+    const resolvedImplicitWorkspace = resolveActiveMcpRepo(repoA);
+
+    assert.equal(resolvedA.repoPath, resolve(repoA));
+    assert.equal(resolvedB.repoPath, resolve(repoB));
+    assert.equal(resolvedImplicitWorkspace.repoPath, resolve(repoA));
+    assert.notEqual(resolvedA.repoPath, resolvedB.repoPath);
+  });
+
+  it("caps default chomp_get_diff and chomp_get_conventions payloads under 15,000 chars with gateStatus first (Bug 5)", () => {
+    const hugeNodes: Record<string, any> = {};
+    const hugeEdges: Record<string, any> = {};
+    for (let i = 0; i < 120; i++) {
+      const nid = `fn_${i}`;
+      hugeNodes[nid] = {
+        status: "ADDED",
+        target: {
+          id: nid,
+          name: `Exported Function: processSpecimenPipelineStage_${i}`,
+          type: "CONTRACT",
+          entityType: "EXPORTED_FUNCTION",
+          metadata: {
+            inputTypes: ["SpecimenInputPayload", "StageOptionsConfig"],
+            outputType: "Promise<StageResultEnvelope>",
+          },
+          evidence: {
+            filePath: `packages/pipeline/src/stages/stage_${i}.ts`,
+            lineNumber: 24,
+          },
+        },
+      };
+      hugeEdges[`edge_${i}`] = {
+        status: "ADDED",
+        target: {
+          id: `edge_${i}`,
+          entityType: "CALL",
+          name: `Call: processSpecimenPipelineStage_${i}()`,
+          sourceId: "fn_0",
+          targetId: nid,
+          evidence: {
+            filePath: `packages/pipeline/src/orchestrator_${i}.ts`,
+            lineNumber: 42,
+          },
+        },
+      };
+    }
+
+    const hugeDelta: any = {
+      baseStatus: "FRESH",
+      baseRef: "main",
+      targetRef: "WORKING_TREE",
+      baseCommitSha: "111111111111",
+      headCommitSha: "222222222222",
+      gateStatus: "WARN",
+      architecturalGate: {
+        gateStatus: "WARN",
+        summary: {
+          newPassThroughWrapperCount: 0,
+          newDuplicateFlowCount: 15,
+          newDuplicateSymbolCount: 12,
+          newBoundaryViolationCount: 1,
+          newCycleCount: 0,
+        },
+        newPassThroughWrappers: [],
+        newDuplicateFlows: [],
+        newDuplicateSymbols: Array.from({ length: 12 }, (_, i) => ({
+          symbolName: `helper_${i}`,
+          instanceCount: 20,
+          crossPackage: true,
+          instances: Array.from({ length: 20 }, (__, j) => ({
+            id: `dup_${i}_${j}`,
+            label: `helper_${i}`,
+            packageName: `pkg_${j}`,
+            filePath: `packages/pkg_${j}/src/helper.ts`,
+          })),
+          consolidationGuidance: "Consolidate into shared package.",
+        })),
+        newBoundaryViolations: [
+          {
+            ruleId: "BOUNDARY-UPWARD-LAYER-CALL",
+            severity: "VIOLATION",
+            sourcePackage: "ui",
+            targetPackage: "api",
+            description: "ui imports api",
+            evidence: [],
+          },
+        ],
+        newCycles: { packageCycles: [], contractCycles: [] },
+      },
+      nodes: hugeNodes,
+      edges: hugeEdges,
+    };
+
+    const compactDiff = formatCompactMcpDiff(hugeDelta);
+    const compactDiffJson = JSON.stringify(compactDiff, null, 2);
+    assert.ok(
+      compactDiffJson.length < 15_000,
+      `Expected compact diff < 15,000 chars, got ${compactDiffJson.length}`,
+    );
+    const topKeys = Object.keys(compactDiff);
+    assert.equal(topKeys[0], "gateStatus", "gateStatus must be the very first key");
+    assert.equal(topKeys[1], "architecturalGate", "architecturalGate must immediately follow gateStatus");
+    assert.ok("omittedNoise" in compactDiff.summary);
+    assert.ok(compactDiff.summary.omittedNoise.truncatedNodes > 0);
+    assert.ok(compactDiff.summary.omittedNoise.truncatedEdges > 0);
+
+    // Conventions payload on full-stack monorepo stays < 15,000 chars by default
+    const rawConv = getConventionsReference({
+      repoPath: REPO_ROOT,
+      includeSchema: false,
+    });
+    const compactConv = formatCompactConventionsReference(rawConv, {
+      hasExplicitFilter: false,
+      includeSchema: false,
+    });
+    const compactConvJson = JSON.stringify(compactConv, null, 2);
+    assert.ok(
+      compactConvJson.length < 15_000,
+      `Expected compact chomp_get_conventions < 15,000 chars, got ${compactConvJson.length}`,
+    );
+    const verboseConv = formatCompactConventionsReference(rawConv, { verbose: true });
+    assert.ok(JSON.stringify(verboseConv, null, 2).length > compactConvJson.length);
+  });
+
+  it("enforces categorical gate precision: excludes SVG/<g role='button'>, semantic <dl>, role='status', test-support/, multi-statement fileToSpecimen, and honors auditable @chomp-allow waivers (Bug 7)", async () => {
+    // Reason-less waivers are rejected so agents cannot silently suppress checks without explanation
+    assert.equal(parseInlineWaiversFromText("// @chomp-allow raw-primitive:   ").length, 0);
+    assert.equal(
+      parseInlineWaiversFromText("// @chomp-allow raw-primitive: Native canvas focus handle").length,
+      1,
+    );
+
+    const repoDir = join(SCRATCH, "kiroween-gate-precision");
+    const uiSrc = join(repoDir, "packages/ui/src");
+    const webSrc = join(repoDir, "apps/web/src");
+    mkdirSync(join(uiSrc, "test-support"), { recursive: true });
+    mkdirSync(join(webSrc, "test-support"), { recursive: true });
+
+    writeFileSync(
+      join(repoDir, "package.json"),
+      JSON.stringify({ name: "rv-mono", private: true, workspaces: ["packages/*", "apps/*"] }, null, 2),
+      "utf8",
+    );
+    writeFileSync(
+      join(repoDir, "chomp.config.json"),
+      JSON.stringify(
+        {
+          allow: [
+            {
+              rule: "duplicate-symbol",
+              symbol: "createThemeFixture",
+              reason: "Intentional per-app fixture factory",
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    writeFileSync(
+      join(repoDir, "packages/ui/package.json"),
+      JSON.stringify({ name: "@rv/ui", version: "0.1.0", dependencies: { react: "^19.0.0" } }, null, 2),
+      "utf8",
+    );
+    writeFileSync(
+      join(repoDir, "apps/web/package.json"),
+      JSON.stringify(
+        {
+          name: "@rv/web",
+          version: "0.1.0",
+          dependencies: { react: "^19.0.0", "@rv/ui": "workspace:*" },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    writeFileSync(
+      join(uiSrc, "tokens.css"),
+      ":root { --bg-canvas: #0d1017; --fg-primary: #f3f5f8; }\n.rv-panel { background: var(--bg-canvas); color: var(--fg-primary); }\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(uiSrc, "Button.tsx"),
+      [
+        'import * as React from "react";',
+        "export function Button(props: React.ButtonHTMLAttributes<HTMLButtonElement>) {",
+        '  return <button className="rv-panel" {...props} />;',
+        "}",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      join(uiSrc, "palette.ts"),
+      "export function extractPaletteFromPixels(bytes: Uint8Array): string[] { return bytes.length ? ['#ffffff'] : []; }\n",
+      "utf8",
+    );
+
+    // Pin initial base graph & design-system baseline
+    const baseGraph = analyzeTarget(repoDir, CORE_EXTRACTOR_VERSION);
+    const baselinePath = join(repoDir, ".chomp/plugins/design-system/baseline.json");
+    const initAudit = await auditDesignSystem({
+      repoPath: repoDir,
+      graph: baseGraph,
+      persistOverlays: false,
+      setBaseline: true,
+      baselinePath,
+    });
+    assert.equal(initAudit.baseline.written, true);
+
+    // Now add all the Kiroween false-positive triggers + auditable @chomp-allow waivers:
+    // 1. SVG `<g role="button">` + `<circle>` + `<dl>` (no DescriptionList atom) + `<div role="status">` + `<div role="button">`
+    //    + a waived `<button>` (`@chomp-allow raw-primitive: ...`)
+    writeFileSync(
+      join(webSrc, "ColorWheel.tsx"),
+      [
+        'import * as React from "react";',
+        "export function ColorWheel({ hex, onSelect }: { hex: string; onSelect: (h: string) => void }) {",
+        "  return (",
+        '    <div className="rv-panel">',
+        "      <svg viewBox=\"0 0 100 100\">",
+        '        <g role="button" tabIndex={0} onClick={() => onSelect(hex)}>',
+        "          <circle cx={50} cy={50} r={40} />",
+        "        </g>",
+        "      </svg>",
+        '      <div role="button" tabIndex={0} onClick={() => onSelect(hex)}>{hex}</div>',
+        '      <div role="status">{hex}</div>',
+        "      <dl><dt>HEX</dt><dd>{hex}</dd></dl>",
+        "      <dl><dt>RGB</dt><dd>255,255,255</dd></dl>",
+        "      <dl><dt>HSL</dt><dd>0,0%,100%</dd></dl>",
+        "      {/* @chomp-allow raw-primitive: Native fullscreen trigger requires raw button ref */}",
+        "      <button type=\"button\" onClick={() => onSelect(hex)}>Fullscreen</button>",
+        "    </div>",
+        "  );",
+        "}",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    // 2. Duplicate `renderWithTokens` in `test-support/` across both packages + `createThemeFixture` allowed via chomp.config.json#allow
+    writeFileSync(
+      join(uiSrc, "test-support/renderWithTokens.tsx"),
+      "export function renderWithTokens(node: unknown) { return node; }\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(webSrc, "test-support/renderWithTokens.tsx"),
+      "export function renderWithTokens(node: unknown) { return node; }\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(uiSrc, "themeFixture.ts"),
+      "export function createThemeFixture() { return 'dark'; }\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(webSrc, "themeFixture.ts"),
+      "export function createThemeFixture() { return 'light'; }\n",
+      "utf8",
+    );
+
+    // 3. Multi-statement async `fileToSpecimen` calling `extractPaletteFromPixels` + waived 1-line alias + parallel duplicate story sequence
+    writeFileSync(
+      join(webSrc, "specimenLoader.ts"),
+      [
+        'import { extractPaletteFromPixels } from "../../packages/ui/src/palette";',
+        "export async function fileToSpecimen(file: File) {",
+        "  const buf = await file.arrayBuffer();",
+        "  const bytes = new Uint8Array(buf);",
+        "  return extractPaletteFromPixels(bytes);",
+        "}",
+        "// @chomp-allow pass-through: Backwards-compatible public alias",
+        "export function legacyExtractAlias(bytes: Uint8Array) {",
+        "  return extractPaletteFromPixels(bytes);",
+        "}",
+        "export async function loadFirstSpecimen(f: File) {",
+        "  const p = await fileToSpecimen(f);",
+        "  return legacyExtractAlias(new Uint8Array(p.length));",
+        "}",
+        "export async function loadSecondSpecimen(f: File) {",
+        "  const p = await fileToSpecimen(f);",
+        "  return legacyExtractAlias(new Uint8Array(p.length));",
+        "}",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const targetGraph = analyzeTarget(repoDir, CORE_EXTRACTOR_VERSION);
+    const archGate = computeArchitecturalDiffGate(baseGraph, targetGraph, {
+      repoPath: repoDir,
+      isTargetOnDisk: true,
+    });
+
+    assert.equal(
+      archGate.summary.newPassThroughWrapperCount,
+      0,
+      "Multi-statement fileToSpecimen and @chomp-allow waived alias must NOT trigger newPassThroughWrappers",
+    );
+    assert.equal(
+      archGate.summary.newDuplicateSymbolCount,
+      0,
+      "test-support/renderWithTokens and chomp.config.json#allow symbol must NOT trigger newDuplicateSymbols",
+    );
+    assert.ok(
+      archGate.summary.newDuplicateFlowCount >= 1,
+      "Parallel loadFirstSpecimen/loadSecondSpecimen detected as advisory duplicate flow",
+    );
+    assert.equal(
+      archGate.gateStatus,
+      "PASS",
+      "Advisory duplicateStorySequences must NOT flip architecturalGate to WARN",
+    );
+    assert.ok(
+      Array.isArray(archGate.advisories) &&
+        archGate.advisories.some((a) => a.kind === "duplicateStorySequence"),
+    );
+    assert.ok(
+      Array.isArray(archGate.waivedFindings) && archGate.waivedFindings.length >= 2,
+      "Auditable waivers are recorded in waivedFindings",
+    );
+
+    const dsDiff = await diffDesignSystem({
+      repoPath: repoDir,
+      graph: targetGraph,
+      baselinePath,
+    });
+    assert.equal(
+      dsDiff.gateStatus,
+      "PASS",
+      `Expected PASS for SVG <g role='button'>, <dl>, <div role='status'>, <div role='button'>, and waived <button>, got: ${JSON.stringify(dsDiff.newIssues)}`,
+    );
+    assert.equal(dsDiff.summary.newRawPrimitiveCount, 0);
+    assert.ok(
+      Array.isArray(dsDiff.advisories) &&
+        dsDiff.advisories.some((a) => a.kind === "bypassedAtomAdvisory"),
+      "Contextual <dl> / role='button' candidates surface in non-blocking advisories[]",
+    );
+    assert.ok(
+      Array.isArray(dsDiff.waivedFindings) &&
+        dsDiff.waivedFindings.some((w) => w.rule === "raw-primitive"),
+    );
   });
 });

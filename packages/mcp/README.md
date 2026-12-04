@@ -16,5 +16,5 @@ npx @getchomp/cli ui
 ## Links
 
 - **MCP Tool Reference:** [getchomp.dev/docs/mcp-tools](https://getchomp.dev/docs/mcp-tools)
-- **Interactive Live Map:** [app.getchomp.dev/?demo=chomp-cli&flow=layer-0-ast-extraction](https://app.getchomp.dev/?demo=chomp-cli&flow=layer-0-ast-extraction)
+- **Interactive Live Map:** [app.getchomp.dev/?demo=chomp-cli](https://app.getchomp.dev/?demo=chomp-cli)
 - **Source:** [github.com/getchomp/chomp-cli](https://github.com/getchomp/chomp-cli)

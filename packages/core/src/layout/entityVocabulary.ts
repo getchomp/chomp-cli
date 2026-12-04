@@ -52,6 +52,7 @@ export const FLOW_EDGE_ENTITY_TYPES: ReadonlySet<string> = new Set([
   "CALL",
   "CALLS",
   "HTTP_FETCH",
+  "REQUESTS",
   "DB_QUERY",
   "DB_OPERATION",
   "LOCAL_API_CALL",
@@ -101,7 +102,7 @@ export const NON_EXECUTABLE_CONTRACT_ENTITY_TYPES: ReadonlySet<string> = new Set
  * cue that a node is a module-load INIT_BLOCK rather than a contract.
  */
 export const LABEL_PREFIX_RE =
-  /^(Exported Function|Class|HTTP Endpoint|API Endpoint|Exported Type|Exported Module|CJS Export|Express Mount|Express Route|Middleware|DB Call|HTTP Call|Socket Call|Call|Public Method|Namespace|Deployment Unit|Package|MCP Tool|Next\.js Page|Next\.js Layout|Next\.js Lifecycle|Next\.js Middleware|Next\.js Config|Next\.js Cache|Route Handler|Server Action|Vue Component|Drizzle Schema|Zod Schema|Validator Schema|DB Schema):\s*/i;
+  /^(Exported Function|Class|HTTP Endpoint|API Endpoint|Edge Function|Expo Screen|Expo Layout|Exported Type|Exported Module|CJS Export|Express Mount|Express Route|Middleware|DB Call|HTTP Call|Socket Call|Call|Public Method|Namespace|Deployment Unit|Package|MCP Tool|Next\.js Page|Next\.js Layout|Next\.js Lifecycle|Next\.js Middleware|Next\.js Config|Next\.js Cache|Route Handler|Server Action|Vue Component|Drizzle Schema|Zod Schema|Validator Schema|DB Schema):\s*/i;
 
 /**
  * Strips the `Deployment Unit: ` prefix from a DEPLOYMENT_UNIT node name,
@@ -127,6 +128,7 @@ export function estimateNodeVisualHeight(n: {
   entityType: string;
   role?: string;
   diffStatus?: string;
+  isPlanned?: boolean;
   unresolvedCount?: number;
   foldedFunctions?: unknown[];
   callerCount?: number;
@@ -149,6 +151,7 @@ export function estimateNodeVisualHeight(n: {
     n.diffStatus === "ADDED" ||
     n.diffStatus === "MODIFIED" ||
     n.diffStatus === "REMOVED";
+  const hasPlannedBadge = !hasDiffBadge && Boolean(n.isPlanned);
   const hasUnresolvedIndicator = (n.unresolvedCount ?? 0) > 0;
   const hasFoldedDots = (n.foldedFunctions?.length ?? 0) > 0;
   const callerCount = n.callerCount ?? 0;
@@ -159,7 +162,7 @@ export function estimateNodeVisualHeight(n: {
   const isReturnRole = n.role === "RETURN" || n.role === "INGRESS_RETURN";
   const diffRightReserve =
     (isReturnRole ? 6 : 0) +
-    (hasDiffBadge ? 46 : 0) +
+    (hasDiffBadge ? 46 : hasPlannedBadge ? 52 : 0) +
     (hasCallerCountIndicator
       ? isInvComponent || isInvMiddleware
         ? 42
@@ -167,7 +170,7 @@ export function estimateNodeVisualHeight(n: {
       : 0) +
     (hasUnresolvedIndicator ? 14 : 0);
   const maxLabelW = CARD_WIDTH - initStripW - 20 - diffRightReserve;
-  const maxCharsPerLine = hasDiffBadge
+  const maxCharsPerLine = hasDiffBadge || hasPlannedBadge
     ? 21
     : hasCallerCountIndicator || hasUnresolvedIndicator
       ? 23

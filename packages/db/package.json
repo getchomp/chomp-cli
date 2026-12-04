@@ -1,6 +1,6 @@
 {
   "name": "@getchomp/db",
-  "version": "0.2.47",
+  "version": "0.2.51",
   "description": "SQLite storage adapter and overlay persistence for Chomp codebase maps.",
   "license": "MIT",
   "homepage": "https://getchomp.dev",

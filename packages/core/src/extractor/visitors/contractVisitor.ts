@@ -48,8 +48,7 @@ import {
   extractHonoOpenApiRouteContract,
   extractRpcRouterProcedureContract,
   extractMongooseModelContract,
-  extractAstroRouteContracts,
-  extractSvelteKitContracts,
+  extractFrameworkRouteContracts,
   isSvelteKitRouteComponentFile,
 } from '../conventions/index.js';
 
@@ -701,11 +700,15 @@ export function visitContract(
     return nextjsLifecycle.length === 1 ? nextjsLifecycle[0] : nextjsLifecycle;
   }
 
-  // Astro route lifecycle (`getStaticPaths`) & file-based endpoints, plus SvelteKit route/hook conventions (`[PAT-EXT-76]`).
-  const frameworkRouteContracts = [
-    ...extractAstroRouteContracts(node, sourceFile, filePath, getEvidence, nextId),
-    ...extractSvelteKitContracts(node, sourceFile, filePath, getEvidence, nextId),
-  ];
+  // Astro route lifecycle (`getStaticPaths`) & file-based endpoints, SvelteKit route/hook conventions,
+  // Supabase / Deno Edge Function `serve(...)` entrypoints, and Expo Router layouts/screens (`[PAT-EXT-76]`, `[PAT-EXT-77]`).
+  const frameworkRouteContracts = extractFrameworkRouteContracts(
+    node,
+    sourceFile,
+    filePath,
+    getEvidence,
+    nextId
+  );
   if (frameworkRouteContracts.length > 0) {
     if (ts.isFunctionDeclaration(node)) {
       const valves = extractSignatureTypeValves(node);

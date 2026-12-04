@@ -392,10 +392,13 @@ export function propagateLocalHelperOwners(
             (node.parent &&
             ts.isCallExpression(node.parent) &&
             node.parent.expression !== node &&
-            ts.isPropertyAccessExpression(node.parent.expression) &&
-            (node.parent.expression.name.text === 'on' ||
-              node.parent.expression.name.text === 'once' ||
-              node.parent.expression.name.text === 'addListener')
+            ((ts.isPropertyAccessExpression(node.parent.expression) &&
+              (node.parent.expression.name.text === 'on' ||
+                node.parent.expression.name.text === 'once' ||
+                node.parent.expression.name.text === 'addListener' ||
+                node.parent.expression.name.text === 'serve')) ||
+              (ts.isIdentifier(node.parent.expression) &&
+                node.parent.expression.text === 'serve'))
               ? ownerByNode.get(node.parent)
               : undefined) ??
             findHocExportOwnerId(node) ??

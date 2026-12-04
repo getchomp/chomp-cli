@@ -332,6 +332,8 @@ export interface InlineStyleLiteralOccurrence {
 
 export interface RawDomPrimitiveOccurrence {
   tagOrRole: string;
+  tagName?: string;
+  matchedByRoleOnly?: boolean;
   atomicTarget: string;
   filePath: string;
   lineNumber: number;
@@ -784,6 +786,9 @@ export interface AtomicHierarchySummary {
 
 export interface BypassedAtomFinding {
   atomTarget: RawDomPrimitiveOccurrence["atomicTarget"];
+  tier?: "invariant" | "advisory";
+  tagName?: string;
+  matchedByRoleOnly?: boolean;
   bypassingComponent: string;
   bypassingTier: AtomicTier;
   filePath: string;
@@ -945,6 +950,7 @@ export interface CoverageSection {
   unsupportedFiles: Array<{ extension: string; count: number; sample: string[] }>;
   contrastUnresolved: ContrastUnresolvedItem[];
   tokensOutsideSystem: Array<{ name: string; filePath: string; lineNumber: number }>;
+  skippedPlannedPackages?: string[];
   notes: string[];
 }
 

@@ -1,6 +1,6 @@
 {
   "name": "@getchomp/cli",
-  "version": "0.2.47",
+  "version": "0.2.51",
   "description": "Chomp CLI and local server — map your codebase, check architecture health, and launch Chomp Map.",
   "license": "MIT",
   "homepage": "https://getchomp.dev",

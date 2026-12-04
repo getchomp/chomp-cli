@@ -355,9 +355,9 @@ export function auditLayoutGeometry(payload: any): LayoutGeometryAuditReport {
 
   // Macro-Package Edge coordinate finiteness & obstacle-free gutter verification ([PAT-VIS-34])
   const MACRO_CARD_W = 280;
-  const MACRO_CARD_H = 92;
+  const MACRO_CARD_H = 112;
   const MACRO_COL_STEP = 440;
-  const MACRO_ROW_STEP = 160;
+  const MACRO_ROW_STEP = 180;
   const macroCardBoxes: Array<{
     pkg: string;
     minX: number;

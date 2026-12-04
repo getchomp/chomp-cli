@@ -7,6 +7,7 @@
 // `chomp-research ledger pattern measure` never drift.
 
 import type { RepresentationGraph, StructuralEdge, StructuralNode } from '../types/index.js';
+import { NON_EXECUTABLE_CONTRACT_ENTITY_TYPES } from '../layout/entityVocabulary.js';
 import { isKnowableShapeKey, isLikelyBuiltinCallEdge } from './shapeResolution.js';
 
 export const CONNECTIVITY_TARGET_TYPES = new Set<string>([
@@ -42,8 +43,8 @@ export interface CallResolutionCounts {
 }
 
 export interface StructuralHealthMetrics {
-  status: 'PASS' | 'WARN';
-  /** Legacy gated connectivity rate (excludes `relationship.invoke-returned-function` with `!targetId`), preserved for backward compatibility. */
+  status: 'PASS' | 'WARN' | 'PLANNED';
+  /** Legacy gated connectivity rate (excludes `relationship.invoke-returned-function` with `!targetId` and `@chomp-planned` unresolved stubs), preserved for backward compatibility. */
   connectivityRate: number;
   /** Raw CALL-family resolution rate across all user-scope call-family edges. */
   rawConnectivityRate: number;
@@ -52,6 +53,16 @@ export interface StructuralHealthMetrics {
   entityTypeCoverage: number;
   parentCoverage: number;
   scopePurity: number;
+  /** Number of contracts explicitly marked with `@chomp-planned` (`metadata.planned === true`). */
+  plannedCount: number;
+  /** Alias for `plannedCount` (explicit contract count). */
+  plannedContractCount: number;
+  /** Number of exported TypeScript type/interface contracts (`EXPORTED_TYPE` / `TYPE_DEFINITION`) in the slice. */
+  typeCount: number;
+  /** True when the deployment unit(s) or 100% of executable contracts in the slice are explicitly marked `planned`. */
+  isPlanned: boolean;
+  /** True when the slice has 0 executable contracts (empty/type-only scaffold) or is 100% planned. */
+  isScaffoldedOrPlannedPackage: boolean;
   callResolutionCounts: CallResolutionCounts;
   entityCounts: {
     totalEntities: number;
@@ -105,9 +116,67 @@ export function computeStructuralHealthMetrics(
 ): StructuralHealthMetrics {
   const nodes = graph.nodes ?? [];
   const edges = graph.edges ?? [];
-  const allEntities: Array<StructuralNode | StructuralEdge> = [...nodes, ...edges];
+  const nodeById = new Map<string, StructuralNode>(nodes.map((n) => [n.id, n]));
 
-  const callFamilyEdges = edges.filter(
+  const duNodes = nodes.filter(
+    (n) => n.type === 'BOUNDARY' && n.entityType === 'DEPLOYMENT_UNIT'
+  );
+  const plannedDuIds = new Set(
+    duNodes.filter((du) => du.metadata?.planned === true).map((du) => du.id)
+  );
+  const isInsidePlannedDu = (node: StructuralNode): boolean => {
+    if (plannedDuIds.size === 0) return false;
+    let cur: StructuralNode | undefined = node;
+    let guard = 0;
+    while (cur && guard++ < 8) {
+      if (plannedDuIds.has(cur.id)) return true;
+      cur = cur.parentBoundaryId ? nodeById.get(cur.parentBoundaryId) : undefined;
+    }
+    return false;
+  };
+
+  const plannedNodeIds = new Set<string>();
+  for (const n of nodes) {
+    if (n.metadata?.planned === true || isInsidePlannedDu(n)) {
+      plannedNodeIds.add(n.id);
+    }
+  }
+
+  const allContracts = nodes.filter((n) => n.type === 'CONTRACT');
+  const typeCount = allContracts.filter(
+    (c) => c.entityType === 'EXPORTED_TYPE' || c.entityType === 'TYPE_DEFINITION'
+  ).length;
+  const plannedContractCount = allContracts.filter(
+    (c) => c.metadata?.planned === true || plannedNodeIds.has(c.id)
+  ).length;
+  const executableContracts = allContracts.filter(
+    (c) => !NON_EXECUTABLE_CONTRACT_ENTITY_TYPES.has(c.entityType)
+  );
+  const implementedExecutableContracts = executableContracts.filter(
+    (c) => !plannedNodeIds.has(c.id)
+  );
+  const allDuPlanned =
+    duNodes.length > 0 && duNodes.every((du) => du.metadata?.planned === true);
+  const hasExplicitPlan = allDuPlanned || plannedContractCount > 0;
+  const isEmptyScaffold = duNodes.length > 0 && executableContracts.length === 0;
+  const isPlanned =
+    implementedExecutableContracts.length === 0 && hasExplicitPlan;
+  const isScaffoldedOrPlannedPackage = isPlanned || isEmptyScaffold;
+
+  // Planned nodes, planned packages, and edges touching planned nodes do not contribute to Chomp Health denominators.
+  const healthNodes = nodes.filter((n) => !plannedNodeIds.has(n.id));
+  const healthEdges = edges.filter(
+    (e) =>
+      !plannedNodeIds.has(e.sourceId) &&
+      (!e.targetId || !plannedNodeIds.has(e.targetId))
+  );
+  const allEntities: Array<StructuralNode | StructuralEdge> = [
+    ...healthNodes,
+    ...healthEdges,
+  ];
+  const contracts = healthNodes.filter((n) => n.type === 'CONTRACT');
+
+  const callFamilyEdges = healthEdges.filter(
     (r) =>
       Boolean(r.entityType && CONNECTIVITY_TARGET_TYPES.has(r.entityType)) &&
       (r.scope ?? 'USER') === 'USER' &&
@@ -143,7 +212,9 @@ export function computeStructuralHealthMetrics(
 
   const provableCallCount = callFamilyEdges.length - unprovableFallbackCount;
   const connectivityRate =
-    provableCallCount > 0 ? round1((resolvedCount / provableCallCount) * 100) : 100;
+    provableCallCount > 0
+      ? round1((resolvedCount / provableCallCount) * 100)
+      : 100;
   const rawConnectivityRate =
     callFamilyEdges.length > 0 ? round1((resolvedCount / callFamilyEdges.length) * 100) : 100;
   const knowableDenomin = resolvedCount + knowableGapCount;
@@ -156,7 +227,6 @@ export function computeStructuralHealthMetrics(
   const entityTypeCoverage =
     allEntities.length > 0 ? round1((entitiesWithKnownType / allEntities.length) * 100) : 100;
 
-  const contracts = nodes.filter((n) => n.type === 'CONTRACT');
   const contractsWithParent = contracts.filter((c) => Boolean(c.parentBoundaryId)).length;
   const parentCoverage =
     contracts.length > 0 ? round1((contractsWithParent / contracts.length) * 100) : 100;
@@ -174,13 +244,18 @@ export function computeStructuralHealthMetrics(
     scopePurity >= 95;
 
   return {
-    status: pass ? 'PASS' : 'WARN',
+    status: pass ? (isPlanned ? 'PLANNED' : 'PASS') : 'WARN',
     connectivityRate,
     rawConnectivityRate,
     knowableConnectivityRate,
     entityTypeCoverage,
     parentCoverage,
     scopePurity,
+    plannedCount: plannedContractCount,
+    plannedContractCount,
+    typeCount,
+    isPlanned,
+    isScaffoldedOrPlannedPackage,
     callResolutionCounts: {
       totalCallFamilyEdges: callFamilyEdges.length,
       provableCallCount,
@@ -192,10 +267,10 @@ export function computeStructuralHealthMetrics(
     },
     entityCounts: {
       totalEntities: allEntities.length,
-      boundaries: nodes.filter((n) => n.type === 'BOUNDARY').length,
+      boundaries: healthNodes.filter((n) => n.type === 'BOUNDARY').length,
       contracts: contracts.length,
-      relationships: edges.length,
-      openConnectors: nodes.filter((n) => n.type === 'OPEN_CONNECTOR').length,
+      relationships: healthEdges.length,
+      openConnectors: healthNodes.filter((n) => n.type === 'OPEN_CONNECTOR').length,
     },
   };
 }

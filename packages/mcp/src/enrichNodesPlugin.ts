@@ -461,6 +461,7 @@ export function isEnrichmentTargetNode(
   includeExportedTypes: boolean = true
 ): boolean {
   if ((node.scope ?? "USER") !== "USER") return false;
+  if (node.metadata?.planned === true) return false;
   if (!(node.type === "CONTRACT" || node.entityType === "CLASS")) return false;
   if (node.entityType === "DEPLOYMENT_UNIT") return false;
   if (!includeExportedTypes && node.entityType === "EXPORTED_TYPE") return false;
@@ -588,7 +589,10 @@ function resolveBucketsAndTargets(params: {
   );
 
   const deploymentUnits = graph.nodes.filter(
-    (n) => n.entityType === "DEPLOYMENT_UNIT" && (n.scope ?? "USER") === "USER"
+    (n) =>
+      n.entityType === "DEPLOYMENT_UNIT" &&
+      (n.scope ?? "USER") === "USER" &&
+      n.metadata?.planned !== true
   );
 
   const duEntries: Array<{ du: StructuralNode | null; pkgLabel: string; pkgKey: string }> =
